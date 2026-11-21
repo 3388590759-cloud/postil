@@ -41,6 +41,25 @@ for (const [rel, re] of targets) {
   fs.writeFileSync(file, text.slice(0, start) + version + text.slice(start + hit[1].length));
   console.log(`已同步 ${rel}：${hit[1]} → ${version}`);
 }
+// package-lock.json 顶层和 packages[""] 各有一处版本号，按 npm 的格式整体重写
+{
+  const rel = 'web/package-lock.json';
+  const file = path.join(root, rel);
+  const lock = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const cur = [lock.version, lock.packages?.['']?.version];
+  if (cur.some((v) => v !== version)) {
+    if (args.has('--check')) {
+      console.error(`版本不一致：${rel} 是 ${cur.join(' / ')}，VERSION 是 ${version}`);
+      mismatch++;
+    } else {
+      lock.version = version;
+      if (lock.packages?.['']) lock.packages[''].version = version;
+      fs.writeFileSync(file, JSON.stringify(lock, null, 2) + '\n');
+      console.log(`已同步 ${rel}：${cur[0]} → ${version}`);
+    }
+  }
+}
+
 if (args.has('--check')) {
   if (mismatch) process.exit(1);
   console.log(`版本号一致：${version}`);
