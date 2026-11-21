@@ -344,18 +344,21 @@ def t_tear_off(app: Postil):
     # 落点：所有 Postil 窗口右侧很远的地方
     far_x = max(w["bounds"]["x"] + w["bounds"]["w"] for w in st["windows"] if w["bounds"]) + 400
     r = src.evaluate("([id, x, y]) => window.__postil.detach(id, x, y)", [tab["id"], far_x, b["y"] + 80])
-    assert r["action"] == "moved", r
+    assert r["action"] == "moved", (r, (far_x, b["y"] + 80), src.evaluate("() => document.getElementById('toast').textContent"), st["windows"])
     wins = app.windows(3)
     new_page = wins[r["target"]]
     Postil.wait_loaded(new_page, "data.json")
     assert len(Postil.snapshot(src)["tabs"]) == n0 - 1
-    # 拖回：落点在源窗口的标签栏上（客户区左上角 + 偏移，物理像素）
+    # 拖回：落点取源窗口里没被其他 Postil 窗口盖住的位置（窗口层叠错开，源窗口在最下层）
     st = app.debug_state(src)
     sb = [w for w in st["windows"] if w["label"] == src_label][0]["bounds"]
+    others = [w["bounds"] for w in st["windows"] if w["label"] != src_label and w["bounds"]]
+    inside = lambda r, x, y: r["x"] <= x < r["x"] + r["w"] and r["y"] <= y < r["y"] + r["h"]
+    pt = next((x, y) for y in range(sb["y"] + 8, sb["y"] + sb["h"], 12) for x in range(sb["x"] + 16, sb["x"] + sb["w"], 24)
+              if not any(inside(o, x, y) for o in others))
     nid = Postil.snapshot(new_page)["tabs"][0]["id"]
-    # 先把源窗口所在位置确认是最上层：用标签栏中间偏右的位置
-    r2 = new_page.evaluate("([id, x, y]) => window.__postil.detach(id, x, y)", [nid, sb["x"] + sb["w"] // 2, sb["y"] + 60])
-    assert r2["action"] == "moved", r2
+    r2 = new_page.evaluate("([id, x, y]) => window.__postil.detach(id, x, y)", [nid, *pt])
+    assert r2["action"] == "moved" and r2["target"] == src_label, (r2, pt, sb)
     target = r2["target"]
     wait_for(lambda: len(app.windows()) == 2, what="空窗口关闭")
     tp = app.windows()[target]

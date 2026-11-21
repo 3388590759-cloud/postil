@@ -1,5 +1,5 @@
 // 标签管理（F1-01、F1-03）：标签栏、切换、关闭与重新打开、拖动排序、拖出成新窗口 / 合并到别的窗口
-import { invoke } from './ipc.js';
+import { invoke, log } from './ipc.js';
 import { el, basename, toast } from './util.js';
 import { DocView } from './docview.js';
 import { StartPage } from './startpage.js';
@@ -389,8 +389,9 @@ export class TabManager {
     try {
       r = await invoke('tab_drop', { tab: this.serialize(t), last, cursor, newWindow: forceNew });
     } catch (e) {
+      log('error', `拖出标签失败：${e}`);
       toast(String(e), { error: true });
-      return { action: 'none' };
+      return { action: 'none', error: String(e) };
     }
     if (r.action === 'moved') {
       this.close(t.id, { record: false });

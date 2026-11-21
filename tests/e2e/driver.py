@@ -56,6 +56,8 @@ class Postil:
     def env(self) -> dict:
         e = dict(os.environ)
         e["POSTIL_DATA_DIR"] = str(self.data_dir)
+        # 测试窗口不抢前台，常被用户正在用的程序挡住；拖放落点只按 Postil 自己的窗口判断
+        e["POSTIL_HIT_TEST"] = "rect"
         e["POSTIL_NO_ACTIVATE"] = "1"
         e["POSTIL_ASSOC_ROOT"] = f"Software\\PostilE2E-{os.getpid()}"
         e["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = f"--remote-debugging-port={self.port}"

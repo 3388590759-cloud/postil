@@ -400,29 +400,36 @@ pub fn tab_drop<R: Runtime>(app: &AppHandle<R>, source: &WebviewWindow<R>, mut t
         return Ok(DropResult { action: "none", target: None });
     };
     let core = core(app);
-    let labels: Vec<String> = core.lock().windows.iter().map(|w| w.label.clone()).collect();
+    // 最近激活的在前，近似窗口的前后顺序
+    let labels: Vec<String> = {
+        let st = core.lock();
+        let mut v: Vec<String> = st.focus.iter().filter(|l| st.win(l).is_some()).cloned().collect();
+        v.extend(st.windows.iter().map(|w| w.label.clone()).filter(|l| !st.focus.contains(l)));
+        v
+    };
     let mut hit: Option<WebviewWindow<R>> = None;
-    if let Some(h) = platform::top_window_at(x, y) {
-        for l in &labels {
-            if let Some(w) = app.get_webview_window(l) {
-                if platform::hwnd_of(&w) == Some(h) {
-                    hit = Some(w);
-                    break;
-                }
-            }
-        }
-    } else {
-        // 非 Windows：按窗口矩形判断
-        for l in &labels {
-            if let Some(w) = app.get_webview_window(l) {
-                if let (Ok(p), Ok(s)) = (w.outer_position(), w.outer_size()) {
-                    if x >= p.x && y >= p.y && x < p.x + s.width as i32 && y < p.y + s.height as i32 {
+    if cfg!(windows) && !hit_test_by_rect() {
+        // 按系统判断落点处最上层的窗口：被其他程序挡住的位置不算落在 Postil 窗口上
+        if let Some(h) = platform::top_window_at(x, y) {
+            for l in &labels {
+                if let Some(w) = app.get_webview_window(l) {
+                    if platform::hwnd_of(&w) == Some(h) {
                         hit = Some(w);
                         break;
                     }
                 }
             }
         }
+    } else {
+        let rects: Vec<(String, (i32, i32, i32, i32))> = labels
+            .iter()
+            .filter_map(|l| {
+                let w = app.get_webview_window(l)?;
+                let (p, s) = (w.outer_position().ok()?, w.outer_size().ok()?);
+                Some((l.clone(), (p.x, p.y, s.width as i32, s.height as i32)))
+            })
+            .collect();
+        hit = pick_by_rect(&rects, x, y).and_then(|l| app.get_webview_window(&l));
     }
     if let Some(t) = hit {
         if t.label() == source.label() {
@@ -444,8 +451,23 @@ pub fn tab_drop<R: Runtime>(app: &AppHandle<R>, source: &WebviewWindow<R>, mut t
     let label = create_window(
         app,
         WinInit { tabs: vec![tab], active: Some(0), at: Some(at), size, ..WinInit::empty(true) },
-    )?;
+    )
+    .inspect_err(|e| crate::log_err!("拖出标签新建窗口失败：{e}"))?;
     Ok(DropResult { action: "moved", target: Some(label) })
+}
+
+/// `POSTIL_HIT_TEST=rect`：拖放落点只按 Postil 自己窗口的位置和前后顺序判断，忽略其他程序的窗口。
+/// 测试用：测试窗口不抢前台，常被用户正在用的程序挡住。非 Windows 平台始终按这种方式判断
+fn hit_test_by_rect() -> bool {
+    std::env::var("POSTIL_HIT_TEST").is_ok_and(|v| v == "rect")
+}
+
+/// 按顺序（靠前的在上层）找第一个包含 (x, y) 的窗口；rect 是 (x, y, 宽, 高)
+fn pick_by_rect(rects: &[(String, (i32, i32, i32, i32))], x: i32, y: i32) -> Option<String> {
+    rects
+        .iter()
+        .find(|(_, (rx, ry, rw, rh))| x >= *rx && y >= *ry && x < rx + rw && y < ry + rh)
+        .map(|(l, _)| l.clone())
 }
 
 /// Ctrl+Shift+T：重新打开最近关闭的标签或窗口
@@ -566,5 +588,16 @@ mod tests {
         assert!(!visible_on(&Bounds { x: 100, y: -500, w: 800, h: 400 }, &mons));
         // 大部分在屏幕外，但标题栏还露出一截
         assert!(visible_on(&Bounds { x: 1700, y: 10, w: 800, h: 600 }, &mons));
+    }
+
+    #[test]
+    fn pick_by_rect_takes_topmost_containing() {
+        // w3 在最上层，和 w1 部分重叠
+        let rects = vec![("w3".to_string(), (100, 100, 200, 200)), ("w1".to_string(), (0, 0, 200, 200))];
+        assert_eq!(pick_by_rect(&rects, 150, 150).as_deref(), Some("w3"));
+        assert_eq!(pick_by_rect(&rects, 50, 50).as_deref(), Some("w1"));
+        assert_eq!(pick_by_rect(&rects, 299, 299).as_deref(), Some("w3"));
+        assert_eq!(pick_by_rect(&rects, 300, 300), None); // 右下边界不含
+        assert_eq!(pick_by_rect(&rects, -1, 10), None);
     }
 }
