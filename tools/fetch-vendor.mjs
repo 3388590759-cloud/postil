@@ -22,7 +22,7 @@ const esbuild = require('esbuild');
 fs.rmSync(out, { recursive: true, force: true });
 fs.mkdirSync(out, { recursive: true });
 
-esbuild.buildSync({
+const { metafile } = esbuild.buildSync({
   entryPoints: [path.join(web, 'vendor-src', 'entry.mjs')],
   bundle: true,
   minify: true,
@@ -32,6 +32,7 @@ esbuild.buildSync({
   legalComments: 'none',
   outfile: path.join(out, 'postil-vendor.js'),
   absWorkingDir: web,
+  metafile: true,
 });
 
 // Mermaid（按需加载）
@@ -47,19 +48,56 @@ for (const f of fs.readdirSync(path.join(nm, 'katex', 'dist', 'fonts'))) {
   if (f.endsWith('.woff2')) fs.copyFileSync(path.join(nm, 'katex', 'dist', 'fonts', f), path.join(kOut, 'fonts', f));
 }
 
-// 第三方许可证随包发布
+// 第三方许可证随包发布：按实际打进 vendor 的包收集，不维护手写清单。
+// 来源：postil-vendor.js 的 esbuild 输入；mermaid.min.js 是预编译包，自带的依赖从它的 source map 里取。
+// 找不到包或许可证文件就报错退出，升级依赖时不会悄悄漏掉声明
 const lic = path.join(out, 'LICENSES');
 fs.mkdirSync(lic, { recursive: true });
-const pkgs = ['markdown-it', 'markdown-it-cjk-friendly', 'markdown-it-anchor', 'markdown-it-task-lists', 'markdown-it-footnote',
-  'markdown-it-front-matter', '@vscode/markdown-it-katex', 'katex', 'mermaid', 'highlight.js', 'dompurify', 'morphdom'];
-for (const p of pkgs) {
-  const dir = path.join(nm, p);
-  const f = fs.readdirSync(dir).find((n) => /^(UN)?(LICEN[CS]E|COPYING)/i.test(n));
-  const ver = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).version;
-  const name = p.replace(/[@/]/g, '_').replace(/^_+|_+$/g, '');
-  if (f) fs.copyFileSync(path.join(dir, f), path.join(lic, `${name}-${ver}.txt`));
-  else console.warn(`警告：${p} 没有许可证文件`);
+const pkgDirs = new Set();
+const problems = [];
+// 路径里最深一层 node_modules/<包>：[包目录, 包名]（scoped 包取两段）
+const pkgOf = (p) => {
+  const m = /^(.*node_modules\/((?:@[^/]+\/)?[^/]+))\//.exec(p.split(path.sep).join('/'));
+  return m ? [m[1], m[2]] : [null, null];
+};
+for (const f of Object.keys(metafile.inputs)) {
+  const [dir] = pkgOf(f);
+  if (dir) pkgDirs.add(path.resolve(web, dir));
 }
+pkgDirs.add(path.join(nm, 'mermaid'));
+const map = JSON.parse(fs.readFileSync(path.join(nm, 'mermaid', 'dist', 'mermaid.min.js.map'), 'utf8'));
+const mermaidPkgs = new Set();
+for (const src of map.sources) {
+  if (/^(\.\.\/)+parser\//.test(src)) mermaidPkgs.add('@mermaid-js/parser'); // mermaid 仓库里的兄弟包
+  const [, name] = pkgOf(src);
+  if (name) mermaidPkgs.add(name);
+}
+for (const name of mermaidPkgs) {
+  const dir = [path.join(nm, 'mermaid', 'node_modules', name), path.join(nm, name)]
+    .find((d) => fs.existsSync(path.join(d, 'package.json')));
+  if (dir) pkgDirs.add(dir);
+  else problems.push(`${name}：mermaid.min.js 打包了它，但本地没有安装（在 web/package.json 的 devDependencies 里按同版本补上）`);
+}
+for (const dir of [...pkgDirs].sort()) {
+  const { name, version } = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+  const names = fs.readdirSync(dir).filter((n) => fs.statSync(path.join(dir, n)).isFile());
+  const files = names.filter((n) => /^(UN)?(LICEN[CS]E|COPYING|NOTICE)/i.test(n)).sort();
+  let text = files.map((f) => fs.readFileSync(path.join(dir, f), 'utf8').trim()).join('\n\n');
+  if (!files.length) {
+    // 少数包（如 fastdom）只在 README 的 License 一节里写许可证全文
+    const readme = names.find((n) => /^readme(\.|$)/i.test(n));
+    const sec = readme && /^#{1,6}\s*licen[cs]e\s*$([\s\S]*?)(?=^#{1,6}\s|(?![\s\S]))/im.exec(fs.readFileSync(path.join(dir, readme), 'utf8'));
+    if (sec && /copyright/i.test(sec[1])) text = `（摘自 ${name} 的 ${readme}）\n\n${sec[1].trim()}`;
+    else { problems.push(`${name}：没有许可证文件`); continue; }
+  }
+  const base = name.replace(/[@/]/g, '_').replace(/^_+|_+$/g, '');
+  fs.writeFileSync(path.join(lic, `${base}-${version}.txt`), text + '\n');
+}
+if (problems.length) {
+  console.error('第三方许可证收集失败：\n  ' + problems.join('\n  '));
+  process.exit(1);
+}
+console.log(`第三方许可证：${fs.readdirSync(lic).length} 个 npm 包（postil-vendor.js ${Object.keys(metafile.inputs).length} 个输入文件，mermaid.min.js 含 ${mermaidPkgs.size} 个依赖包）`);
 
 let total = 0, count = 0;
 (function walk(d) {

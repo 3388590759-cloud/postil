@@ -5,7 +5,8 @@
 ## 开发与构建
 
 - 安装依赖：`npm ci`（只用于生成第三方库，运行时不需要 npm）
-- 生成第三方库：在仓库根目录运行 `node tools/fetch-vendor.mjs`，输出 `ui/vendor/`（gitignore），包括 `postil-vendor.js`（markdown-it 及插件、KaTeX、highlight.js、DOMPurify、morphdom）、按需加载的 `mermaid.min.js`、KaTeX 字体和第三方许可证
+- 生成第三方库：在仓库根目录运行 `node tools/fetch-vendor.mjs`，输出 `ui/vendor/`（gitignore），包括 `postil-vendor.js`（markdown-it 及插件、KaTeX、highlight.js、DOMPurify、morphdom）、按需加载的 `mermaid.min.js`、KaTeX 字体和第三方许可证 `ui/vendor/LICENSES/`
+- 第三方许可证按实际打包输入自动收集：`postil-vendor.js` 取 esbuild 的输入，预编译的 `mermaid.min.js` 取它 source map 里的包；找不到包或许可证就报错退出。mermaid 打包进去、但本地没装的包（目前是 `fastdom`、`js-yaml`）按同版本列在 `devDependencies` 里，只用来提供许可证原文
 - 页面资源在 Rust 构建时嵌进 exe：改了 `ui/` 里的文件后重新运行 `node tools/build.mjs`
 
 ## 模块
