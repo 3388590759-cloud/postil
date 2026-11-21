@@ -25,7 +25,10 @@ export class TabManager {
     this.hooks = {
       changed: (view, structural) => this.changed(structural),
       status: (view) => { if (view.tab.id === this.activeId) this.onActive(this.active()); },
+      openDoc: (path, anchor) => this.openDoc(path, anchor),
     };
+    /** 跨文档链接首次打开目标文件时要定位的锚点：{ key, anchor }，目标标签加入时取走 */
+    this.pendingAnchor = null;
     this.reportTimer = 0;
     this.reportQueued = false;
     tabsEl.addEventListener('wheel', (e) => {
@@ -82,10 +85,17 @@ export class TabManager {
       encoding: state.encoding || null,
       jump: state.jump ?? null,
       seen: state.seen || 0,
+      // 打开后要定位的锚点（跨文档链接 a.md#节），只在内存里，不上报
+      anchor: null,
       extra: {},
     };
     for (const [k, v] of Object.entries(state)) if (!KNOWN.has(k)) t.extra[k] = v;
     if (this.tabs.some((x) => x.id === t.id)) t.id = newId();
+    const pa = this.pendingAnchor;
+    if (pa && t.path && key(t.path) === pa.key) {
+      t.anchor = pa.anchor;
+      this.pendingAnchor = null;
+    }
     t.el = this.tabEl(t);
     if (t.path) {
       t.view = new DocView(t, this.hooks);
@@ -191,7 +201,8 @@ export class TabManager {
     const t = this.tabs.find((x) => x.id === id);
     if (!t) return;
     const prev = this.active();
-    if (prev && prev !== t && prev.view) prev.view.beforeHide();
+    const same = prev === t;
+    if (prev && !same && prev.view) prev.view.beforeHide();
     this.activeId = id;
     t.seen = Date.now();
     for (const x of this.tabs) {
@@ -202,7 +213,8 @@ export class TabManager {
     }
     this.start.el.classList.toggle('active', !t.view);
     if (t.view) {
-      t.view.afterShow();
+      // 已经是当前标签：页面没被隐藏过，不回放上次隐藏时记下的像素位置（否则会盖掉刚做的跳转）
+      if (!same) t.view.afterShow();
       if (!t.view.loading) t.view.ensureLoaded();
     } else {
       this.start.refresh();
@@ -268,6 +280,23 @@ export class TabManager {
     this.start.dir = ws;
     this.changed(true);
     this.onActive(this.active());
+  }
+
+  /** 文档里的链接打开另一份文档；anchor 是 # 后面的部分（可以为空） */
+  openDoc(path, anchor) {
+    const hit = this.byPath(path);
+    if (hit) {
+      if (anchor && !hit.view.data) hit.anchor = anchor;
+      this.activate(hit.id);
+      if (anchor && hit.view.data) hit.view.scrollToAnchor(anchor);
+      return;
+    }
+    // 窗口内发起的打开一定在本窗口完成，目标标签加入时（make）取走锚点
+    this.pendingAnchor = anchor ? { key: key(path), anchor } : null;
+    invoke('open_paths', { items: [{ path }], newWindow: false }).catch((e) => {
+      this.pendingAnchor = null;
+      toast(String(e), { error: true });
+    });
   }
 
   openFromStart(path) {

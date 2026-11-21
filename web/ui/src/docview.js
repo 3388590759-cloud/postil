@@ -111,6 +111,13 @@ export class DocView {
       this.tab.jump = null;
       flash = true;
     }
+    // 跨文档链接 a.md#节：定位到锚点所在的块，后面图表绘制完成后的重新定位也按这一行
+    if (this.tab.anchor) {
+      const a = this.findAnchor(this.tab.anchor);
+      this.tab.anchor = null;
+      const ln = a && Number(a.closest('[data-line]')?.getAttribute('data-line'));
+      if (Number.isFinite(ln)) this.tab.line = ln;
+    }
     this.targetLine = this.tab.line || 0;
     this.userTouched = false;
     if (this.visible()) this.scrollToLine(this.targetLine);
@@ -259,22 +266,32 @@ export class DocView {
       invoke('open_external', { url: href }).catch((err) => toast(String(err), { error: true }));
       return;
     }
-    const [p] = splitHash(href);
+    const [p, h] = splitHash(href);
     const local = toLocalPath(p, dirname(this.tab.path));
     if (!local) { toast('不支持的链接：' + href, { error: true }); return; }
     if (isDocPath(local)) {
-      invoke('open_paths', { items: [{ path: local }], newWindow: false }).catch((err) => toast(String(err), { error: true }));
+      this.hooks.openDoc(local, h);
     } else {
       invoke('open_local', { path: local }).catch((err) => toast(String(err), { error: true }));
     }
   }
 
-  scrollToAnchor(id) {
+  /** 按 id 或 name 找锚点，兼容百分号编码和 GitHub 风格的 slug */
+  findAnchor(id) {
     let raw = id;
     try { raw = decodeURIComponent(id); } catch { /* 保留原样 */ }
     const q = (v) => this.content.querySelector(`[id="${CSS.escape(v)}"]`) || this.content.querySelector(`[name="${CSS.escape(v)}"]`);
-    const target = q(raw) || q(slugify(raw));
-    if (!target) { toast('找不到锚点：' + raw); return; }
+    return q(raw) || q(slugify(raw));
+  }
+
+  scrollToAnchor(id) {
+    const target = this.findAnchor(id);
+    if (!target) {
+      let raw = id;
+      try { raw = decodeURIComponent(id); } catch { /* 保留原样 */ }
+      toast('找不到锚点：' + raw);
+      return;
+    }
     this.userTouched = true;
     this.read.scrollTo({ top: Math.max(0, this.map.top(target) - 12), behavior: 'smooth' });
   }

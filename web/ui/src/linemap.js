@@ -16,7 +16,9 @@ export class LineMap {
       if (el.closest('.mermaid-src')) continue;
       if (!el.getClientRects().length) continue;
       const line = Number(el.getAttribute('data-line'));
-      if (Number.isFinite(line)) out.push({ line, el });
+      // data-line-end：块的结束行（不含），目前只有代码块带；整篇日志、JSON 等也是一个代码块
+      const end = Number(el.getAttribute('data-line-end'));
+      if (Number.isFinite(line)) out.push({ line, end: end > line ? end : null, el });
     }
     out.sort((a, b) => a.line - b.line);
     this.entries = out;
@@ -40,6 +42,7 @@ export class LineMap {
     const py = this.top(prev.el);
     if (!next) {
       const h = prev.el.getBoundingClientRect().height;
+      if (prev.end) return py + h * Math.min(1, (line - prev.line) / (prev.end - prev.line));
       return py + Math.min(h, Math.max(0, line - prev.line) * 24);
     }
     let ny = this.top(next.el);
@@ -59,8 +62,10 @@ export class LineMap {
     }
     if (!prev) return 0;
     if (!next || next.line <= prev.line) {
+      // 后面没有块了：知道块有几行就按比例换算，否则只在块内给出不到 1 行的偏移
       const h = prev.el.getBoundingClientRect().height || 1;
-      return prev.line + Math.min(0.999, (y - prevTop) / h);
+      const f = Math.min(1, (y - prevTop) / h);
+      return prev.end ? prev.line + (prev.end - prev.line) * f : prev.line + Math.min(0.999, f);
     }
     return prev.line + (next.line - prev.line) * (y - prevTop) / Math.max(1, nextTop - prevTop);
   }

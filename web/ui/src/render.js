@@ -153,6 +153,8 @@ function fenceRenderer(tokens, idx) {
   const info = (t.info || '').trim();
   const lang = (info.split(/\s+/)[0] || '').toLowerCase();
   const line = t.map ? t.map[0] : 0;
+  // 结束行（不含）：最后一个块里的阅读位置按真实行数换算（linemap.js）
+  const end = t.map ? t.map[1] : line + 1;
   let code = t.content;
   if (lang === 'mermaid') {
     return `<div class="mermaid-block" data-line="${line}" data-hash="${hash(code)}"><pre class="mermaid-src">${esc(code)}</pre><div class="mermaid-svg"></div></div>\n`;
@@ -170,7 +172,7 @@ function fenceRenderer(tokens, idx) {
   const n = code.split('\n').length;
   const ln = n > 1 ? `<div class="ln" aria-hidden="true">${Array.from({ length: n }, (_, i) => i + 1).join('\n')}</div>` : '';
   const label = lang || 'text';
-  return `<div class="code-block" data-line="${line}"><div class="code-head"><span class="code-lang">${esc(label)}</span><button class="code-copy" type="button">复制</button></div>` +
+  return `<div class="code-block" data-line="${line}" data-line-end="${end}"><div class="code-head"><span class="code-lang">${esc(label)}</span><button class="code-copy" type="button">复制</button></div>` +
     `<div class="code-body">${ln}<pre><code class="hljs${lang ? ' language-' + esc(lang) : ''}">${html}</code></pre></div></div>\n`;
 }
 
