@@ -1,6 +1,6 @@
 [package]
 name = "postil"
-version = "0.5.0"
+version = "0.1.0"
 description = "Postil：Markdown 阅读、页边批注与 AI 协作"
 license = "GPL-3.0-only"
 edition = "2021"
