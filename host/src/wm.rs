@@ -32,7 +32,18 @@ pub fn emit_to<R: Runtime, S: Serialize + Clone>(app: &AppHandle<R>, label: &str
     }
 }
 
+/// 窗口还没就绪（页面没注册监听）时先存着，init_window 时补发
 pub fn toast<R: Runtime>(app: &AppHandle<R>, label: &str, msg: &str, error: bool) {
+    {
+        let c = core(app);
+        let mut st = c.lock();
+        if let Some(w) = st.win_mut(label) {
+            if !w.ready {
+                w.toasts.push((msg.to_string(), error));
+                return;
+            }
+        }
+    }
     emit_to(app, label, EV_TOAST, json!({ "msg": msg, "error": error }));
 }
 
@@ -74,10 +85,11 @@ impl WinInit {
     }
 }
 
+/// 窗口顶层导航只放行应用页面。本地图片是子资源，走 CSP 的 img-src，不经过这里；IPC 用 fetch，也不是导航
 fn is_app_url(url: &tauri::Url) -> bool {
     match url.scheme() {
-        "tauri" | "asset" => true,
-        "http" | "https" => matches!(url.host_str(), Some("tauri.localhost") | Some("asset.localhost") | Some("ipc.localhost")),
+        "tauri" => true,
+        "http" | "https" => url.host_str() == Some("tauri.localhost"),
         _ => false,
     }
 }
@@ -208,7 +220,8 @@ pub fn startup<R: Runtime>(app: &AppHandle<R>, req: OpenRequest) -> Result<(), S
     if let Some(s) = session {
         let n = s.windows.len();
         for (i, w) in s.windows.into_iter().enumerate() {
-            if w.tabs.is_empty() && n > 1 && i + 1 < n {
+            // 没有标签也没有工作区的窗口只恢复最上层那个
+            if w.tabs.is_empty() && w.workspace.is_none() && n > 1 && i + 1 < n {
                 continue;
             }
             let bounds = w.bounds.filter(|b| visible_on(b, &monitors));
@@ -588,6 +601,19 @@ mod tests {
         assert!(!visible_on(&Bounds { x: 100, y: -500, w: 800, h: 400 }, &mons));
         // 大部分在屏幕外，但标题栏还露出一截
         assert!(visible_on(&Bounds { x: 1700, y: 10, w: 800, h: 600 }, &mons));
+    }
+
+    #[test]
+    fn navigation_only_to_app_pages() {
+        let ok = |s: &str| is_app_url(&tauri::Url::parse(s).unwrap());
+        assert!(ok("http://tauri.localhost/index.html"));
+        assert!(ok("https://tauri.localhost/index.html"));
+        assert!(ok("tauri://localhost/index.html"));
+        assert!(!ok("http://asset.localhost/C%3A%5Cdocs%5Cx.html"));
+        assert!(!ok("asset://localhost/C%3A%5Cdocs%5Cx.html"));
+        assert!(!ok("http://ipc.localhost/plugin%3Aopener%7Copen_url"));
+        assert!(!ok("https://example.com/"));
+        assert!(!ok("file:///C:/docs/x.html"));
     }
 
     #[test]

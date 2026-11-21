@@ -39,7 +39,8 @@ pub fn init_window<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>) -> R
     if let Some(ws) = &w.workspace {
         let _ = app.asset_protocol_scope().allow_directory(ws, true);
     }
-    Ok(InitData {
+    let toasts = std::mem::take(&mut w.toasts);
+    let init = InitData {
         label: w.label.clone(),
         version: VERSION,
         platform: std::env::consts::OS,
@@ -49,7 +50,13 @@ pub fn init_window<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>) -> R
         data_dir: c.paths.data_dir.display().to_string(),
         portable: c.paths.portable,
         windows: n,
-    })
+    };
+    drop(st);
+    // 就绪前到达的提示：页面先注册监听再调用 init_window，这时发出去一定能收到
+    for (msg, error) in toasts {
+        wm::toast(&app, window.label(), &msg, error);
+    }
+    Ok(init)
 }
 
 #[tauri::command]
@@ -75,7 +82,8 @@ pub fn report_window<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, st
         t.sanitize();
         t.jump = None;
     }
-    st.remember_tabs(&tabs);
+    let prev = st.win(window.label()).map(|w| w.tabs.clone()).unwrap_or_default();
+    st.remember_tabs(&prev, &tabs);
     if let Some(w) = st.win_mut(window.label()) {
         w.active = state.active.filter(|a| *a < tabs.len());
         w.tabs = tabs;

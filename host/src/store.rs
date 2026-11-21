@@ -1,17 +1,19 @@
 //! 应用状态与持久化：窗口与标签（会话）、每个文件的状态、最近关闭
 //!
-//! 写盘策略：状态变化后 400ms 内合并成一次原子写入；退出时同步写一次。
-//! 进程被强制结束时，最多丢失最后不到 1 秒的滚动位置。
+//! 写盘策略：状态变化后空闲 400ms 合并成一次原子写入；持续变化时，距第一次变化最多 1 秒必写一次；
+//! 退出时同步写一次。进程被强制结束时，最多丢失最后约 1 秒的变化。
 use crate::model::*;
 use crate::paths::Paths;
 use crate::util::{now_ms, path_key, write_atomic};
 use std::collections::HashMap;
 use std::fs;
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const FILE_STATE_MAX: usize = 500;
+const SAVE_IDLE: Duration = Duration::from_millis(400);
+const SAVE_MAX: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, Default)]
 pub struct Win {
@@ -29,6 +31,8 @@ pub struct Win {
     pub maximize_on_show: bool,
     /// 因为标签全部拖到别的窗口而关闭：不进“最近关闭”
     pub merged: bool,
+    /// 就绪前要显示的提示（消息, 是否错误），init_window 时补发
+    pub toasts: Vec<(String, bool)>,
 }
 
 impl Win {
@@ -110,24 +114,36 @@ impl State {
         self.files.get(&path_key(path))
     }
 
-    /// 根据前端上报的标签更新每个文件的状态
-    pub fn remember_tabs(&mut self, tabs: &[TabState]) {
+    /// 根据前端上报的标签更新每个文件的状态。
+    /// `prev` 是这个窗口上一次上报的标签：只采用相对它真正变化了的字段，同一文件开在多个窗口时，
+    /// 后台标签的旧值不会盖掉别的窗口里更新的改动。本窗口新出现的标签（新打开、拖入、重新打开）
+    /// 只在还没有文件状态时建档，它的状态本来就来自已有的文件状态或别的窗口
+    pub fn remember_tabs(&mut self, prev: &[TabState], tabs: &[TabState]) {
         for t in tabs {
             let Some(p) = &t.path else { continue };
-            let key = path_key(p);
-            let e = self.files.entry(key).or_insert_with(|| FileState {
+            let e = self.files.entry(path_key(p)).or_insert_with(|| FileState {
                 path: p.clone(),
-                mode: "read".into(),
-                line: 0.0,
-                zoom: 1.0,
-                encoding: None,
+                mode: t.mode.clone(),
+                line: t.line,
+                zoom: t.zoom,
+                encoding: t.encoding.clone(),
                 at: 0,
             });
             e.path = p.clone();
-            e.mode = t.mode.clone();
-            e.line = t.line;
-            e.zoom = t.zoom;
-            e.encoding = t.encoding.clone();
+            if let Some(o) = prev.iter().find(|o| !o.id.is_empty() && o.id == t.id && o.path == t.path) {
+                if o.mode != t.mode {
+                    e.mode = t.mode.clone();
+                }
+                if o.line != t.line {
+                    e.line = t.line;
+                }
+                if o.zoom != t.zoom {
+                    e.zoom = t.zoom;
+                }
+                if o.encoding != t.encoding {
+                    e.encoding = t.encoding.clone();
+                }
+            }
             if let Some(s) = t.seen {
                 e.at = e.at.max(s);
             }
@@ -215,14 +231,7 @@ impl Core {
             .name("postil-saver".into())
             .spawn(move || {
                 while rx.recv().is_ok() {
-                    // 合并 400ms 内的连续变化
-                    loop {
-                        match rx.recv_timeout(Duration::from_millis(400)) {
-                            Ok(()) => continue,
-                            Err(RecvTimeoutError::Timeout) => break,
-                            Err(RecvTimeoutError::Disconnected) => break,
-                        }
-                    }
+                    coalesce(&rx, SAVE_IDLE, SAVE_MAX);
                     me.save_now();
                 }
             })
@@ -250,6 +259,17 @@ impl Core {
             if let Err(e) = write_atomic(&self.paths.file_state_file(), &j) {
                 crate::log_err!("保存文件状态失败：{e}");
             }
+        }
+    }
+}
+
+/// 收到第一个变化后继续合并：空闲满 idle，或距第一个变化满 max，就返回去写盘
+fn coalesce(rx: &Receiver<()>, idle: Duration, max: Duration) {
+    let start = Instant::now();
+    loop {
+        let left = max.saturating_sub(start.elapsed());
+        if left.is_zero() || rx.recv_timeout(idle.min(left)).is_err() {
+            return;
         }
     }
 }
@@ -296,12 +316,57 @@ mod tests {
         let tabs: Vec<TabState> = (0..FILE_STATE_MAX + 60)
             .map(|i| { let mut t = tab(&format!("f{i}.md"), i as f64); t.seen = Some(i as u64); t })
             .collect();
-        st.remember_tabs(&tabs);
+        st.remember_tabs(&[], &tabs);
         assert!(st.files.len() <= FILE_STATE_MAX + 50);
         // 最新的保留
         let last = format!("f{}.md", FILE_STATE_MAX + 59);
         assert!(st.file_state(&last).is_some());
         assert_eq!(st.file_state(&last).unwrap().line, (FILE_STATE_MAX + 59) as f64);
+    }
+
+    #[test]
+    fn background_tab_does_not_overwrite_newer_state() {
+        let mut st = State::default();
+        let a = TabState { id: "a1".into(), ..tab("C:/docs/x.md", 5.0) };
+        let b = TabState { id: "b1".into(), ..tab("C:/docs/x.md", 5.0) };
+        st.remember_tabs(&[], &[a.clone()]);
+        // 窗口 B 切到源码、滚到第 9 行
+        let b2 = TabState { mode: "source".into(), line: 9.0, ..b.clone() };
+        st.remember_tabs(&[b.clone()], &[b2]);
+        // 窗口 A 因为新建空白标签再次上报，x.md 这个后台标签没有变化
+        st.remember_tabs(&[a.clone()], &[a.clone(), TabState { id: "a2".into(), ..Default::default() }]);
+        let f = st.file_state("C:/docs/x.md").unwrap();
+        assert_eq!((f.mode.as_str(), f.line), ("source", 9.0));
+        // A 里真正改了缩放：只写回缩放
+        st.remember_tabs(&[a.clone()], &[TabState { zoom: 1.5, ..a.clone() }]);
+        let f = st.file_state("C:/docs/x.md").unwrap();
+        assert_eq!((f.mode.as_str(), f.line, f.zoom), ("source", 9.0, 1.5));
+    }
+
+    #[test]
+    fn coalesce_caps_wait_under_continuous_changes() {
+        let (tx, rx) = channel();
+        let h = std::thread::spawn(move || {
+            for _ in 0..40 {
+                let _ = tx.send(());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        rx.recv().unwrap();
+        let t0 = Instant::now();
+        coalesce(&rx, Duration::from_millis(400), Duration::from_millis(1000));
+        let e = t0.elapsed();
+        assert!(e >= Duration::from_millis(900) && e < Duration::from_millis(1400), "{e:?}");
+        h.join().unwrap();
+        // 只有一个变化：空闲 400ms 就返回
+        let (tx, rx) = channel();
+        tx.send(()).unwrap();
+        rx.recv().unwrap();
+        let t0 = Instant::now();
+        coalesce(&rx, Duration::from_millis(400), Duration::from_millis(1000));
+        let e = t0.elapsed();
+        assert!(e >= Duration::from_millis(380) && e < Duration::from_millis(800), "{e:?}");
+        drop(tx);
     }
 
     #[test]
