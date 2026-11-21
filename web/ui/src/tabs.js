@@ -1,0 +1,401 @@
+// 标签管理（F1-01、F1-03）：标签栏、切换、关闭与重新打开、拖动排序、拖出成新窗口 / 合并到别的窗口
+import { invoke } from './ipc.js';
+import { el, basename, toast } from './util.js';
+import { DocView } from './docview.js';
+import { StartPage } from './startpage.js';
+import { showMenu } from './menu.js';
+
+const KNOWN = new Set(['id', 'path', 'mode', 'line', 'zoom', 'encoding', 'jump', 'seen']);
+let seq = 0;
+const newId = () => 't' + Date.now().toString(36) + (++seq).toString(36);
+const key = (p) => String(p || '').replace(/\//g, '\\').toLowerCase();
+
+export class TabManager {
+  constructor({ tabsEl, viewsEl, onActive, onCommand }) {
+    this.tabsEl = tabsEl;
+    this.viewsEl = viewsEl;
+    this.onActive = onActive;
+    this.onCommand = onCommand;
+    this.tabs = [];
+    this.activeId = null;
+    this.workspace = null;
+    this.replaceStart = null;
+    this.start = new StartPage(this);
+    viewsEl.append(this.start.el);
+    this.hooks = {
+      changed: (view, structural) => this.changed(structural),
+      status: (view) => { if (view.tab.id === this.activeId) this.onActive(this.active()); },
+    };
+    this.reportTimer = 0;
+    this.reportQueued = false;
+    tabsEl.addEventListener('wheel', (e) => {
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) { tabsEl.scrollLeft += e.deltaY; e.preventDefault(); }
+    }, { passive: false });
+    tabsEl.addEventListener('dblclick', (e) => { if (e.target === tabsEl) this.newTab(); });
+  }
+
+  cmd(name) { this.onCommand(name); }
+
+  active() { return this.tabs.find((t) => t.id === this.activeId) || null; }
+
+  byPath(path) { const k = key(path); return this.tabs.find((t) => t.path && key(t.path) === k) || null; }
+
+  // ---------- 状态上报 ----------
+  serialize(t) {
+    const line = t.view && t.id === this.activeId && t.view.data ? t.view.currentLine() : t.line;
+    const out = { ...t.extra, id: t.id, path: t.path, mode: t.mode, line: Math.round(line * 100) / 100, zoom: t.zoom };
+    if (t.encoding) out.encoding = t.encoding;
+    if (t.seen) out.seen = t.seen;
+    return out;
+  }
+
+  snapshot() {
+    const i = this.tabs.findIndex((t) => t.id === this.activeId);
+    return { tabs: this.tabs.map((t) => this.serialize(t)), active: i < 0 ? null : i, workspace: this.workspace };
+  }
+
+  /** structural：标签增删、切换、模式变化，马上上报；滚动只做延迟上报 */
+  changed(structural) {
+    if (structural) {
+      if (this.reportQueued) return;
+      this.reportQueued = true;
+      queueMicrotask(() => { this.reportQueued = false; this.reportNow(); });
+    } else {
+      clearTimeout(this.reportTimer);
+      this.reportTimer = setTimeout(() => this.reportNow(), 300);
+    }
+  }
+
+  reportNow() {
+    clearTimeout(this.reportTimer);
+    return invoke('report_window', { state: this.snapshot() }).catch(() => {});
+  }
+
+  // ---------- 增删 ----------
+  make(state) {
+    const t = {
+      id: state.id || newId(),
+      path: state.path || null,
+      mode: ['read', 'source', 'split'].includes(state.mode) ? state.mode : 'read',
+      line: Number(state.line) || 0,
+      zoom: Number(state.zoom) || 1,
+      encoding: state.encoding || null,
+      jump: state.jump ?? null,
+      seen: state.seen || 0,
+      extra: {},
+    };
+    for (const [k, v] of Object.entries(state)) if (!KNOWN.has(k)) t.extra[k] = v;
+    if (this.tabs.some((x) => x.id === t.id)) t.id = newId();
+    t.el = this.tabEl(t);
+    if (t.path) {
+      t.view = new DocView(t, this.hooks);
+      this.viewsEl.append(t.view.el);
+    }
+    return t;
+  }
+
+  /**
+   * 加入一组标签；已经打开的同一文件只切过去（并处理跳转行）
+   * @returns 最后一个加入或命中的标签
+   */
+  add(states, { index = null, activate = true, activeIndex = null } = {}) {
+    let last = null;
+    let at = index == null ? this.tabs.length : Math.max(0, Math.min(index, this.tabs.length));
+    const added = [];
+    for (const s of states) {
+      const hit = s.path ? this.byPath(s.path) : null;
+      if (hit) {
+        if (s.jump != null) this.jumpTo(hit, s.jump);
+        last = hit;
+        continue;
+      }
+      const t = this.make(s);
+      this.tabs.splice(at, 0, t);
+      this.tabsEl.insertBefore(t.el, this.tabsEl.children[at] || null);
+      at++;
+      added.push(t);
+      last = t;
+    }
+    if (activeIndex != null && this.tabs[activeIndex]) this.activate(this.tabs[activeIndex].id);
+    else if (activate && last) this.activate(last.id);
+    this.changed(true);
+    return last;
+  }
+
+  jumpTo(t, jump) {
+    t.jump = jump;
+    if (t.view && t.view.data) {
+      t.line = Math.max(0, jump - 1);
+      t.jump = null;
+      if (t.id === this.activeId) {
+        t.view.scrollToLine(t.line);
+        t.view.map.flashLine(t.line);
+      } else {
+        t.view.saved = null;
+      }
+    }
+  }
+
+  newTab() {
+    const t = this.add([{ path: null }]);
+    return t;
+  }
+
+  close(id, { record = true } = {}) {
+    const i = this.tabs.findIndex((t) => t.id === id);
+    if (i < 0) return;
+    const t = this.tabs[i];
+    if (record && t.path) {
+      invoke('push_closed', { tab: this.serialize(t), index: i }).catch(() => {});
+    }
+    const wasActive = t.id === this.activeId;
+    this.tabs.splice(i, 1);
+    t.el.remove();
+    if (t.view) t.view.dispose();
+    if (wasActive) {
+      this.activeId = null;
+      const next = this.tabs[i] || this.tabs[i - 1];
+      if (next) this.activate(next.id);
+      else this.showStart();
+    }
+    this.changed(true);
+  }
+
+  closeOthers(id) {
+    for (const t of this.tabs.slice()) if (t.id !== id) this.close(t.id);
+  }
+
+  closeRight(id) {
+    const i = this.tabs.findIndex((t) => t.id === id);
+    for (const t of this.tabs.slice(i + 1)) this.close(t.id);
+  }
+
+  closeActiveOrWindow() {
+    const t = this.active();
+    if (t) this.close(t.id);
+    else invoke('close_window', { merged: false });
+  }
+
+  move(id, to) {
+    const i = this.tabs.findIndex((t) => t.id === id);
+    if (i < 0) return;
+    const [t] = this.tabs.splice(i, 1);
+    to = Math.max(0, Math.min(to, this.tabs.length));
+    this.tabs.splice(to, 0, t);
+    this.tabsEl.replaceChildren(...this.tabs.map((x) => x.el));
+    this.changed(true);
+  }
+
+  // ---------- 切换 ----------
+  activate(id) {
+    const t = this.tabs.find((x) => x.id === id);
+    if (!t) return;
+    const prev = this.active();
+    if (prev && prev !== t && prev.view) prev.view.beforeHide();
+    this.activeId = id;
+    t.seen = Date.now();
+    for (const x of this.tabs) {
+      const on = x === t;
+      x.el.classList.toggle('active', on);
+      x.el.setAttribute('aria-selected', on ? 'true' : 'false');
+      if (x.view) x.view.el.classList.toggle('active', on);
+    }
+    this.start.el.classList.toggle('active', !t.view);
+    if (t.view) {
+      t.view.afterShow();
+      if (!t.view.loading) t.view.ensureLoaded();
+    } else {
+      this.start.refresh();
+    }
+    t.el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    this.onActive(t);
+    this.changed(true);
+  }
+
+  showStart() {
+    for (const x of this.tabs) x.view && x.view.el.classList.remove('active');
+    this.start.el.classList.add('active');
+    this.start.refresh();
+    this.onActive(null);
+  }
+
+  step(d) {
+    if (!this.tabs.length) return;
+    const i = this.tabs.findIndex((t) => t.id === this.activeId);
+    const n = this.tabs.length;
+    this.activate(this.tabs[((i < 0 ? 0 : i) + d + n) % n].id);
+  }
+
+  nth(i) {
+    const t = i < 0 ? this.tabs[this.tabs.length - 1] : this.tabs[i];
+    if (t) this.activate(t.id);
+  }
+
+  // ---------- 来自 Rust 的事件 ----------
+  handleOpen({ tabs, workspace }) {
+    if (workspace) this.setWorkspace(workspace);
+    if (tabs && tabs.length) {
+      const replace = this.replaceStart;
+      this.replaceStart = null;
+      this.add(tabs);
+      const st = replace && this.tabs.find((t) => t.id === replace);
+      if (st && !st.path) this.close(st.id, { record: false });
+    } else if (workspace && !this.active()?.path) {
+      this.start.refresh();
+    }
+  }
+
+  activatePath(path, jump) {
+    const t = this.byPath(path);
+    if (!t) return;
+    if (jump != null) this.jumpTo(t, jump);
+    this.activate(t.id);
+  }
+
+  adopt({ tab, clientX }) {
+    const others = this.tabs;
+    let i = 0;
+    for (const o of others) {
+      const r = o.el.getBoundingClientRect();
+      if (clientX > r.left + r.width / 2) i++;
+    }
+    tab.id = '';
+    this.add([tab], { index: i });
+  }
+
+  setWorkspace(ws) {
+    this.workspace = ws;
+    this.start.dir = ws;
+    this.changed(true);
+    this.onActive(this.active());
+  }
+
+  openFromStart(path) {
+    const t = this.active();
+    this.replaceStart = t && !t.path ? t.id : null;
+    invoke('open_paths', { items: [{ path }], newWindow: false }).catch((e) => toast(String(e), { error: true }));
+  }
+
+  // ---------- 标签元素 ----------
+  tabEl(t) {
+    const e = el('div', 'tab', { role: 'tab', 'data-id': t.id });
+    const title = el('span', 'tab-title');
+    const close = el('button', 'tab-close', { type: 'button', title: '关闭 (Ctrl+W)', 'aria-label': '关闭' });
+    close.innerHTML = '<svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg>';
+    e.append(title, close);
+    title.textContent = t.path ? basename(t.path) : '新标签页';
+    e.title = t.path || '新标签页';
+    close.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+    close.addEventListener('click', (ev) => { ev.stopPropagation(); this.close(t.id); });
+    e.addEventListener('pointerdown', (ev) => this.onPointer(ev, t));
+    e.addEventListener('mousedown', (ev) => { if (ev.button === 1) ev.preventDefault(); });
+    e.addEventListener('auxclick', (ev) => { if (ev.button === 1) { ev.preventDefault(); this.close(t.id); } });
+    e.addEventListener('contextmenu', (ev) => { ev.preventDefault(); ev.stopPropagation(); this.tabMenu(t, ev); });
+    return e;
+  }
+
+  tabMenu(t, ev) {
+    const i = this.tabs.indexOf(t);
+    showMenu([
+      { label: '关闭', kbd: 'Ctrl+W', action: () => this.close(t.id) },
+      { label: '关闭其他标签', disabled: this.tabs.length < 2, action: () => this.closeOthers(t.id) },
+      { label: '关闭右侧标签', disabled: i === this.tabs.length - 1, action: () => this.closeRight(t.id) },
+      { sep: true },
+      { label: '移到新窗口', disabled: this.tabs.length < 2, action: () => this.toNewWindow(t) },
+      { sep: true },
+      { label: '复制路径', disabled: !t.path, action: () => navigator.clipboard.writeText(t.path).then(() => toast('已复制路径')) },
+      { label: '在资源管理器中显示', disabled: !t.path, action: () => invoke('reveal_path', { path: t.path }).catch((e) => toast(String(e), { error: true })) },
+    ], { x: ev.clientX, y: ev.clientY });
+  }
+
+  async toNewWindow(t) {
+    if (this.tabs.length < 2) return;
+    await this.detach(t, null, true);
+  }
+
+  // ---------- 拖动 ----------
+  onPointer(ev, t) {
+    if (ev.button !== 0) return;
+    this.activate(t.id);
+    const tabEl = t.el;
+    const sx = ev.clientX, sy = ev.clientY;
+    let mode = null;
+    let target = this.tabs.indexOf(t);
+    const ghost = document.getElementById('tab-ghost');
+    try { tabEl.setPointerCapture(ev.pointerId); } catch { /* 已释放 */ }
+
+    const move = (e) => {
+      const dx = e.clientX - sx, dy = e.clientY - sy;
+      if (!mode && Math.hypot(dx, dy) < 6) return;
+      const bar = this.tabsEl.getBoundingClientRect();
+      const inBand = e.clientY > bar.top - 30 && e.clientY < bar.bottom + 30 && e.clientX >= 0 && e.clientX <= innerWidth;
+      if (inBand) {
+        if (mode !== 'reorder') {
+          mode = 'reorder';
+          document.body.classList.remove('tab-detaching');
+          ghost.hidden = true;
+          tabEl.classList.add('dragging');
+        }
+        tabEl.style.setProperty('--dx', dx + 'px');
+        target = 0;
+        for (const o of this.tabs) {
+          if (o === t) continue;
+          const orect = o.el.getBoundingClientRect();
+          if (e.clientX > orect.left + orect.width / 2) target++;
+        }
+      } else {
+        if (mode !== 'detach') {
+          mode = 'detach';
+          tabEl.style.removeProperty('--dx');
+          tabEl.classList.add('dragging');
+          document.body.classList.add('tab-detaching');
+          ghost.textContent = t.path ? basename(t.path) : '新标签页';
+          ghost.hidden = false;
+        }
+        ghost.style.transform = `translate(${e.clientX + 14}px, ${e.clientY + 10}px)`;
+      }
+    };
+    const cleanup = () => {
+      tabEl.removeEventListener('pointermove', move);
+      tabEl.removeEventListener('pointerup', up);
+      tabEl.removeEventListener('pointercancel', cancel);
+      window.removeEventListener('keydown', esc, true);
+      tabEl.classList.remove('dragging');
+      tabEl.style.removeProperty('--dx');
+      document.body.classList.remove('tab-detaching');
+      ghost.hidden = true;
+    };
+    const up = () => {
+      cleanup();
+      if (mode === 'reorder') this.move(t.id, target);
+      else if (mode === 'detach') this.detach(t);
+    };
+    const cancel = () => { cleanup(); };
+    const esc = (e) => { if (e.key === 'Escape') { e.preventDefault(); mode = null; cleanup(); } };
+    tabEl.addEventListener('pointermove', move);
+    tabEl.addEventListener('pointerup', up);
+    tabEl.addEventListener('pointercancel', cancel);
+    window.addEventListener('keydown', esc, true);
+  }
+
+  /**
+   * 把标签交给 Rust：落在别的 Postil 窗口上就并过去，落在空白处就新建窗口
+   * @param cursor [x, y] 屏幕物理像素；不传时 Rust 读取当前光标位置
+   */
+  async detach(t, cursor = null, forceNew = false) {
+    if (!t.path) { if (this.tabs.length > 1) this.close(t.id, { record: false }); return { action: 'none' }; }
+    const last = this.tabs.length === 1;
+    let r;
+    try {
+      r = await invoke('tab_drop', { tab: this.serialize(t), last, cursor, newWindow: forceNew });
+    } catch (e) {
+      toast(String(e), { error: true });
+      return { action: 'none' };
+    }
+    if (r.action === 'moved') {
+      this.close(t.id, { record: false });
+      if (!this.tabs.length) invoke('close_window', { merged: true });
+    }
+    return r;
+  }
+}

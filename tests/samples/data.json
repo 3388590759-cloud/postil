@@ -1,0 +1,4 @@
+{
+  "name": "postil",
+  "modes": ["read", "source", "split"]
+}

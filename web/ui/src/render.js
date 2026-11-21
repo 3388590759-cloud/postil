@@ -1,0 +1,247 @@
+// Markdown → 安全 HTML：markdown-it 插件链 + 源码行号 + 提示卡片 + 中文换行 + DOMPurify
+// 从 MdReader 0.2 迁移；本地资源改走 Tauri 的 asset 协议，链接点击由 docview.js 统一处理
+import { esc, hash } from './util.js';
+import { fileSrc } from './ipc.js';
+
+const { MarkdownIt, anchor, taskLists, footnote, frontMatter, cjkFriendly, katexPlugin, katex, hljs, DOMPurify } = window.PostilV;
+
+// ---------- 路径 ----------
+const ABS_WIN = /^[a-zA-Z]:[\\/]/;
+const UNC = /^(\\\\|\/\/)[^\\/]/;
+const SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+function safeDecode(s) {
+  try { return decodeURIComponent(s); } catch { return s; }
+}
+
+/** 把相对路径拼到目录上，处理 . 和 ..；分隔符跟随 base */
+export function joinPath(base, rel) {
+  const win = /\\/.test(base) || ABS_WIN.test(base);
+  const sep = win ? '\\' : '/';
+  const isUnc = UNC.test(base);
+  const parts = String(base || '').split(/[\\/]/).filter((p, i) => p !== '' || i === 0);
+  for (const seg of String(rel).split(/[\\/]/)) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') { if (parts.length > (isUnc ? 4 : 1)) parts.pop(); continue; }
+    parts.push(seg);
+  }
+  let out = parts.join(sep);
+  if (isUnc && !out.startsWith(sep + sep)) out = sep + sep + out.replace(/^[\\/]+/, '');
+  if (!win && !out.startsWith('/')) out = '/' + out;
+  return out;
+}
+
+/** 文档里的本地引用（相对 / 绝对 / file:）→ 绝对路径；不是本地路径返回 null */
+export function toLocalPath(ref, baseDir) {
+  if (!ref) return null;
+  let s = String(ref).trim();
+  if (s.startsWith('#')) return null;
+  if (/^file:/i.test(s)) {
+    s = safeDecode(s.replace(/^file:\/*/i, ''));
+    if (/^[a-zA-Z]:/.test(s)) return s.replace(/\//g, '\\');
+    return /^\//.test(ref.replace(/^file:\/\//i, '')) && !/^[a-zA-Z]:/.test(s) ? '/' + s : '\\\\' + s.replace(/\//g, '\\');
+  }
+  s = safeDecode(s);
+  if (ABS_WIN.test(s)) return s.replace(/\//g, '\\');
+  if (UNC.test(s)) return s.replace(/\//g, '\\');
+  if (s.startsWith('/') && !/\\/.test(baseDir || '')) return s;
+  if (SCHEME.test(s)) return null;
+  if (!baseDir) return null;
+  return joinPath(baseDir, s);
+}
+
+export function splitHash(ref) {
+  const i = ref.indexOf('#');
+  return i < 0 ? [ref, ''] : [ref.slice(0, i), ref.slice(i + 1)];
+}
+
+function resourceUrl(src, baseDir) {
+  if (!src) return src;
+  if (/^(https?:|data:|blob:)/i.test(src)) return src;
+  const [p] = splitHash(src.split('?')[0]);
+  const local = toLocalPath(p, baseDir);
+  return local ? fileSrc(local) : src;
+}
+
+// ---------- slug（兼容 GitHub 中文锚点） ----------
+export function slugify(s) {
+  return String(s).trim().toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}\p{Pc}\- ]/gu, '')
+    .replace(/ /g, '-');
+}
+
+// ---------- 自定义规则 ----------
+const CJK = /[⺀-⿿　-〿぀-ヿ㄀-ㄯ㈀-鿿가-힯豈-﫿︰-﹏＀-￯]/;
+
+function cjkSoftBreak(state) {
+  for (const tok of state.tokens) {
+    if (tok.type !== 'inline' || !tok.children) continue;
+    const ch = tok.children;
+    for (let i = 0; i < ch.length; i++) {
+      if (ch[i].type !== 'softbreak') continue;
+      let a = '', b = '';
+      for (let j = i - 1; j >= 0; j--) { if (ch[j].content) { a = ch[j].content.slice(-1); break; } if (ch[j].type === 'softbreak') break; }
+      for (let j = i + 1; j < ch.length; j++) { if (ch[j].content) { b = ch[j].content[0]; break; } if (ch[j].type === 'softbreak') break; }
+      if (CJK.test(a) && CJK.test(b)) {
+        ch[i].type = 'text';
+        ch[i].content = '';
+      }
+    }
+  }
+}
+
+const GH_ALERTS = {
+  NOTE: ['note', '说明'], TIP: ['tip', '提示'], IMPORTANT: ['important', '重要'],
+  WARNING: ['warn', '警告'], CAUTION: ['danger', '注意'],
+};
+
+const EMOJI_CALLOUTS = [
+  [/^(⚠️|⚠)/u, 'warn'],
+  [/^💡/u, 'tip'],
+  [/^(❗|‼️|‼|🚫|⛔|❌|🔴|🛑)/u, 'danger'],
+  [/^(✅|✔️|✔|🟢)/u, 'success'],
+  [/^(ℹ️|ℹ|📌|📝|🔎|🔍|📎)/u, 'note'],
+  [/^(🔥|⭐|🌟|📢)/u, 'important'],
+];
+
+function calloutRule(state) {
+  const toks = state.tokens;
+  for (let i = 0; i < toks.length; i++) {
+    if (toks[i].type !== 'blockquote_open') continue;
+    const p = toks[i + 1], inl = toks[i + 2];
+    if (!p || p.type !== 'paragraph_open' || !inl || inl.type !== 'inline') continue;
+    const m = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*/i.exec(inl.content);
+    if (m) {
+      const key = m[1].toUpperCase();
+      const [kind, label] = GH_ALERTS[key];
+      let need = m[0].length;
+      const ch = inl.children || [];
+      while (need > 0 && ch.length && ch[0].type === 'text') {
+        if (ch[0].content.length <= need) { need -= ch[0].content.length; ch.shift(); }
+        else { ch[0].content = ch[0].content.slice(need); need = 0; }
+      }
+      if (ch.length && (ch[0].type === 'softbreak' || ch[0].type === 'hardbreak')) ch.shift();
+      inl.content = inl.content.slice(m[0].length).replace(/^\r?\n/, '');
+      toks[i].attrJoin('class', `callout callout-${kind}`);
+      toks[i].meta = { calloutTitle: label, calloutTitleEn: key };
+      if (!ch.length) { p.hidden = true; toks[i + 3] && (toks[i + 3].hidden = true); }
+      continue;
+    }
+    const txt = inl.content.replace(/^(\*\*|__)/, '').trimStart();
+    for (const [re, kind] of EMOJI_CALLOUTS) {
+      if (re.test(txt)) { toks[i].attrJoin('class', `callout callout-${kind}`); break; }
+    }
+  }
+}
+
+function lineAttrs(state) {
+  for (const t of state.tokens) {
+    if (t.map && t.block && t.nesting >= 0 && t.type !== 'inline') t.attrSet('data-line', String(t.map[0]));
+  }
+}
+
+function renderKatexBlock(tex) {
+  try {
+    return katex.renderToString(tex, { displayMode: true, throwOnError: false, strict: 'ignore', output: 'htmlAndMathml' });
+  } catch (e) {
+    return `<span class="math-error">${esc(e.message)}</span>`;
+  }
+}
+
+function fenceRenderer(tokens, idx) {
+  const t = tokens[idx];
+  const info = (t.info || '').trim();
+  const lang = (info.split(/\s+/)[0] || '').toLowerCase();
+  const line = t.map ? t.map[0] : 0;
+  let code = t.content;
+  if (lang === 'mermaid') {
+    return `<div class="mermaid-block" data-line="${line}" data-hash="${hash(code)}"><pre class="mermaid-src">${esc(code)}</pre><div class="mermaid-svg"></div></div>\n`;
+  }
+  if (lang === 'math' || lang === 'katex' || (lang === 'tex' && /\\\w/.test(code))) {
+    return `<div class="math-block" data-line="${line}">${renderKatexBlock(code)}</div>\n`;
+  }
+  if (code.endsWith('\n')) code = code.slice(0, -1);
+  let html;
+  if (lang && lang !== 'plaintext' && hljs.getLanguage(lang)) {
+    try { html = hljs.highlight(code, { language: lang, ignoreIllegals: true }).value; } catch { html = esc(code); }
+  } else {
+    html = esc(code);
+  }
+  const n = code.split('\n').length;
+  const ln = n > 1 ? `<div class="ln" aria-hidden="true">${Array.from({ length: n }, (_, i) => i + 1).join('\n')}</div>` : '';
+  const label = lang || 'text';
+  return `<div class="code-block" data-line="${line}"><div class="code-head"><span class="code-lang">${esc(label)}</span><button class="code-copy" type="button">复制</button></div>` +
+    `<div class="code-body">${ln}<pre><code class="hljs${lang ? ' language-' + esc(lang) : ''}">${html}</code></pre></div></div>\n`;
+}
+
+function createMd() {
+  const md = new MarkdownIt({ html: true, linkify: true, typographer: false });
+  const origValidate = md.validateLink.bind(md);
+  md.validateLink = (url) => /^file:/i.test(url.trim()) || origValidate(url);
+
+  md.use(cjkFriendly);
+  md.use(frontMatter, () => {});
+  md.use(katexPlugin, { throwOnError: false, strict: 'ignore', output: 'htmlAndMathml' });
+  md.use(anchor, { slugify, tabIndex: false });
+  md.use(taskLists, { label: true });
+  md.use(footnote);
+  md.core.ruler.push('postil_callout', calloutRule);
+  md.core.ruler.push('postil_cjk_break', cjkSoftBreak);
+  md.core.ruler.push('postil_lines', lineAttrs);
+
+  const r = md.renderer.rules;
+  r.fence = fenceRenderer;
+  r.math_block = (tokens, idx) => {
+    const t = tokens[idx];
+    return `<div class="math-block" data-line="${t.map ? t.map[0] : 0}">${renderKatexBlock(t.content)}</div>\n`;
+  };
+  r.table_open = (tokens, idx, o, env, self) => '<div class="table-wrap">' + self.renderToken(tokens, idx, o);
+  r.table_close = (tokens, idx, o, env, self) => self.renderToken(tokens, idx, o) + '</div>\n';
+  r.blockquote_open = (tokens, idx, o, env, self) => {
+    const t = tokens[idx];
+    let s = self.renderToken(tokens, idx, o);
+    if (t.meta && t.meta.calloutTitle) {
+      s += `<div class="callout-title"><span class="ct-zh">${esc(t.meta.calloutTitle)}</span><span class="ct-en">${esc(t.meta.calloutTitleEn)}</span></div>\n`;
+    }
+    return s;
+  };
+  r.front_matter = (tokens, idx) => {
+    const t = tokens[idx];
+    return `<details class="front-matter" data-line="0"><summary>文档信息</summary><pre>${esc(t.meta || '')}</pre></details>\n`;
+  };
+  return md;
+}
+
+// ---------- 净化 ----------
+let sanitizeBase = '';
+DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
+  if (node.nodeName === 'IMG' && data.attrName === 'src') data.attrValue = resourceUrl(data.attrValue, sanitizeBase);
+  // 链接一律由页面拦截处理，不允许在新窗口打开
+  if (node.nodeName === 'A' && data.attrName === 'target') data.keepAttr = false;
+});
+
+const PURIFY = {
+  USE_PROFILES: { html: true, svg: true, svgFilters: true, mathMl: true },
+  ADD_ATTR: ['aria-hidden', 'encoding', 'loading', 'open'],
+  FORBID_TAGS: ['style', 'form', 'iframe', 'object', 'embed', 'base', 'meta', 'link', 'frame', 'frameset', 'script'],
+  ALLOW_DATA_ATTR: true,
+};
+
+let md = null;
+
+export function renderMarkdown(text, baseDir) {
+  if (!md) md = createMd();
+  sanitizeBase = baseDir || '';
+  const raw = md.render(String(text || ''), {});
+  return DOMPurify.sanitize(raw, PURIFY);
+}
+
+/** 非 Markdown 文件：整篇当作一个代码块或 Mermaid 图来显示（F10 的专用视图做好之前的兜底） */
+export function renderDocument(text, { kind, lang, baseDir }) {
+  if (kind === 'markdown') return renderMarkdown(text, baseDir);
+  const body = String(text || '').replace(/\r\n?/g, '\n');
+  const longest = Math.max(2, ...Array.from(body.matchAll(/`{3,}/g), (m) => m[0].length));
+  const fence = '`'.repeat(longest + 1);
+  const info = kind === 'mermaid' ? 'mermaid' : (lang || 'text');
+  return renderMarkdown(`${fence}${info}\n${body}\n${fence}\n`, baseDir);
+}

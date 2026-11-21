@@ -1,0 +1,570 @@
+//! 窗口与标签路由（F1-01 ~ F1-04、F1-07）
+//!
+//! - 每个窗口一个 WebView，标签在页面里实现；Rust 记录每个窗口上报的标签，用于会话保存、跨窗口去重
+//! - 打开请求默认交给最近激活的窗口；文件已经在某个窗口里打开时，直接切到那个标签
+//! - 标签拖出窗口：落点在另一个 Postil 窗口上就并入它，落在别处就新建窗口
+use crate::cli::{path_string, OpenItem, OpenRequest};
+use crate::model::*;
+use crate::platform;
+use crate::store::{Core, Win};
+use serde::Serialize;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, EventTarget, Manager, PhysicalPosition, PhysicalSize, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+
+pub const EV_OPEN: &str = "postil://open";
+pub const EV_ACTIVATE: &str = "postil://activate";
+pub const EV_ADOPT: &str = "postil://adopt-tab";
+pub const EV_DRAG: &str = "postil://drag";
+pub const EV_TOAST: &str = "postil://toast";
+
+const DEFAULT_W: f64 = 1120.0;
+const DEFAULT_H: f64 = 800.0;
+
+pub fn core<R: Runtime>(app: &AppHandle<R>) -> Arc<Core> {
+    app.state::<Arc<Core>>().inner().clone()
+}
+
+pub fn emit_to<R: Runtime, S: Serialize + Clone>(app: &AppHandle<R>, label: &str, ev: &str, payload: S) {
+    if let Err(e) = app.emit_to(EventTarget::webview_window(label), ev, payload) {
+        crate::log_err!("发送事件 {ev} 到 {label} 失败：{e}");
+    }
+}
+
+pub fn toast<R: Runtime>(app: &AppHandle<R>, label: &str, msg: &str, error: bool) {
+    emit_to(app, label, EV_TOAST, json!({ "msg": msg, "error": error }));
+}
+
+/// 新打开一个文件时的标签状态：恢复这个文件上次的模式、阅读位置和缩放（F1-04）
+pub fn make_tab(core: &Core, path: &str, jump: Option<u32>) -> TabState {
+    let st = core.lock();
+    let fs = st.file_state(path);
+    let mut t = TabState {
+        id: String::new(),
+        path: Some(path.to_string()),
+        mode: fs.map(|f| f.mode.clone()).unwrap_or_else(|| "read".into()),
+        line: fs.map(|f| f.line).unwrap_or(0.0),
+        zoom: fs.map(|f| f.zoom).unwrap_or(1.0),
+        encoding: fs.and_then(|f| f.encoding.clone()),
+        jump,
+        seen: None,
+        extra: Default::default(),
+    };
+    t.sanitize();
+    t
+}
+
+pub struct WinInit {
+    pub tabs: Vec<TabState>,
+    pub active: Option<usize>,
+    pub workspace: Option<String>,
+    pub bounds: Option<Bounds>,
+    pub maximized: bool,
+    pub activate: bool,
+    /// 新窗口的外框位置（物理像素），例如标签拖出的落点
+    pub at: Option<(i32, i32)>,
+    /// 新窗口的客户区尺寸（物理像素）
+    pub size: Option<(u32, u32)>,
+}
+
+impl WinInit {
+    pub fn empty(activate: bool) -> WinInit {
+        WinInit { tabs: vec![], active: None, workspace: None, bounds: None, maximized: false, activate, at: None, size: None }
+    }
+}
+
+fn is_app_url(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "tauri" | "asset" => true,
+        "http" | "https" => matches!(url.host_str(), Some("tauri.localhost") | Some("asset.localhost") | Some("ipc.localhost")),
+        _ => false,
+    }
+}
+
+pub fn create_window<R: Runtime>(app: &AppHandle<R>, init: WinInit) -> Result<String, String> {
+    let core = core(app);
+    let (label, cascade_from) = {
+        let mut st = core.lock();
+        let label = st.alloc_label();
+        let cascade = st.focus.first().cloned();
+        st.windows.push(Win {
+            label: label.clone(),
+            tabs: init.tabs,
+            active: init.active,
+            workspace: init.workspace,
+            bounds: init.bounds,
+            maximized: init.maximized,
+            activate_on_show: init.activate,
+            maximize_on_show: init.maximized,
+            ..Default::default()
+        });
+        st.touch_focus(&label);
+        (label, cascade)
+    };
+    let mut b = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
+        .title("Postil")
+        .inner_size(DEFAULT_W, DEFAULT_H)
+        .min_inner_size(520.0, 360.0)
+        .visible(false)
+        .focused(init.activate && !platform::no_activate())
+        .data_directory(core.paths.webview_dir())
+        .on_navigation(|url| {
+            let ok = is_app_url(url);
+            if !ok {
+                crate::log_info!("拦截页面跳转：{url}");
+            }
+            ok
+        })
+        .on_new_window(|url, _| {
+            crate::log_info!("拦截新窗口：{url}");
+            tauri::webview::NewWindowResponse::Deny
+        });
+    if init.bounds.is_none() && init.at.is_none() && cascade_from.is_none() {
+        b = b.center();
+    }
+    let win = b.build().map_err(|e| {
+        core.lock().remove_win(&label);
+        format!("创建窗口失败：{e}")
+    })?;
+    if let Some(bd) = init.bounds {
+        let _ = win.set_size(PhysicalSize::new(bd.w, bd.h));
+        let _ = win.set_position(PhysicalPosition::new(bd.x, bd.y));
+    } else {
+        if let Some((w, h)) = init.size {
+            let _ = win.set_size(PhysicalSize::new(w, h));
+        }
+        if let Some((x, y)) = init.at {
+            let _ = win.set_position(PhysicalPosition::new(x, y));
+        } else if let Some(prev) = cascade_from.and_then(|l| app.get_webview_window(&l)) {
+            if let (Ok(p), Ok(s)) = (prev.outer_position(), prev.scale_factor()) {
+                let d = (32.0 * s) as i32;
+                let _ = win.set_position(PhysicalPosition::new(p.x + d, p.y + d));
+            }
+        }
+    }
+    // 页面万一没有调用 show_window（脚本出错），3 秒后兜底显示
+    let app2 = app.clone();
+    let l2 = label.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let shown = core_shown(&app2, &l2);
+        if !shown {
+            if let Some(w) = app2.get_webview_window(&l2) {
+                crate::log_err!("窗口 {l2} 3 秒内未就绪，强制显示");
+                let _ = w.show();
+            }
+        }
+    });
+    Ok(label)
+}
+
+fn core_shown<R: Runtime>(app: &AppHandle<R>, label: &str) -> bool {
+    core(app).lock().win(label).map(|w| w.shown).unwrap_or(true)
+}
+
+/// 页面渲染好首屏后调用：显示窗口，需要时带到前台
+pub fn show<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    let (activate, first, maximize) = {
+        let c = core(app);
+        let mut st = c.lock();
+        match st.win_mut(label) {
+            Some(w) => {
+                let first = !w.shown;
+                w.shown = true;
+                let a = w.activate_on_show;
+                w.activate_on_show = false;
+                let m = w.maximize_on_show;
+                w.maximize_on_show = false;
+                (a, first, m)
+            }
+            None => (false, false, false),
+        }
+    };
+    if let Some(w) = app.get_webview_window(label) {
+        if first || activate {
+            let _ = w.show();
+        }
+        if maximize {
+            let _ = w.maximize();
+        }
+        if activate {
+            platform::bring_to_front(&w);
+        }
+    }
+}
+
+/// 启动：恢复上次的窗口和标签，再处理命令行里的打开请求
+pub fn startup<R: Runtime>(app: &AppHandle<R>, req: OpenRequest) -> Result<(), String> {
+    let core = core(app);
+    let session = core.lock().loaded.take();
+    let monitors: Vec<(i32, i32, u32, u32)> = app
+        .available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .map(|m| (m.position().x, m.position().y, m.size().width, m.size().height))
+        .collect();
+    let mut restored = 0;
+    if let Some(s) = session {
+        let n = s.windows.len();
+        for (i, w) in s.windows.into_iter().enumerate() {
+            if w.tabs.is_empty() && n > 1 && i + 1 < n {
+                continue;
+            }
+            let bounds = w.bounds.filter(|b| visible_on(b, &monitors));
+            create_window(
+                app,
+                WinInit {
+                    tabs: w.tabs,
+                    active: w.active,
+                    workspace: w.workspace,
+                    bounds,
+                    maximized: w.maximized,
+                    activate: i + 1 == n,
+                    at: None,
+                    size: None,
+                },
+            )?;
+            restored += 1;
+        }
+    }
+    let has_items = !req.items.is_empty();
+    if has_items || req.new_window {
+        open(app, req, None)?;
+    } else if restored == 0 {
+        create_window(app, WinInit::empty(true))?;
+    }
+    Ok(())
+}
+
+fn visible_on(b: &Bounds, monitors: &[(i32, i32, u32, u32)]) -> bool {
+    if monitors.is_empty() {
+        return true;
+    }
+    // 标题栏附近至少有 120×40 像素落在某个显示器上，才认为这个位置还能用
+    let (x0, y0, x1, y1) = (b.x, b.y, b.x + b.w as i32, b.y + 40);
+    monitors.iter().any(|(mx, my, mw, mh)| {
+        let (ax, ay, bx, by) = (*mx, *my, mx + *mw as i32, my + *mh as i32);
+        let w = x1.min(bx) - x0.max(ax);
+        let h = y1.min(by) - y0.max(ay);
+        w >= 120 && h >= 30
+    })
+}
+
+/// 处理打开请求（命令行、单实例转交、链接、打开对话框、拖放）
+/// `from`：发起请求的窗口；为 None 时交给最近激活的窗口
+pub fn open<R: Runtime>(app: &AppHandle<R>, req: OpenRequest, from: Option<String>) -> Result<(), String> {
+    let core = core(app);
+    let mut files: Vec<(String, Option<u32>)> = Vec::new();
+    let mut workspace: Option<String> = None;
+    let mut missing: Vec<String> = Vec::new();
+    for OpenItem { path, line } in req.items {
+        let p = PathBuf::from(&path);
+        if p.is_dir() {
+            workspace = Some(path_string(&p));
+        } else if p.is_file() {
+            if !files.iter().any(|(f, _)| crate::util::path_key(f) == crate::util::path_key(&path)) {
+                files.push((path, line));
+            }
+        } else {
+            missing.push(path);
+        }
+    }
+
+    // 已经打开的文件：切到那个标签。
+    // 外部打开（双击、命令行转交）在所有窗口里查重；窗口内发起的打开（链接、起始页、Ctrl+O、拖放）
+    // 就在这个窗口里打开，窗口内的查重由前端处理
+    let mut activations: Vec<(String, String, Option<u32>)> = Vec::new();
+    let mut new_tabs: Vec<TabState> = Vec::new();
+    for (path, line) in files {
+        let hit = if req.new_window || from.is_some() { None } else { core.lock().find_open(&path) };
+        match hit {
+            Some((label, _)) => activations.push((label, path, line)),
+            None => new_tabs.push(make_tab(&core, &path, line)),
+        }
+    }
+
+    let target = if req.new_window {
+        None
+    } else {
+        let st = core.lock();
+        from.filter(|l| st.win(l).is_some()).or_else(|| st.focus.iter().find(|l| st.win(l).is_some()).cloned())
+    };
+
+    let need_window = target.is_none() && (req.new_window || !new_tabs.is_empty() || workspace.is_some() || activations.is_empty());
+    let mut toast_to = target.clone();
+    if need_window {
+        let n = new_tabs.len();
+        let label = create_window(
+            app,
+            WinInit {
+                active: if n > 0 { Some(n - 1) } else { None },
+                tabs: new_tabs,
+                workspace,
+                ..WinInit::empty(true)
+            },
+        )?;
+        toast_to = Some(label);
+    } else if let Some(label) = &target {
+        if !new_tabs.is_empty() || workspace.is_some() {
+            deliver_open(app, label, new_tabs, workspace);
+        }
+        if activations.is_empty() || activations.iter().all(|(l, _, _)| l != label) {
+            if let Some(w) = app.get_webview_window(label) {
+                platform::bring_to_front(&w);
+            }
+        }
+    }
+    for (label, path, line) in activations {
+        deliver_activate(app, &label, &path, line);
+        if let Some(w) = app.get_webview_window(&label) {
+            platform::bring_to_front(&w);
+        }
+    }
+    if !missing.is_empty() {
+        if let Some(l) = toast_to {
+            let names: Vec<String> = missing.iter().map(|m| Path::new(m).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(m.clone())).collect();
+            toast(app, &l, &format!("找不到文件：{}", names.join("、")), true);
+        }
+    }
+    Ok(())
+}
+
+fn deliver_open<R: Runtime>(app: &AppHandle<R>, label: &str, tabs: Vec<TabState>, workspace: Option<String>) {
+    let core = core(app);
+    let ready = {
+        let mut st = core.lock();
+        match st.win_mut(label) {
+            Some(w) if !w.ready => {
+                w.tabs.extend(tabs.iter().cloned());
+                if !w.tabs.is_empty() && !tabs.is_empty() {
+                    w.active = Some(w.tabs.len() - 1);
+                }
+                if workspace.is_some() {
+                    w.workspace = workspace.clone();
+                }
+                false
+            }
+            Some(_) => true,
+            None => false,
+        }
+    };
+    if ready {
+        emit_to(app, label, EV_OPEN, json!({ "tabs": tabs, "workspace": workspace }));
+    }
+    core.touch();
+}
+
+fn deliver_activate<R: Runtime>(app: &AppHandle<R>, label: &str, path: &str, jump: Option<u32>) {
+    let core = core(app);
+    let ready = {
+        let mut st = core.lock();
+        let key = crate::util::path_key(path);
+        match st.win_mut(label) {
+            Some(w) if !w.ready => {
+                if let Some(i) = w.find_tab(&key) {
+                    w.active = Some(i);
+                    if jump.is_some() {
+                        w.tabs[i].jump = jump;
+                    }
+                }
+                false
+            }
+            Some(_) => true,
+            None => false,
+        }
+    };
+    if ready {
+        emit_to(app, label, EV_ACTIVATE, json!({ "path": path, "jump": jump }));
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DropResult {
+    /// none：留在原窗口；moved：已移到别的窗口（原窗口删掉这个标签）；same：落在本窗口
+    pub action: &'static str,
+    pub target: Option<String>,
+}
+
+/// 标签拖到窗口外松开
+pub fn tab_drop<R: Runtime>(app: &AppHandle<R>, source: &WebviewWindow<R>, mut tab: TabState, last: bool, cursor: Option<(i32, i32)>, new_window: bool) -> Result<DropResult, String> {
+    tab.sanitize();
+    if new_window {
+        // 标签右键“移到新窗口”：在当前窗口旁边错开一点新建
+        let size = source.inner_size().ok().map(|s| (s.width, s.height));
+        let label = create_window(app, WinInit { tabs: vec![tab], active: Some(0), size, ..WinInit::empty(true) })?;
+        return Ok(DropResult { action: "moved", target: Some(label) });
+    }
+    let Some((x, y)) = cursor.or_else(platform::cursor_pos) else {
+        return Ok(DropResult { action: "none", target: None });
+    };
+    let core = core(app);
+    let labels: Vec<String> = core.lock().windows.iter().map(|w| w.label.clone()).collect();
+    let mut hit: Option<WebviewWindow<R>> = None;
+    if let Some(h) = platform::top_window_at(x, y) {
+        for l in &labels {
+            if let Some(w) = app.get_webview_window(l) {
+                if platform::hwnd_of(&w) == Some(h) {
+                    hit = Some(w);
+                    break;
+                }
+            }
+        }
+    } else {
+        // 非 Windows：按窗口矩形判断
+        for l in &labels {
+            if let Some(w) = app.get_webview_window(l) {
+                if let (Ok(p), Ok(s)) = (w.outer_position(), w.outer_size()) {
+                    if x >= p.x && y >= p.y && x < p.x + s.width as i32 && y < p.y + s.height as i32 {
+                        hit = Some(w);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(t) = hit {
+        if t.label() == source.label() {
+            return Ok(DropResult { action: "same", target: None });
+        }
+        let (ix, sf) = (t.inner_position().map(|p| p.x).unwrap_or(0), t.scale_factor().unwrap_or(1.0));
+        let client_x = (x - ix) as f64 / sf;
+        emit_to(app, t.label(), EV_ADOPT, json!({ "tab": tab, "clientX": client_x }));
+        platform::bring_to_front(&t);
+        return Ok(DropResult { action: "moved", target: Some(t.label().to_string()) });
+    }
+    if last {
+        // 只剩这一个标签：挪动整个窗口没有意义，保持原样
+        return Ok(DropResult { action: "none", target: None });
+    }
+    let sf = source.scale_factor().unwrap_or(1.0);
+    let size = source.inner_size().ok().map(|s| (s.width, s.height));
+    let at = (x - (110.0 * sf) as i32, y - (18.0 * sf) as i32);
+    let label = create_window(
+        app,
+        WinInit { tabs: vec![tab], active: Some(0), at: Some(at), size, ..WinInit::empty(true) },
+    )?;
+    Ok(DropResult { action: "moved", target: Some(label) })
+}
+
+/// Ctrl+Shift+T：重新打开最近关闭的标签或窗口
+pub fn reopen_closed<R: Runtime>(app: &AppHandle<R>, caller: &str) -> Result<Option<serde_json::Value>, String> {
+    let core = core(app);
+    let item = core.lock().closed.pop();
+    core.touch();
+    match item {
+        None => Ok(None),
+        Some(Closed::Tab { tab, index }) => Ok(Some(json!({ "tab": tab, "index": index }))),
+        Some(Closed::Window { window }) => {
+            let _ = caller;
+            create_window(
+                app,
+                WinInit {
+                    tabs: window.tabs,
+                    active: window.active,
+                    workspace: window.workspace,
+                    bounds: window.bounds,
+                    maximized: window.maximized,
+                    activate: true,
+                    at: None,
+                    size: None,
+                },
+            )?;
+            Ok(Some(json!({ "window": true })))
+        }
+    }
+}
+
+pub fn on_window_event<R: Runtime>(window: &tauri::Window<R>, event: &WindowEvent) {
+    let app = window.app_handle();
+    let core = core(app);
+    let label = window.label().to_string();
+    match event {
+        WindowEvent::Focused(true) => {
+            core.lock().touch_focus(&label);
+            core.touch();
+        }
+        WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+            let max = window.is_maximized().unwrap_or(false);
+            let min = window.is_minimized().unwrap_or(false);
+            if min {
+                return;
+            }
+            let bounds = if !max {
+                match (window.outer_position(), window.inner_size()) {
+                    (Ok(p), Ok(s)) if s.width > 0 && s.height > 0 => Some(Bounds { x: p.x, y: p.y, w: s.width, h: s.height }),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let mut st = core.lock();
+            if let Some(w) = st.win_mut(&label) {
+                w.maximized = max;
+                if bounds.is_some() {
+                    w.bounds = bounds;
+                }
+            }
+            drop(st);
+            core.touch();
+        }
+        WindowEvent::CloseRequested { .. } => {
+            let mut st = core.lock();
+            if st.windows.len() <= 1 {
+                // 最后一个窗口：保留在会话里，下次启动恢复
+                st.quitting = true;
+            } else if let Some(w) = st.remove_win(&label) {
+                if !w.merged && !w.tabs.is_empty() {
+                    st.push_closed(Closed::Window { window: w.snap() });
+                }
+            }
+            drop(st);
+            core.touch();
+        }
+        WindowEvent::Destroyed => {
+            let mut st = core.lock();
+            if !st.quitting {
+                st.remove_win(&label);
+            }
+            drop(st);
+            core.touch();
+        }
+        WindowEvent::DragDrop(dd) => {
+            use tauri::DragDropEvent;
+            match dd {
+                DragDropEvent::Enter { .. } => emit_to(app, &label, EV_DRAG, json!({ "state": "enter" })),
+                DragDropEvent::Leave => emit_to(app, &label, EV_DRAG, json!({ "state": "leave" })),
+                DragDropEvent::Drop { paths, .. } => {
+                    emit_to(app, &label, EV_DRAG, json!({ "state": "drop" }));
+                    let items = paths.iter().map(|p| OpenItem { path: path_string(p), line: None }).collect();
+                    let app = app.clone();
+                    let l = label.clone();
+                    // 创建窗口不能在事件循环线程里同步进行
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(e) = open(&app, OpenRequest { items, new_window: false }, Some(l.clone())) {
+                            toast(&app, &l, &e, true);
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offscreen_bounds_are_dropped() {
+        let mons = vec![(0, 0, 1920, 1080)];
+        assert!(visible_on(&Bounds { x: 100, y: 100, w: 800, h: 600 }, &mons));
+        assert!(!visible_on(&Bounds { x: 3000, y: 100, w: 800, h: 600 }, &mons));
+        assert!(!visible_on(&Bounds { x: 100, y: -500, w: 800, h: 400 }, &mons));
+        // 大部分在屏幕外，但标题栏还露出一截
+        assert!(visible_on(&Bounds { x: 1700, y: 10, w: 800, h: 600 }, &mons));
+    }
+}

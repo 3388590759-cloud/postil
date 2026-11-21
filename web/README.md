@@ -1,0 +1,23 @@
+# web — Postil 前端
+
+每个窗口一个 WebView，页面在 `ui/`：标签栏、文档视图（阅读 / 源码 / 分屏）、状态栏、起始页。原生 ES 模块，没有打包步骤；通过 `window.__TAURI__` 调用 Rust 命令。
+
+## 开发与构建
+
+- 安装依赖：`npm ci`（只用于生成第三方库，运行时不需要 npm）
+- 生成第三方库：在仓库根目录运行 `node tools/fetch-vendor.mjs`，输出 `ui/vendor/`（gitignore），包括 `postil-vendor.js`（markdown-it 及插件、KaTeX、highlight.js、DOMPurify、morphdom）、按需加载的 `mermaid.min.js`、KaTeX 字体和第三方许可证
+- 页面资源在 Rust 构建时嵌进 exe：改了 `ui/` 里的文件后重新运行 `node tools/build.mjs`
+
+## 模块
+
+| 文件 | 职责 |
+|---|---|
+| `ui/index.html` | 页面骨架 |
+| `ui/src/main.js` | 入口：启动流程、快捷键、菜单、状态栏、来自 Rust 的事件、测试入口 `window.__postil` |
+| `ui/src/tabs.js` | 标签管理：增删、切换、查重、关闭与重新打开、拖动排序、拖出成新窗口 / 合并 |
+| `ui/src/docview.js` | 文档视图：读取、渲染、三种模式、阅读位置、缩放、字数统计、链接处理 |
+| `ui/src/startpage.js` | 起始页：打开文件、最近打开、工作区文件 |
+| `ui/src/render.js`、`mermaid.js`、`linemap.js` | 从 MdReader 0.2 迁移的渲染核心：Markdown → 安全 HTML、Mermaid、源码行号与页面位置映射 |
+| `ui/src/ipc.js`、`menu.js`、`util.js` | 与 Rust 通信、弹出菜单、小工具 |
+| `ui/themes/` | `base.css` 正文排版、`report.css` 0.5 默认主题、`app.css` 应用外壳 |
+| `vendor-src/entry.mjs` | 第三方库打包入口 |

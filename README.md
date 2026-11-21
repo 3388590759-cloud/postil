@@ -1,0 +1,36 @@
+# Postil
+
+**AI 写的 Markdown，在 Postil 里读、批、改、发。**
+
+Postil 是一个跨平台的 Markdown 阅读器，带源码编辑、分屏预览和页边批注；批注可以一键交给 Claude Code、Codex 等 AI 工具修改。基于 Tauri 2（Rust + 系统 WebView），完全离线，不收集任何数据，GPL-3.0 开源。
+
+当前是 **0.5 内测版的开发阶段**（版本号见 `VERSION`），已完成 F1 应用框架：多窗口多标签、单实例、会话恢复、按文件记住模式和阅读位置、文件关联、命令行、拖放、状态栏。各模块进度见 [PRD §4.2 功能范围矩阵](docs/需求/Postil-PRD.md#42-功能范围矩阵)。
+
+## 目录结构
+
+| 路径 | 内容 |
+|---|---|
+| `VERSION` | 当前版本号（语义化版本，PRD §6.6），构建脚本据此同步到 Cargo.toml、tauri.conf.json 和前端 |
+| `LICENSE` | GPL-3.0 许可证全文 |
+| `host/` | 桌面应用的 Rust 核心（Tauri 2）：窗口与标签路由、单实例 IPC、会话、文件读取与编码识别、文件关联；说明见 host/README.md |
+| `web/` | 前端：`web/ui/` 是打包进应用的页面（标签栏、阅读视图、状态栏），`web/vendor-src/` 是第三方库打包入口；说明见 web/README.md |
+| `tools/` | 开发辅助（不交付）：`build.mjs` 同步版本号并构建，`fetch-vendor.mjs` 从锁定版本的 npm 包生成 `web/ui/vendor/` |
+| `tests/` | 测试：`tests/e2e/` 端到端测试（Playwright 经 CDP 驱动真实窗口），`tests/samples/` 测试样本 |
+| `docs/` | 文档：需求（PRD）/ 方案 |
+| `release/` | 当前版本交付物（不入 git） |
+
+## 快速上手
+
+1. **准备**：Windows 10 1809+，已装 WebView2 Runtime（Windows 11 自带）；开发需要 Rust（stable，MSVC 工具链）和 Node.js 20+。
+2. **构建**：`node tools/build.mjs`，产物是 `host/target/release/postil.exe`。只改了前端也要重新构建，页面资源编译进 exe。
+3. **运行**：`postil.exe 报告.md`。应用已运行时再打开文件会交给已有窗口；`postil --help` 查看全部命令行参数。
+4. **验证**：`cd host && cargo test`（单元测试）；`python -X utf8 tests/e2e/test_f1.py`（端到端测试，需要 `pip install playwright`）。
+
+## 数据与隐私
+
+- 会话、每个文件的阅读状态、WebView 缓存和日志都在 `%APPDATA%\Postil`。exe 旁边放一个名为 `portable` 的空文件时改用 exe 旁的 `data\`（便携模式）。
+- 不联网、不上报。文件关联只写当前用户的注册表，可在菜单里或用 `postil --unregister-file-types` 取消。
+
+## 许可证
+
+GPL-3.0-only。第三方库的许可证随包发布在 `vendor/LICENSES/`。

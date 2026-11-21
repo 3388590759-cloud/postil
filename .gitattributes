@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.png binary
+*.ico binary
+# GBK + CRLF 编码识别测试样本，必须逐字节保留
+tests/samples/gbk-crlf.md binary

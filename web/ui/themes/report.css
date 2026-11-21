@@ -1,0 +1,43 @@
+/* 正式报告风（0.5 默认主题，从 MdReader 0.2 迁移；新的 Postil 默认主题见 PRD F12-01） */
+html[data-theme="report"] {
+  --theme-content-max: 900px;
+  --bg: #ffffff; --fg: #1f2933; --muted: #6b7785; --border: #dfe5ec;
+  --heading: #0f2a4a; --strong: #0f2a4a; --accent: #1d5fa8; --accent-soft: #edf3fb; --accent-strong: #174d89; --link: #1d5fa8;
+  --code-bg: #f7f9fb; --code-fg: #24292f; --ic-bg: #eef3f9; --ic-fg: #1a4f86; --ic-border: #d6e2ef;
+  --th-bg: #1f3a5f; --th-fg: #ffffff; --table-border: #dbe2ea; --table-stripe: #f6f9fc; --row-hover: #e9f1fa;
+  --quote-bg: #f3f7fc; --quote-border: #1d5fa8; --quote-fg: #26364a; --diagram-bg: #fbfcfe;
+  --mark-bg: #fff1a8; --selection: #cfe2fb; --hover: rgba(15, 42, 74, .07);
+  --toc-bg: #f7f9fb; --ui-bg: rgba(255, 255, 255, .88); --ui-solid: #ffffff; --ui-border: #dbe2ea;
+  --shadow: 0 6px 24px rgba(15, 42, 74, .14);
+  --find-bg: #ffe58a; --find-cur-bg: #ff9d3d; --flash-bg: rgba(29, 95, 168, .16); --lb-bg: rgba(248, 250, 252, .97);
+  --c-note: #1d5fa8; --c-note-bg: #eef4fb; --c-tip: #0e7c66; --c-tip-bg: #e8f6f2;
+  --c-important: #6f42c1; --c-important-bg: #f3eefc; --c-warn: #b35c00; --c-warn-bg: #fff5e6;
+  --c-danger: #c62828; --c-danger-bg: #fdeeee; --c-success: #2e7d32; --c-success-bg: #edf7ee;
+}
+html[data-theme="report"][data-scheme="dark"] {
+  --bg: #1b1f24; --fg: #d5dde6; --muted: #8b97a5; --border: #313a45;
+  --heading: #e9f0f7; --strong: #f2f6fa; --accent: #5ea4ef; --accent-soft: #1f2b39; --accent-strong: #8cc0f7; --link: #6cb0f5;
+  --code-bg: #161a1f; --code-fg: #d5dde6; --ic-bg: #1e2b3a; --ic-fg: #9ccaff; --ic-border: #2c3d51;
+  --th-bg: #26446a; --th-fg: #f1f6fb; --table-border: #2f3842; --table-stripe: #20262d; --row-hover: #243142;
+  --quote-bg: #1f2833; --quote-border: #5ea4ef; --quote-fg: #c9d4df; --diagram-bg: #1e232a;
+  --mark-bg: #6b5d12; --selection: #2b4a70; --hover: rgba(255, 255, 255, .07);
+  --toc-bg: #181c21; --ui-bg: rgba(32, 37, 43, .9); --ui-solid: #20252b; --ui-border: #353e49;
+  --shadow: 0 8px 28px rgba(0, 0, 0, .45);
+  --find-bg: #8a6d10; --find-cur-bg: #ff9d3d; --flash-bg: rgba(94, 164, 239, .22); --lb-bg: rgba(20, 23, 27, .97);
+  --c-note: #6cb0f5; --c-note-bg: #1c2836; --c-tip: #3fc2a5; --c-tip-bg: #172b27;
+  --c-important: #b392f0; --c-important-bg: #251f36; --c-warn: #f0a050; --c-warn-bg: #2e2416;
+  --c-danger: #ff7b72; --c-danger-bg: #331c1c; --c-success: #6bcf73; --c-success-bg: #19291b;
+}
+
+html[data-theme="report"] .content h1 {
+  font-size: 1.95em; padding-bottom: .42em; border-bottom: 3px solid var(--accent); letter-spacing: .02em; margin-bottom: 1em;
+}
+html[data-theme="report"] .content h2 {
+  padding: .42em .85em; background: var(--accent-soft); border-left: 5px solid var(--accent);
+  border-radius: 0 6px 6px 0; margin-block: 2em .9em;
+}
+html[data-theme="report"] .content h3 { color: var(--accent-strong); padding-left: .65em; border-left: 3px solid var(--accent); line-height: 1.3; }
+html[data-theme="report"] .content h4 { color: var(--heading); }
+html[data-theme="report"] .content tbody td:first-child { font-weight: 600; color: var(--heading); }
+html[data-theme="report"] .content blockquote:not(.callout) { border-left-width: 5px; }
+html[data-theme="report"] .content blockquote:not(.callout) > p:first-of-type > strong:first-child { color: var(--accent-strong); }

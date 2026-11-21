@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "所有 Postil 窗口共用：事件监听与当前窗口信息。应用自有命令默认放行，插件只在 Rust 侧调用",
+  "windows": ["*"],
+  "permissions": ["core:default"]
+}

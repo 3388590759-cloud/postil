@@ -1,0 +1,51 @@
+[package]
+name = "postil"
+version = "0.5.0"
+description = "Postil：Markdown 阅读、页边批注与 AI 协作"
+license = "GPL-3.0-only"
+edition = "2021"
+rust-version = "1.80"
+publish = false
+
+[[bin]]
+name = "postil"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.6", features = [] }
+
+[dependencies]
+tauri = { version = "2.11", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2.7"
+tauri-plugin-opener = "2.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["net", "io-util", "time", "rt", "sync"] }
+encoding_rs = "0.8"
+chardetng = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Threading",
+  "Win32_System_Pipes",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_Console",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Shell",
+] }
+
+[features]
+default = ["custom-protocol"]
+# 嵌入 web/ui 静态资源（不走 devUrl）。直接 cargo build 也能得到可运行的程序
+custom-protocol = ["tauri/custom-protocol"]
+# 测试构建用：打开 WebView 开发者工具
+devtools = ["tauri/devtools"]
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+strip = true

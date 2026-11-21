@@ -1,0 +1,190 @@
+//! 会话与文件状态的数据模型（F1-03、F1-04）
+//!
+//! 标签状态由前端维护并上报；这里只做持久化和跨窗口路由。未知字段原样保留（`extra`），
+//! 后续模块（例如 F3 的未保存内容）往标签里加字段时不用改这里。
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+fn mode_read() -> String {
+    "read".into()
+}
+fn one() -> f64 {
+    1.0
+}
+
+pub const MODES: &[&str] = &["read", "source", "split"];
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TabState {
+    #[serde(default)]
+    pub id: String,
+    /// None = 新标签页（起始页）
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default = "mode_read")]
+    pub mode: String,
+    /// 阅读位置：视口顶部对应的源码行（从 0 开始，可以带小数）
+    #[serde(default)]
+    pub line: f64,
+    #[serde(default = "one")]
+    pub zoom: f64,
+    /// 用户手动指定的编码（重新解码）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
+    /// 打开时要跳转的行（从 1 开始，命令行 `文件:行号`），用过即清
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump: Option<u32>,
+    /// 最近一次激活的时间（毫秒）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<u64>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl TabState {
+    pub fn sanitize(&mut self) {
+        if !MODES.contains(&self.mode.as_str()) {
+            self.mode = mode_read();
+        }
+        if !self.line.is_finite() || self.line < 0.0 {
+            self.line = 0.0;
+        }
+        if !self.zoom.is_finite() || !(0.25..=4.0).contains(&self.zoom) {
+            self.zoom = 1.0;
+        }
+        if let Some(p) = &self.path {
+            if p.trim().is_empty() {
+                self.path = None;
+            }
+        }
+    }
+}
+
+/// 物理像素：外框左上角 + 客户区尺寸
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct Bounds {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WinSnap {
+    #[serde(default)]
+    pub tabs: Vec<TabState>,
+    #[serde(default)]
+    pub active: Option<usize>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub bounds: Option<Bounds>,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Closed {
+    Tab { tab: TabState, index: usize },
+    Window { window: WinSnap },
+}
+
+pub const CLOSED_MAX: usize = 25;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Session {
+    #[serde(default)]
+    pub version: u32,
+    /// 按最近激活排序：最后一个是最近激活的窗口
+    #[serde(default)]
+    pub windows: Vec<WinSnap>,
+    #[serde(default)]
+    pub closed: Vec<Closed>,
+    #[serde(default)]
+    pub saved_at: u64,
+}
+
+impl Session {
+    pub fn sanitize(&mut self) {
+        for w in &mut self.windows {
+            for t in &mut w.tabs {
+                t.sanitize();
+            }
+            if let Some(a) = w.active {
+                if a >= w.tabs.len() {
+                    w.active = if w.tabs.is_empty() { None } else { Some(w.tabs.len() - 1) };
+                }
+            }
+        }
+        if self.closed.len() > CLOSED_MAX {
+            let n = self.closed.len() - CLOSED_MAX;
+            self.closed.drain(..n);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileState {
+    pub path: String,
+    #[serde(default = "mode_read")]
+    pub mode: String,
+    #[serde(default)]
+    pub line: f64,
+    #[serde(default = "one")]
+    pub zoom: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
+    /// 最近一次打开或激活的时间（毫秒）
+    #[serde(default)]
+    pub at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FileStateFile {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub files: Vec<FileState>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_roundtrip_keeps_unknown_fields() {
+        let j = r#"{"id":"t1","path":"C:\\a.md","mode":"split","line":12.5,"zoom":1.2,"draft":"未保存的内容"}"#;
+        let t: TabState = serde_json::from_str(j).unwrap();
+        assert_eq!(t.extra.get("draft").and_then(|v| v.as_str()), Some("未保存的内容"));
+        let back = serde_json::to_string(&t).unwrap();
+        assert!(back.contains("draft"));
+    }
+
+    #[test]
+    fn sanitize_bad_values() {
+        let mut s: Session = serde_json::from_str(
+            r#"{"windows":[{"tabs":[{"path":"a.md","mode":"bogus","line":-3,"zoom":99}],"active":5}]}"#,
+        )
+        .unwrap();
+        s.sanitize();
+        let t = &s.windows[0].tabs[0];
+        assert_eq!(t.mode, "read");
+        assert_eq!(t.line, 0.0);
+        assert_eq!(t.zoom, 1.0);
+        assert_eq!(s.windows[0].active, Some(0));
+    }
+
+    #[test]
+    fn closed_items_tagged() {
+        let c = Closed::Tab { tab: TabState { path: Some("a.md".into()), ..Default::default() }, index: 2 };
+        let j = serde_json::to_string(&c).unwrap();
+        assert!(j.contains(r#""kind":"tab""#), "{j}");
+        let back: Closed = serde_json::from_str(&j).unwrap();
+        assert_eq!(back, c);
+    }
+}
