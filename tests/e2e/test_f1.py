@@ -73,6 +73,37 @@ def page_with_path(app: Postil, name: str):
     return None, None
 
 
+def close_window(page):
+    """发出关窗命令后立即返回：窗口可能在命令返回前就销毁，不能等 invoke 的结果"""
+    page.evaluate("() => { setTimeout(() => window.__TAURI__.core.invoke('close_window', { merged: false }), 0); }")
+
+
+# 测试用的临时文档（日志、跨文档锚点、工作区）写在 --work 目录下，不进 tests/samples
+WORK = Path(tempfile.gettempdir())
+
+
+def work_doc(name: str, text: str) -> str:
+    p = WORK / "docs" / name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+    return str(p)
+
+
+def session_tab_count(app: Postil) -> int:
+    s = app.read_json("session.json") or {"windows": []}
+    return sum(len(w["tabs"]) for w in s["windows"])
+
+
+def anchor_in_view(page, anchor_id: str) -> bool:
+    return page.evaluate("""(id) => {
+      const h = document.querySelector(`.doc.active [id="${id}"]`);
+      const pane = document.querySelector('.doc.active .pane-read');
+      if (!h || !pane) return false;
+      const r = h.getBoundingClientRect(), p = pane.getBoundingClientRect();
+      return r.top >= p.top - 2 && r.bottom <= p.bottom + 2;
+    }""", anchor_id)
+
+
 # ---------------------------------------------------------------------------
 @case("命令行：--version / 预留子命令 / 未知选项")
 def t_cli(app: Postil):
@@ -185,6 +216,34 @@ def t_dedupe_line(app: Postil):
     return f"当前行 {a['line']:.2f}"
 
 
+@case("向当前标签发起行号跳转：不被上次切走时的滚动位置覆盖；重复点击当前标签位置不变")
+def t_jump_active(app: Postil):
+    _, page = page_with_path(app, "other.md")
+    other = sample("other.md")
+    page.evaluate("(p) => window.__postil.mgr.activatePath(p)", other)
+    Postil.wait_loaded(page, "other.md")
+    page.evaluate("() => window.__postil.mgr.active().view.scrollToLine(9)")
+    # 切到别的标签再切回来：other.md 留下了“第 10 行”的像素位置
+    oid = Postil.active(page)["id"]
+    another = next(t["id"] for t in Postil.snapshot(page)["tabs"] if t["id"] != oid)
+    page.evaluate("(id) => window.__postil.mgr.activate(id)", another)
+    page.evaluate("(id) => window.__postil.mgr.activate(id)", oid)
+    assert abs(Postil.active(page)["line"] - 9) < 1.5
+    code, _ = app.send("other.md:40")
+    assert code == 0
+    time.sleep(0.5)
+    a = Postil.active(page)
+    assert a["path"].endswith("other.md") and abs(a["line"] - 39) < 1.5, a
+    # 手动滚到别处，再点一次当前标签
+    page.evaluate("() => window.__postil.mgr.active().view.scrollToLine(80)")
+    l0 = Postil.active(page)["line"]
+    page.evaluate("(id) => window.__postil.mgr.activate(id)", oid)
+    time.sleep(0.2)
+    l1 = Postil.active(page)["line"]
+    assert abs(l1 - l0) < 0.5, (l0, l1)
+    return f"跳转后第 {a['line'] + 1:.1f} 行"
+
+
 @case("编码识别：GBK + CRLF；手动切换编码重新解码")
 def t_encoding(app: Postil):
     _, page = page_with_path(app, "other.md")
@@ -207,6 +266,25 @@ def t_missing(app: Postil):
     assert code == 0
     wait_for(lambda: "找不到文件" in page.evaluate("() => document.getElementById('toast').textContent"), what="提示")
     assert len(Postil.snapshot(page)["tabs"]) == n
+
+
+@case("连续操作时会话仍按时写盘（间隔 200ms 连续新建标签）")
+def t_session_flush(app: Postil):
+    _, page = page_with_path(app, "other.md")
+    time.sleep(1.2)
+    n0 = session_tab_count(app)
+    seen = []
+    t0 = time.time()
+    for i in range(15):
+        page.evaluate("() => window.__postil.mgr.newTab()")
+        time.sleep(0.2)
+        if time.time() - t0 > 1.5:
+            seen.append(session_tab_count(app))
+    during = max(seen)
+    # 收尾：关掉新建的空白标签
+    page.evaluate("() => { const m = window.__postil.mgr; for (const t of m.tabs.slice()) if (!t.path) m.close(t.id); }")
+    assert during >= n0 + 3, (n0, seen)
+    return f"操作期间会话里的标签数 {n0} → {during}"
 
 
 @case("模式与阅读位置：切换、关闭后 Ctrl+Shift+T 恢复、重新打开时按文件恢复")
@@ -267,6 +345,21 @@ def t_no_reload(app: Postil):
     assert page.evaluate("() => window.__marker") == 42
 
 
+@case("窗口不能导航到本地资源地址（asset），本地图片照常显示")
+def t_nav_blocked(app: Postil):
+    _, page = page_with_path(app, "other.md")
+    page.evaluate("() => { window.__marker = 43; }")
+    url = page.evaluate("(p) => window.__TAURI__.core.convertFileSrc(p)", sample("other.md"))
+    try:
+        page.evaluate("(u) => { location.href = u; }", url)
+    except Exception:  # noqa: BLE001  被放行时页面会跳走，evaluate 可能报错；下面的断言会失败
+        pass
+    time.sleep(1.0)
+    assert page.evaluate("() => window.__marker") == 43, "页面被替换"
+    assert "拦截页面跳转" in app.log_text()
+    return url
+
+
 @case("链接：相对 .md 链接在新标签打开，站内锚点滚动")
 def t_links(app: Postil):
     _, page = page_with_path(app, "功能演示.md")
@@ -278,6 +371,53 @@ def t_links(app: Postil):
     wait_for(lambda: page.evaluate("() => document.querySelector('.doc.active .pane-read').scrollTop") > top0 + 500, what="锚点滚动")
     page.click(".doc.active a[href='other.md']")
     Postil.wait_loaded(page, "other.md")
+
+
+@case("跨文档链接带锚点：首次打开和已经打开时都定位到目标标题")
+def t_cross_anchor(app: Postil):
+    _, page = page_with_path(app, "other.md")
+    paras = "\n\n".join(f"段落 {i}：锚点定位测试用的填充内容。" for i in range(1, 121))
+    b = work_doc("anchor-b.md", f"# 目标文档\n\n{paras}\n\n## Section Cobalt\n\n目标段落。\n\n{paras}\n")
+    a = work_doc("anchor-a.md", "# 起点文档\n\n[跳到 Cobalt](anchor-b.md#section-cobalt)\n")
+    app.send(a)
+    Postil.wait_loaded(page, "anchor-a.md")
+    page.click(".doc.active a[href='anchor-b.md#section-cobalt']")
+    Postil.wait_loaded(page, "anchor-b.md")
+    wait_for(lambda: anchor_in_view(page, "section-cobalt"), what="首次打开时标题进入视口")
+    y1 = page.evaluate("() => document.querySelector('.doc.active .pane-read').scrollTop")
+    assert y1 > 1000, y1
+    # 目标已经打开：先滚回顶部，回到起点文档再点一次
+    page.evaluate("() => window.__postil.mgr.active().view.scrollToLine(0)")
+    page.evaluate("(p) => window.__postil.mgr.activatePath(p)", a)
+    page.click(".doc.active a[href='anchor-b.md#section-cobalt']")
+    wait_for(lambda: Postil.active(page)["path"].endswith("anchor-b.md") and anchor_in_view(page, "section-cobalt"), what="已打开时标题进入视口")
+    assert sum(1 for t in Postil.snapshot(page)["tabs"] if t["path"] and t["path"].endswith("anchor-b.md")) == 1
+    for p in (a, b):
+        page.evaluate("(p) => { const m = window.__postil.mgr; const t = m.byPath(p); if (t) m.close(t.id, { record: false }); }", p)
+    return f"标题位于 {y1} 像素"
+
+
+@case("长日志：关闭后重新打开，回到原来的中段位置")
+def t_long_log(app: Postil):
+    _, page = page_with_path(app, "other.md")
+    log = work_doc("long.log", "".join(f"2026-11-21 10:{i // 60:02d}:{i % 60:02d} INFO 第 {i + 1} 行日志 worker={i % 7}\n" for i in range(1000)))
+    app.send(log)
+    Postil.wait_loaded(page, "long.log")
+    page.evaluate("() => { document.querySelector('.doc.active .pane-read').scrollTop = 10000; }")
+    time.sleep(1.2)  # 滚动上报（250 + 300ms）和写盘
+    before = Postil.active(page)["line"]
+    assert before > 100, before
+    page.evaluate("() => { const m = window.__postil.mgr; m.close(m.active().id, { record: false }); }")
+    time.sleep(1.2)
+    fs = app.read_json("file-state.json")
+    saved = [f["line"] for f in fs["files"] if f["path"].endswith("long.log")][0]
+    app.send(log)
+    a = Postil.wait_loaded(page, "long.log")
+    a = wait_for(lambda: (lambda x: x if abs(x["line"] - before) < 1.5 else None)(Postil.active(page)), what="恢复中段位置")
+    top = page.evaluate("() => document.querySelector('.doc.active .pane-read').scrollTop")
+    assert abs(top - 10000) < 60, top
+    page.evaluate("() => { const m = window.__postil.mgr; m.close(m.active().id, { record: false }); }")
+    return f"第 {before:.1f} 行（记录 {saved}），重新打开后 scrollTop {top}"
 
 
 @case("标签拖动排序，状态同步到 Rust")
@@ -331,6 +471,37 @@ def t_new_window(app: Postil):
     return f"{len(names)} 个条目"
 
 
+@case("同一文件开在两个窗口：后台标签的旧状态不覆盖另一个窗口的最新修改")
+def t_same_file_two_windows(app: Postil):
+    wins = app.windows(2)
+    other = sample("other.md")
+    with_other = [p for p in wins.values() if any((t["path"] or "").endswith("other.md") for t in Postil.snapshot(p)["tabs"])]
+    assert len(with_other) == 2, "两个窗口都应打开 other.md"
+    pa, pb = with_other
+    for p in (pa, pb):
+        p.evaluate("(p) => window.__postil.mgr.activatePath(p)", other)
+        Postil.wait_loaded(p, "other.md")
+    # B：切到源码、缩放到 130%、滚到第 50 行
+    pb.evaluate("() => { const v = window.__postil.mgr.active().view; v.setZoom(1.3); v.scrollToLine(50); }")
+    pb.evaluate("() => window.__postil.setMode('source')")
+    time.sleep(1.5)
+
+    def state():
+        fs = app.read_json("file-state.json")
+        return [f for f in fs["files"] if f["path"].endswith("other.md")][0]
+    s1 = state()
+    assert s1["mode"] == "source" and abs(s1["zoom"] - 1.3) < 1e-6 and abs(s1["line"] - 50) < 1.5, s1
+    # A：新建一个空白标签，other.md 变成后台标签并随窗口状态一起上报
+    pa.evaluate("() => window.__postil.mgr.newTab()")
+    time.sleep(1.5)
+    s2 = state()
+    # 收尾：A 关掉空白标签，B 恢复阅读模式和 100%
+    pa.evaluate("() => { const m = window.__postil.mgr; for (const t of m.tabs.slice()) if (!t.path) m.close(t.id); }")
+    pb.evaluate("() => { window.__postil.setMode('read'); window.__postil.zoomBy(0); }")
+    assert s2["mode"] == "source" and abs(s2["zoom"] - 1.3) < 1e-6 and abs(s2["line"] - 50) < 1.5, (s1, s2)
+    return f"模式 {s2['mode']}，第 {s2['line']:.1f} 行，缩放 {s2['zoom']}"
+
+
 @case("标签拖出成新窗口，再拖回合并")
 def t_tear_off(app: Postil):
     wins = app.windows(2)
@@ -376,7 +547,7 @@ def t_reopen_window(app: Postil):
     victim = min(st["windows"], key=lambda w: len(w["tabs"]))
     keep = [w for w in st["windows"] if w["label"] != victim["label"]][0]
     vtabs = [t["path"] for t in victim["tabs"]]
-    wins[victim["label"]].evaluate("() => window.__TAURI__.core.invoke('close_window', { merged: false })")
+    close_window(wins[victim["label"]])
     wait_for(lambda: len(app.windows()) == 1, what="窗口关闭")
     kp = app.windows()[keep["label"]]
     kp.keyboard.press("Control+Shift+T")
@@ -426,7 +597,7 @@ def t_crash_restore(app: Postil):
 def t_quit_restore(app: Postil):
     wins = app.windows(2)
     labels = list(wins)
-    wins[labels[0]].evaluate("() => window.__TAURI__.core.invoke('close_window', { merged: false })")
+    close_window(wins[labels[0]])
     wait_for(lambda: len(app.windows()) == 1, what="关闭第一个窗口")
     last = app.windows()[labels[1]]
     tabs = [t["path"] for t in Postil.snapshot(last)["tabs"]]
@@ -434,11 +605,7 @@ def t_quit_restore(app: Postil):
     last = None
     # 用 CDP 再连一次去关最后一个窗口
     app.connect()
-    p = next(iter(app.windows().values()))
-    try:
-        p.evaluate("() => window.__TAURI__.core.invoke('close_window', { merged: false })")
-    except Exception:  # noqa: BLE001
-        pass
+    close_window(next(iter(app.windows().values())))
     wait_for(lambda: app.proc.poll() is not None, timeout=10, what="进程退出")
     app.disconnect()
     sess = app.read_json("session.json")
@@ -462,6 +629,64 @@ def t_maximized_restore(app: Postil):
     return f"保留的普通尺寸 {st['windows'][0]['bounds']}"
 
 
+@case("冷启动时打开不存在的文件：恢复的窗口和新建的窗口都提示文件名，不新增标签")
+def t_cold_missing(app: Postil):
+    name = "冷启动缺失.md"
+    toast = "() => document.getElementById('toast').textContent"
+    # 1. 有会话：提示发给刚恢复、还没就绪的窗口
+    app.kill()
+    sess = app.read_json("session.json")
+    n = sum(len(w["tabs"]) for w in sess["windows"])
+    app.launch(name)
+    wins = app.windows(len(sess["windows"]), timeout=20)
+    wait_for(lambda: any("找不到文件" in p.evaluate(toast) and name in p.evaluate(toast) for p in wins.values()), what="恢复窗口里的提示")
+    assert sum(len(Postil.snapshot(p)["tabs"]) for p in wins.values()) == n
+    # 2. 没有会话：提示发给新建的窗口
+    app.kill()
+    sp = app.data_dir / "session.json"
+    keep = sp.read_bytes()
+    sp.unlink()
+    try:
+        app.launch(name)
+        p = next(iter(app.windows(1, timeout=20).values()))
+        wait_for(lambda: "找不到文件" in p.evaluate(toast) and name in p.evaluate(toast), what="新窗口里的提示")
+        assert Postil.snapshot(p)["tabs"] == []
+    finally:
+        app.kill()
+        sp.write_bytes(keep)
+    app.launch()
+    app.windows(len(sess["windows"]), timeout=20)
+
+
+@case("只有工作区、没有标签的窗口在重启后恢复")
+def t_workspace_restore(app: Postil):
+    ws = WORK / "docs" / "ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "ws-note.md").write_text("# 工作区里的文档\n", encoding="utf-8")
+    base = len(app.windows())
+    code, _ = app.send("--new-window", str(ws))
+    assert code == 0
+    app.windows(base + 1)
+    # 文档窗口最后打开，位于最上层；工作区窗口排在它前面
+    code, _ = app.send("--new-window", "other.md")
+    assert code == 0
+    app.windows(base + 2)
+    time.sleep(1.5)
+    app.kill()
+    sess = app.read_json("session.json")
+    assert len(sess["windows"]) == base + 2 and not sess["windows"][-2]["tabs"] and sess["windows"][-2]["workspace"], sess["windows"]
+    app.launch()
+    wins = app.windows(base + 2, timeout=20)
+    norm = lambda s: str(s or "").replace("/", "\\").rstrip("\\").lower()
+    wsp = [p for p in wins.values() if norm(p.evaluate("() => window.__postil.mgr.workspace")) == norm(ws)]
+    assert len(wsp) == 1, [p.evaluate("() => window.__postil.mgr.workspace") for p in wins.values()]
+    assert Postil.snapshot(wsp[0])["tabs"] == []
+    wait_for(lambda: "ws-note.md" in wsp[0].evaluate("() => Array.from(document.querySelector('.doc.start.active .start-sec').querySelectorAll('.start-name')).map(x => x.textContent)"), what="起始页列出工作区文件")
+    docs = [p for p in wins.values() if any((t["path"] or "").endswith("other.md") for t in Postil.snapshot(p)["tabs"])]
+    assert docs, "文档窗口的标签没有恢复"
+    return f"恢复 {len(wins)} 个窗口"
+
+
 @case("进程空闲时：日志里没有前端错误")
 def t_no_errors(app: Postil):
     log = app.log_text()
@@ -475,6 +700,8 @@ def main():
     ap.add_argument("--work", default=None)
     args = ap.parse_args()
     work = Path(args.work) if args.work else Path(tempfile.mkdtemp(prefix="postil-e2e-"))
+    global WORK
+    WORK = work
     data = work / "data"
     shutil.rmtree(data, ignore_errors=True)
     app = Postil(Path(args.exe), data)
@@ -488,20 +715,28 @@ def main():
         t_single_instance(app)
         t_kinds(app)
         t_dedupe_line(app)
+        t_jump_active(app)
         t_encoding(app)
         t_missing(app)
+        t_session_flush(app)
         t_mode_position(app)
         t_zoom(app)
         t_no_reload(app)
+        t_nav_blocked(app)
         t_links(app)
+        t_cross_anchor(app)
+        t_long_log(app)
         t_reorder(app)
         t_pointer_reorder(app)
         t_new_window(app)
+        t_same_file_two_windows(app)
         t_tear_off(app)
         t_reopen_window(app)
         t_crash_restore(app)
         t_quit_restore(app)
         t_maximized_restore(app)
+        t_cold_missing(app)
+        t_workspace_restore(app)
         t_no_errors(app)
     finally:
         app.kill()
