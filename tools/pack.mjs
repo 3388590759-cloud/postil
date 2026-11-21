@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 打包便携版：release/Postil-Portable_V<版本>.zip（需要先运行 node tools/build.mjs）
 // zip 里是一个 Postil/ 文件夹：postil.exe、portable 标记（数据写在 exe 旁的 data\）、
-// 许可证 LICENSE.txt、第三方许可证 THIRD-PARTY-NOTICES.txt、说明.txt
+// 许可证 LICENSE.txt、第三方许可证 THIRD-PARTY-NOTICES.txt、README.txt（zip 里的文件名都用 ASCII，避免解压后乱码）
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -31,7 +31,7 @@ fs.copyFileSync(exe, path.join(dir, 'postil.exe'));
 fs.writeFileSync(path.join(dir, 'portable'), '');
 fs.copyFileSync(path.join(root, 'LICENSE'), path.join(dir, 'LICENSE.txt'));
 fs.writeFileSync(path.join(dir, 'THIRD-PARTY-NOTICES.txt'), thirdPartyNotices());
-fs.writeFileSync(path.join(dir, '说明.txt'), [
+fs.writeFileSync(path.join(dir, 'README.txt'), '\uFEFF' + [
   `Postil ${version}（Windows x64 便携版）`,
   '',
   '运行：双击 postil.exe。需要 Microsoft Edge WebView2 Runtime（Windows 11 自带；Windows 10 若打不开，请从微软官网安装）。',
@@ -47,8 +47,9 @@ const rel = path.join(root, 'release');
 fs.mkdirSync(rel, { recursive: true });
 const zip = path.join(rel, `${product}-Portable_V${version}.zip`);
 fs.rmSync(zip, { force: true });
-// Windows 10 起自带的 bsdtar 可以直接生成 zip
-execFileSync('tar', ['-a', '-c', '-f', zip, '-C', stage, product], { stdio: 'inherit' });
+// 用 Windows 10 起自带的 bsdtar 生成 zip（Git Bash 里的 tar 是 GNU tar，不支持 zip）
+const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+execFileSync(tar, ['-a', '-c', '-f', zip, '-C', stage, product], { stdio: 'inherit' });
 fs.rmSync(stage, { recursive: true, force: true });
 console.log(`${path.relative(root, zip)}（${(fs.statSync(zip).size / 1024 / 1024).toFixed(1)} MB）`);
 
