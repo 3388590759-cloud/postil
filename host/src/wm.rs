@@ -77,11 +77,13 @@ pub struct WinInit {
     pub at: Option<(i32, i32)>,
     /// 新窗口的客户区尺寸（物理像素）
     pub size: Option<(u32, u32)>,
+    /// 侧栏状态；None 时由页面沿用最近一次的设置
+    pub side: Option<SideState>,
 }
 
 impl WinInit {
     pub fn empty(activate: bool) -> WinInit {
-        WinInit { tabs: vec![], active: None, workspace: None, bounds: None, maximized: false, activate, at: None, size: None }
+        WinInit { tabs: vec![], active: None, workspace: None, bounds: None, maximized: false, activate, at: None, size: None, side: None }
     }
 }
 
@@ -107,6 +109,7 @@ pub fn create_window<R: Runtime>(app: &AppHandle<R>, init: WinInit) -> Result<St
             workspace: init.workspace,
             bounds: init.bounds,
             maximized: init.maximized,
+            side: init.side,
             activate_on_show: init.activate,
             maximize_on_show: init.maximized,
             ..Default::default()
@@ -236,6 +239,7 @@ pub fn startup<R: Runtime>(app: &AppHandle<R>, req: OpenRequest) -> Result<(), S
                     activate: i + 1 == n,
                     at: None,
                     size: None,
+                    side: w.side,
                 },
             )?;
             restored += 1;
@@ -504,6 +508,7 @@ pub fn reopen_closed<R: Runtime>(app: &AppHandle<R>, caller: &str) -> Result<Opt
                     activate: true,
                     at: None,
                     size: None,
+                    side: window.side,
                 },
             )?;
             Ok(Some(json!({ "window": true })))

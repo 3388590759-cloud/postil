@@ -6,7 +6,7 @@ import { appearance } from './docview.js';
 import { showMenu, closeMenu } from './menu.js';
 import { Sidebar } from './sidebar.js';
 import { FindBar } from './find.js';
-import { lightboxKey, lightboxOpen, lightboxState, closeLightbox } from './lightbox.js';
+import { lightboxKey, lightboxOpen, lightboxState, closeLightbox, copyImage } from './lightbox.js';
 import { VERSION } from './version.js';
 
 const MODE_NAMES = { read: '阅读', source: '源码', split: '分屏' };
@@ -34,8 +34,12 @@ const mgr = new TabManager({
   onActive: (t) => { updateChrome(t); sidebar.setView(t && t.view); find.retarget(); },
   onCommand: (name) => runCommand(name),
   onRendered: () => { sidebar.refresh(); find.retarget(); },
+  extraState: () => ({ side: sidebar.prefs() }),
 });
-const sidebar = new Sidebar($('#sidebar'), { onLayout: () => updateChrome(mgr.active()) });
+const sidebar = new Sidebar($('#sidebar'), {
+  onLayout: () => updateChrome(mgr.active()),
+  onChange: () => mgr.changed(true),
+});
 const find = new FindBar(() => activeView());
 
 let lastTitle = '';
@@ -48,7 +52,7 @@ function updateChrome(t) {
   if (tab && tab.path) title = `${basename(tab.path)} - Postil`;
   else if (mgr.workspace) title = `${basename(mgr.workspace)} - Postil`;
   if (title !== lastTitle) { lastTitle = title; document.title = title; invoke('set_title', { title }).catch(() => {}); }
-  $('#side-btn').classList.toggle('on', sidebar.open);
+  $('#side-btn').classList.toggle('on', sidebar.shown());
   // 模式按钮
   const mode = tab && tab.path ? tab.mode : null;
   for (const b of document.querySelectorAll('#modes button')) {
@@ -138,7 +142,7 @@ function mainMenu() {
     { label: '重新打开关闭的标签', kbd: 'Ctrl+Shift+T', action: () => runCommand('reopen') },
     { sep: true },
     { label: '查找…', kbd: 'Ctrl+F', disabled: !(activeView() && activeView().data), action: () => runCommand('find') },
-    { label: sidebar.open ? '收起侧栏' : '显示侧栏', kbd: 'Ctrl+B', action: () => runCommand('sidebar') },
+    { label: sidebar.shown() ? '收起侧栏' : '显示侧栏', kbd: 'Ctrl+B', action: () => runCommand('sidebar') },
     { sep: true },
     { label: '设为默认打开方式…', action: () => runCommand('fileTypes') },
     { sep: true },
@@ -201,6 +205,7 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (e.key === 'Escape' && find.isOpen()) { find.close(); return; }
+  if (e.key === 'Escape' && sidebar.closeFloat()) return;
   if (!ctrl) return;
   const shift = e.shiftKey;
   let handled = true;
@@ -287,6 +292,7 @@ async function boot() {
   ]);
   init = await invoke('init_window');
   mgr.workspace = init.workspace || null;
+  sidebar.restore(init.side);
   if (init.tabs.length) {
     mgr.add(init.tabs, { activeIndex: init.active ?? init.tabs.length - 1, activate: true });
   } else {
@@ -318,7 +324,8 @@ window.__postil = {
       stats: v ? v.stats : null, loadMs: v ? v.loadMs : null, loadedAt: v ? v.loadedAt : null,
       h1: v ? (v.content.querySelector('h1')?.textContent || null) : null,
       renderMs: v ? v.renderMs : null, renderSeq: v ? v.renderSeq : null, gated: v ? v.gated : null,
-      srcCursor: v ? v.srcCursor : null, size: v && v.data ? v.data.size : null,
+      srcCursor: v ? v.srcCursor : null, srcCol: v ? v.srcCol : null, size: v && v.data ? v.data.size : null,
+      srcCaret: v && !v.srcCaret.hidden ? { top: parseFloat(v.srcCaret.style.top), left: parseFloat(v.srcCaret.style.left), h: parseFloat(v.srcCaret.style.height) } : null,
     };
   },
   sidebar: () => sidebar.state(),
@@ -327,6 +334,7 @@ window.__postil = {
   findBar: find,
   lightbox: () => lightboxState(),
   closeLightbox,
+  copyImage,
   status: () => Array.from(document.querySelectorAll('#statusbar .sb-item')).map((x) => x.textContent).filter(Boolean),
   detach: (id, x, y) => mgr.detach(mgr.tabs.find((t) => t.id === id), [x, y]),
   move: (id, to) => mgr.move(id, to),

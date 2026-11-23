@@ -23,6 +23,7 @@ pub struct Win {
     pub workspace: Option<String>,
     pub bounds: Option<Bounds>,
     pub maximized: bool,
+    pub side: Option<SideState>,
     /// 前端已调用 init_window；之前到达的打开请求直接并入 tabs
     pub ready: bool,
     pub shown: bool,
@@ -43,6 +44,7 @@ impl Win {
             workspace: self.workspace.clone(),
             bounds: self.bounds,
             maximized: self.maximized,
+            side: self.side,
         }
     }
 

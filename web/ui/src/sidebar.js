@@ -1,9 +1,15 @@
 // 左侧栏（F2-03 目录）：跟随当前标签显示文档大纲，滚动时高亮当前章节，可以按章节折叠，侧栏本身可以收起。
-// F9 会在顶部加入文件夹树、批注列表、最近文件等面板。侧栏开关和宽度目前对所有窗口一起记住（F9-04 改成按窗口）
+// 开关和宽度按窗口记住（F9-04，存在会话里）；新窗口沿用最近一次的设置。
+// 窗口很窄时侧栏浮在正文上面，点目录项或点别处就收起，不挤占正文。
+// F9 会在顶部加入文件夹树、批注列表、最近文件等面板
 import { el, textWalker } from './util.js';
 
 const KEY = 'postil.sidebar';
 const MIN_W = 160, MAX_W = 520, DEF_W = 248;
+/** 窗口宽度小于这个值时侧栏改为浮层 */
+export const FLOAT_BELOW = 760;
+/** 目录显示到第几级标题（与 MdReader 一致） */
+const MAX_LEVEL = 4;
 const HEADINGS = ':scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6';
 const TEXT_SKIP = '.katex-mathml, .footnote-ref';
 const clampW = (w) => Math.round(Math.max(MIN_W, Math.min(MAX_W, Number(w) || DEF_W)));
@@ -26,12 +32,17 @@ function headingText(h) {
 }
 
 export class Sidebar {
-  constructor(root, { onLayout } = {}) {
+  constructor(root, { onLayout, onChange } = {}) {
     this.el = root;
     this.onLayout = onLayout || (() => {});
+    /** 开关或宽度被用户改变（上报给 Rust，按窗口保存） */
+    this.onChange = onChange || (() => {});
     const p = loadPrefs();
-    this.open = typeof p.open === 'boolean' ? p.open : window.innerWidth >= 900;
+    /** 停靠时是否打开（按窗口记住）；浮层模式下的打开是临时的，见 floatOpen */
+    this.open = typeof p.open === 'boolean' ? p.open : true;
     this.width = clampW(p.width);
+    this.floating = window.innerWidth < FLOAT_BELOW;
+    this.floatOpen = false;
 
     const head = el('div', 'side-head');
     head.append(el('span', 'side-title', { text: '目录' }), el('span', 'side-fill'));
@@ -60,26 +71,75 @@ export class Sidebar {
     this.raf = 0;
     this.onScroll = () => this.schedule();
     this.onUser = () => { if (this.pin != null) { this.pin = null; this.schedule(); } };
+    window.addEventListener('resize', () => this.checkWidth());
+    // 浮层打开时点侧栏以外的地方就收起
+    document.addEventListener('pointerdown', (e) => {
+      if (this.floating && this.floatOpen && !this.el.contains(e.target) && !e.target.closest('#side-btn, .menu')) this.closeFloat();
+    }, true);
     this.apply();
   }
 
   // ---------- 开关与宽度 ----------
+  /** 侧栏现在是否显示 */
+  shown() { return this.floating ? this.floatOpen : this.open; }
+
   apply() {
-    this.el.hidden = !this.open;
+    this.el.hidden = !this.shown();
+    this.el.parentElement?.classList.toggle('side-float', this.floating);
     document.documentElement.style.setProperty('--side-w', this.width + 'px');
   }
 
+  /** 本窗口的侧栏状态，随会话保存（F9-04） */
+  prefs() { return { open: this.open, width: this.width }; }
+
+  /** 窗口启动时恢复会话里记住的状态（不覆盖“最近一次的设置”） */
+  restore(side) {
+    if (!side) return;
+    if (typeof side.open === 'boolean') this.open = side.open;
+    if (side.width) this.width = clampW(side.width);
+    this.apply();
+    this.refresh();
+    this.onLayout();
+  }
+
   save() {
-    try { localStorage.setItem(KEY, JSON.stringify({ open: this.open, width: this.width })); } catch { /* 忽略 */ }
+    try { localStorage.setItem(KEY, JSON.stringify(this.prefs())); } catch { /* 忽略 */ }
+    this.onChange();
   }
 
   toggle(force) {
+    if (this.floating) {
+      const open = typeof force === 'boolean' ? force : !this.floatOpen;
+      if (open === this.floatOpen) return;
+      this.floatOpen = open;
+      this.apply();
+      if (open) this.refresh();
+      this.onLayout();
+      return;
+    }
     const open = typeof force === 'boolean' ? force : !this.open;
     if (open === this.open) return;
     this.open = open;
     this.apply();
     this.save();
     if (open) this.refresh();
+    this.onLayout();
+  }
+
+  /** 收起浮层；返回是否收起了（Esc 用） */
+  closeFloat() {
+    if (!this.floating || !this.floatOpen) return false;
+    this.toggle(false);
+    return true;
+  }
+
+  checkWidth() {
+    const f = window.innerWidth < FLOAT_BELOW;
+    if (f === this.floating) return;
+    this.floating = f;
+    this.floatOpen = false;
+    this.apply();
+    if (this.shown()) this.refresh();
     this.onLayout();
   }
 
@@ -146,7 +206,7 @@ export class Sidebar {
 
   /** 文档内容变化（首次渲染、增量渲染）或切换了标签、模式之后调用 */
   refresh() {
-    if (!this.open) return;
+    if (!this.shown()) return;
     const v = this.view;
     const seq = v ? v.renderSeq : -1;
     if (seq !== this.seq || !v) {
@@ -170,7 +230,10 @@ export class Sidebar {
     this.epoch = -1;
     this.cur = -1;
     if (!v || !v.data || v.gated) return;
-    const hs = v.content.querySelectorAll(HEADINGS);
+    let hs = Array.from(v.content.querySelectorAll(HEADINGS)).filter((h) => Number(h.tagName[1]) <= MAX_LEVEL);
+    // 开头唯一的一级标题是文档标题，不进目录（与 MdReader 一致）
+    const h1 = hs.filter((h) => h.tagName === 'H1');
+    if (h1.length === 1 && hs.length > 1 && hs[0] === h1[0]) hs = hs.slice(1);
     let min = 6;
     for (const h of hs) min = Math.min(min, Number(h.tagName[1]));
     const stack = [];
@@ -253,11 +316,12 @@ export class Sidebar {
     this.pin = i;
     this.setCurrent(i);
     v.goToElement(it.el);
+    if (this.floating) this.closeFloat();
   }
 
   // ---------- 当前章节 ----------
   schedule() {
-    if (this.raf || !this.open) return;
+    if (this.raf || !this.shown()) return;
     this.raf = requestAnimationFrame(() => { this.raf = 0; this.updateCurrent(); });
   }
 
@@ -293,7 +357,7 @@ export class Sidebar {
   }
 
   updateCurrent() {
-    if (!this.open) return;
+    if (!this.shown()) return;
     this.setCurrent(this.currentIndex());
   }
 
@@ -316,7 +380,7 @@ export class Sidebar {
   /** 测试与诊断 */
   state() {
     return {
-      open: this.open, width: this.width,
+      open: this.open, width: this.width, floating: this.floating, visible: this.shown(),
       items: this.items.map((it) => ({ text: it.text, level: it.level, depth: it.depth, line: it.line, kids: it.kids })),
       shown: this.rows.size, current: this.cur, currentText: this.items[this.cur]?.text ?? null,
     };

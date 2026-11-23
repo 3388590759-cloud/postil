@@ -3,7 +3,8 @@
 // 阅读、分屏模式查阅读视图，源码模式查源码
 import { $, textWalker } from './util.js';
 
-const SKIP = '.mermaid-src, .katex-mathml, .ln, .code-head, .doc-gate, script, style';
+// .ct-en：提示卡片的英文标题，主题里隐藏着，不能算匹配（否则计数里有看不见的结果）
+const SKIP = '.mermaid-src, .katex-mathml, .ln, .code-head, .doc-gate, .ct-en, script, style';
 const LIMIT = 10000;
 const HL = !!(window.CSS && CSS.highlights && window.Highlight);
 

@@ -1,11 +1,17 @@
 // 看大图（F2-05）：点击图片或 Mermaid 图打开；滚轮以光标为中心缩放，拖动平移，
-// 双击在“适应窗口”和“原始大小”之间切换；Esc、点击空白处或 × 关闭
-import { el } from './util.js';
+// 双击在“适应窗口”和“原始大小”之间切换；Esc、点击空白处或 × 关闭。
+// 工具栏另有“定位源码”（跳到这张图在源码里的位置）和“复制图片”（PNG，可以直接粘贴到微信、Word）
+import { el, toast } from './util.js';
 
 const MIN = 0.05, MAX = 16;
-let box = null, stage = null, item = null, pct = null;
+/** 复制图片时画布的上限：单边和总像素（WebView 的画布超过上限会直接变空白） */
+const CANVAS_SIDE = 16384, CANVAS_AREA = 40e6;
+let box = null, stage = null, item = null, pct = null, srcBtn = null, copyBtn = null;
 let st = null;
 let lastFocus = null;
+/** 打开时的原始元素和“定位源码”的回调 */
+let origin = null, onSource = null;
+let lastCopy = null;
 
 function build() {
   if (box) return;
@@ -21,15 +27,22 @@ function build() {
     return b;
   };
   pct = el('span', 'lb-pct');
+  srcBtn = btn('定位源码', '在源码中查看 (S)', gotoSource);
+  copyBtn = btn('复制图片', '复制为 PNG 图片 (Ctrl+C)', () => { copyImage(); });
   bar.append(
     btn('−', '缩小 (-)', () => zoomBy(1 / 1.25)),
     pct,
     btn('+', '放大 (+)', () => zoomBy(1.25)),
     btn('适应', '适应窗口 (0)', fit),
     btn('1:1', '原始大小 (1)', actual),
+    el('span', 'lb-sep'),
+    srcBtn,
+    copyBtn,
+    el('span', 'lb-sep'),
     btn('×', '关闭 (Esc)', closeLightbox),
   );
-  box.append(stage, bar);
+  const hint = el('div', 'lb-hint', { text: '滚轮缩放 · 拖动平移 · 双击切换适应窗口 / 原始大小 · Esc 关闭' });
+  box.append(stage, bar, hint);
   document.body.append(box);
 
   stage.addEventListener('wheel', (e) => {
@@ -115,13 +128,16 @@ function zoomBy(f) {
   zoomAt(st.s * f, a.left + a.w / 2, a.top + a.h / 2);
 }
 
-/** 打开：img 元素或 .mermaid-block */
-export function openLightbox(src) {
+/**
+ * 打开：img 元素或 .mermaid-block
+ * @param opts.onSource 点“定位源码”时调用（灯箱先关闭）；不传则不显示这个按钮
+ */
+export function openLightbox(src, opts = {}) {
   build();
   let node, w, h, vector = false;
   if (src.tagName === 'IMG') {
     if (!src.naturalWidth) {
-      if (!src.complete) src.addEventListener('load', () => openLightbox(src), { once: true });
+      if (!src.complete) src.addEventListener('load', () => openLightbox(src, opts), { once: true });
       return;
     }
     node = el('img', 'lb-img', { src: src.currentSrc || src.src, alt: src.alt || '', draggable: 'false' });
@@ -144,6 +160,10 @@ export function openLightbox(src) {
   item.style.width = w + 'px';
   item.style.height = h + 'px';
   st = { x: 0, y: 0, s: 1, w, h, vector };
+  origin = src;
+  onSource = typeof opts.onSource === 'function' ? opts.onSource : null;
+  srcBtn.hidden = !onSource;
+  copyBtn.textContent = '复制图片';
   lastFocus = document.activeElement;
   box.hidden = false;
   fit();
@@ -155,10 +175,94 @@ export function closeLightbox() {
   box.hidden = true;
   item.replaceChildren();
   st = null;
+  origin = null;
+  onSource = null;
   if (lastFocus && lastFocus.focus) lastFocus.focus({ preventScroll: true });
 }
 
 export const lightboxOpen = () => !!box && !box.hidden;
+
+function gotoSource() {
+  const fn = onSource;
+  if (!fn) return;
+  closeLightbox();
+  fn();
+}
+
+function loadImage(url, cors) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    if (cors) img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('图片加载失败'));
+    img.src = url;
+  });
+}
+
+/** 图表或图片 → PNG。矢量图按 2 倍分辨率输出（粘贴到 Word、微信后放大也清楚），底色用图表背景色 */
+async function toPng(src) {
+  let w, h, url, cors = false, bg = null, vector = false;
+  if (src.tagName === 'IMG') {
+    w = src.naturalWidth; h = src.naturalHeight;
+    url = src.currentSrc || src.src;
+    // 本地图片走 asset 协议，跟页面不同源：要带 CORS 请求，画布才能导出
+    cors = !/^(data|blob):/i.test(url);
+  } else {
+    const svg = src.querySelector('.mermaid-svg svg');
+    if (!svg) throw new Error('图表还没有画好');
+    const vb = svg.viewBox && svg.viewBox.baseVal;
+    const r = svg.getBoundingClientRect();
+    w = vb && vb.width ? vb.width : r.width;
+    h = vb && vb.height ? vb.height : r.height;
+    const clone = svg.cloneNode(true);
+    clone.removeAttribute('style');
+    clone.setAttribute('width', String(w));
+    clone.setAttribute('height', String(h));
+    clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+    // 用 data: 地址而不是 blob:：带 foreignObject（Mermaid 的 HTML 标签）的 SVG 从 blob: 载入会污染画布，导不出 PNG
+    url = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(clone));
+    vector = true;
+    bg = getComputedStyle(src).getPropertyValue('--diagram-bg').trim() || getComputedStyle(document.body).backgroundColor;
+  }
+  const img = await loadImage(url, cors).catch((e) => {
+    // 网络图片不允许跨域读取时，带 CORS 的请求会直接失败
+    if (cors && /^https?:/i.test(url) && !/^https?:\/\/asset\.localhost\//i.test(url)) e.name = 'SecurityError';
+    throw e;
+  });
+  const scale = Math.min(vector ? 2 : 1, CANVAS_SIDE / w, CANVAS_SIDE / h, Math.sqrt(CANVAS_AREA / (w * h)));
+  const cw = Math.max(1, Math.round(w * scale)), ch = Math.max(1, Math.round(h * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = cw; canvas.height = ch;
+  const ctx = canvas.getContext('2d');
+  if (bg) { ctx.fillStyle = bg; ctx.fillRect(0, 0, cw, ch); }
+  ctx.drawImage(img, 0, 0, cw, ch);
+  const blob = await new Promise((resolve, reject) => {
+    try { canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('图片太大'))), 'image/png'); } catch (e) { reject(e); }
+  });
+  return { blob, w: cw, h: ch };
+}
+
+/** 把当前看的图复制为 PNG；成功返回 { w, h, bytes }，失败返回 null（已提示原因） */
+export async function copyImage(src = origin) {
+  if (!src) return null;
+  try {
+    const { blob, w, h } = await toPng(src);
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+    lastCopy = { w, h, bytes: blob.size, at: Date.now() };
+    if (copyBtn && src === origin) {
+      copyBtn.textContent = '已复制';
+      setTimeout(() => { if (copyBtn && copyBtn.textContent === '已复制') copyBtn.textContent = '复制图片'; }, 1400);
+    }
+    toast(`已复制图片（${w} × ${h}）`);
+    return lastCopy;
+  } catch (e) {
+    const msg = e && e.name === 'SecurityError'
+      ? '这张图片来自网络，对方不允许读取，无法复制为图片'
+      : '复制图片失败：' + ((e && e.message) || e);
+    toast(msg, { error: true });
+    return null;
+  }
+}
 
 /** 灯箱打开时由全局快捷键处理调用；返回 true 表示已处理 */
 export function lightboxKey(e) {
@@ -169,6 +273,8 @@ export function lightboxKey(e) {
   else if (k === '-' || k === '_' || e.code === 'NumpadSubtract') zoomBy(1 / 1.25);
   else if (k === '0' || e.code === 'Numpad0') fit();
   else if (k === '1' || e.code === 'Numpad1') actual();
+  else if ((k === 's' || k === 'S') && !(e.ctrlKey || e.metaKey)) gotoSource();
+  else if ((e.ctrlKey || e.metaKey) && e.code === 'KeyC') copyImage();
   else if (k === 'ArrowLeft') { st.x += 60; apply(); }
   else if (k === 'ArrowRight') { st.x -= 60; apply(); }
   else if (k === 'ArrowUp') { st.y += 60; apply(); }
@@ -179,4 +285,4 @@ export function lightboxKey(e) {
 }
 
 /** 测试与诊断 */
-export const lightboxState = () => (st ? { ...st } : null);
+export const lightboxState = () => (st ? { ...st, source: !!onSource, lastCopy } : null);

@@ -60,7 +60,7 @@ body.tab-detaching, body.tab-detaching * { cursor: grabbing !important; }
 .seg button:disabled { opacity: .45; cursor: default; }
 
 /* ---------- 文档视图 ---------- */
-#main { display: flex; min-height: 0; min-width: 0; }
+#main { position: relative; display: flex; min-height: 0; min-width: 0; }
 #views { position: relative; flex: 1 1 0; min-width: 0; min-height: 0; overflow: hidden; }
 .doc { position: absolute; inset: 0; display: none; }
 .doc.active { display: flex; }
@@ -133,6 +133,10 @@ button.sb-item:hover { background: var(--hover); color: var(--fg); }
   position: relative; flex: none; width: var(--side-w, 248px); min-width: 0; display: flex; flex-direction: column;
   background: var(--chrome-bg); border-right: 1px solid var(--border); font-size: 13px;
 }
+/* 窗口很窄时侧栏浮在正文上面 */
+#main.side-float #sidebar {
+  position: absolute; top: 0; bottom: 0; left: 0; z-index: 60; max-width: calc(100% - 48px); box-shadow: var(--shadow);
+}
 .side-head { flex: none; display: flex; align-items: center; gap: 2px; height: 34px; padding: 0 6px 0 14px; color: var(--muted); }
 .side-title { font-size: 12px; font-weight: 600; letter-spacing: .06em; }
 .side-fill { flex: 1; }
@@ -188,6 +192,11 @@ body.side-resizing, body.side-resizing * { cursor: col-resize !important; user-s
 .src-hl.postil-flash { animation: srcFlash 1.6s ease; }
 @keyframes srcFlash { 0%, 35% { background-color: var(--flash-bg); } 100% { background-color: var(--accent-soft); } }
 .source { position: relative; z-index: 1; }
+/* 只读源码视图里画出来的光标（F3 换成 CodeMirror 的真光标） */
+.src-caret { position: absolute; z-index: 2; width: 2px; margin-left: -1px; border-radius: 1px; background: var(--accent); pointer-events: none; }
+.src-caret.blink { animation: caretBlink 1.06s step-end infinite; }
+.pane-source:not(:focus-within) .src-caret { animation: none; opacity: .5; }
+@keyframes caretBlink { 50% { opacity: 0; } }
 
 /* ---------- 大文档（F2-14） ---------- */
 .doc-gate { max-width: 560px; margin: 14vh auto 0; text-align: center; color: var(--muted); }
@@ -210,6 +219,14 @@ body.side-resizing, body.side-resizing * { cursor: col-resize !important; user-s
 .lb-btn { min-width: 30px; height: 28px; padding: 0 8px; border: 0; border-radius: 7px; background: none; color: var(--fg); cursor: pointer; font-size: 13px; }
 .lb-btn:hover { background: var(--hover); }
 .lb-pct { min-width: 52px; text-align: center; color: var(--muted); font-variant-numeric: tabular-nums; }
+.lb-btn[hidden] { display: none; }
+.lb-sep { width: 1px; align-self: stretch; margin: 5px 3px; background: var(--ui-border); }
+.lb-hint {
+  position: absolute; left: 50%; top: 14px; transform: translateX(-50%); padding: 3px 12px; border-radius: 20px;
+  background: var(--ui-bg); color: var(--muted); font-size: 12px; white-space: nowrap; pointer-events: none;
+  animation: lbHint 4.5s ease forwards;
+}
+@keyframes lbHint { 0%, 75% { opacity: 1; } 100% { opacity: 0; } }
 
 /* ---------- 链接去向提示（F2-07） ---------- */
 #linktip {

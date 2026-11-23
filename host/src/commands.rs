@@ -20,6 +20,7 @@ pub struct InitData {
     tabs: Vec<TabState>,
     active: Option<usize>,
     workspace: Option<String>,
+    side: Option<SideState>,
     data_dir: String,
     portable: bool,
     windows: usize,
@@ -47,6 +48,7 @@ pub fn init_window<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>) -> R
         tabs: w.tabs.clone(),
         active: w.active,
         workspace: w.workspace.clone(),
+        side: w.side,
         data_dir: c.paths.data_dir.display().to_string(),
         portable: c.paths.portable,
         windows: n,
@@ -70,6 +72,8 @@ pub struct WinReport {
     tabs: Vec<TabState>,
     active: Option<usize>,
     workspace: Option<String>,
+    #[serde(default)]
+    side: Option<SideState>,
 }
 
 /// 前端在标签变化、滚动停止后上报本窗口的状态
@@ -88,6 +92,10 @@ pub fn report_window<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, st
         w.active = state.active.filter(|a| *a < tabs.len());
         w.tabs = tabs;
         w.workspace = state.workspace;
+        if let Some(mut s) = state.side {
+            s.sanitize();
+            w.side = Some(s);
+        }
     }
     drop(st);
     c.touch();
@@ -350,7 +358,7 @@ pub fn debug_state<R: Runtime>(app: AppHandle<R>) -> Value {
         "focus": st.focus,
         "windows": st.windows.iter().map(|w| json!({
             "label": w.label, "tabs": w.tabs, "active": w.active, "workspace": w.workspace,
-            "ready": w.ready, "shown": w.shown, "bounds": w.bounds, "maximized": w.maximized,
+            "ready": w.ready, "shown": w.shown, "bounds": w.bounds, "maximized": w.maximized, "side": w.side,
         })).collect::<Vec<_>>(),
         "closed": st.closed.len(),
         "files": st.files.len(),

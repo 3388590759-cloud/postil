@@ -21,7 +21,9 @@ export const REFRESH_MS = 300;
 
 const CJK_RE = /[㐀-鿿豈-﫿\u{20000}-\u{2fa1f}]/gu;
 const WORD_RE = /[A-Za-z0-9À-ɏ]+(?:['’.\-][A-Za-z0-9À-ɏ]+)*/g;
-const STATS_SKIP = '.katex-mathml, .mermaid-src, .ln, .code-head, .front-matter';
+const STATS_SKIP = '.katex-mathml, .mermaid-src, .ln, .code-head, .front-matter, .ct-en';
+/** 锚点跳转后闪一下的块：标题、段落、列表项（脚注）、表格行等 */
+const FLASH_BLOCK = 'h1, h2, h3, h4, h5, h6, p, li, tr, dt, dd, blockquote, pre, .code-block, .mermaid-block, .math-block, figure';
 const ABS_LOCAL = /^([a-zA-Z]:[\\/]|\\\\|\/\/)/;
 const URI_SCHEME = /^([a-zA-Z][a-zA-Z0-9+.-]+):/;
 
@@ -58,7 +60,10 @@ export class DocView {
     this.srcBox = el('div', 'source');
     this.srcHl = el('div', 'src-hl', { 'aria-hidden': 'true' });
     this.srcHl.hidden = true;
-    this.src.append(this.srcBox, this.srcHl);
+    // 源码视图目前只读，光标是画出来的（F3 换成 CodeMirror 的真光标，接口仍是 revealSource）
+    this.srcCaret = el('div', 'src-caret', { 'aria-hidden': 'true' });
+    this.srcCaret.hidden = true;
+    this.src.append(this.srcBox, this.srcHl, this.srcCaret);
     this.read = el('div', 'pane pane-read', { tabindex: '-1' });
     this.content = el('article', 'content');
     this.read.append(this.content);
@@ -69,8 +74,9 @@ export class DocView {
     this.loading = null;
     this.srcBuilt = false;
     this.srcStarts = null;
-    /** 源码视图里“光标”所在的行（双击跳源码的落点，F3 换成 CodeMirror 的光标） */
+    /** 源码视图里光标所在的行和列（从 0 开始；双击跳源码的落点，或在源码里点击的位置） */
     this.srcCursor = null;
+    this.srcCol = 0;
     this.userTouched = false;
     this.targetLine = 0;
     this.stats = null;
@@ -107,6 +113,7 @@ export class DocView {
     this.content.addEventListener('dblclick', (e) => this.onDblClick(e));
     this.content.addEventListener('mouseover', (e) => this.onHover(e));
     this.content.addEventListener('mouseout', (e) => { if (e.target.closest('a[href]')) linkTip(null); });
+    this.src.addEventListener('click', (e) => this.onSourceClick(e));
     this.saveLine = debounce(() => {
       if (!this.data || !this.visible()) return;
       this.tab.line = this.currentLine();
@@ -284,36 +291,54 @@ export class DocView {
     this.srcBuilt = true;
   }
 
+  /** 源码视图的行高、第一行顶部、正文起点的横坐标（都是源码滚动容器里的坐标） */
   srcMetrics() {
     const ln = this.srcBox.firstElementChild;
-    if (!ln) return { lh: 20, top: 0 };
+    const code = this.srcBox.querySelector('.code');
+    if (!ln || !code) return { lh: 20, top: 0, left: 0 };
+    const pr = this.src.getBoundingClientRect();
     const r = ln.getBoundingClientRect();
-    const top = r.top - this.src.getBoundingClientRect().top + this.src.scrollTop;
-    return { lh: r.height / Math.max(1, this.srcLines) || 20, top };
+    const top = r.top - pr.top + this.src.scrollTop;
+    const pad = (parseFloat(getComputedStyle(code).paddingLeft) || 0) * (this.tab.zoom || 1);
+    const left = code.getBoundingClientRect().left - pr.left + this.src.scrollLeft + pad;
+    return { lh: r.height / Math.max(1, this.srcLines) || 20, top, left };
   }
 
-  /** 源码第 line 行（从 0 开始）在源码滚动容器里的位置 { top, h } */
-  srcLineBox(line) {
+  /** 每一行在源码文本里的起始偏移 */
+  lineStarts() {
     const tn = this.srcBox.querySelector('.code')?.firstChild;
-    const { lh, top } = this.srcMetrics();
-    line = Math.max(0, Math.min(Math.floor(line), (this.srcLines || 1) - 1));
-    const fallback = { top: top + line * lh, h: lh };
-    if (!tn) return fallback;
+    if (!tn) return [0];
     if (!this.srcStarts) {
       const s = [0];
       const t = tn.data;
       for (let i = t.indexOf('\n'); i >= 0; i = t.indexOf('\n', i + 1)) s.push(i + 1);
       this.srcStarts = s;
     }
-    const a = this.srcStarts[line] ?? 0;
-    const b = line + 1 < this.srcStarts.length ? this.srcStarts[line + 1] : tn.length;
+    return this.srcStarts;
+  }
+
+  /** 源码第 line 行（从 0 开始）在源码滚动容器里的位置 { top, h, x }；x 是第 col 个字符前面的横坐标 */
+  srcLineBox(line, col = 0) {
+    const tn = this.srcBox.querySelector('.code')?.firstChild;
+    const { lh, top, left } = this.srcMetrics();
+    line = Math.max(0, Math.min(Math.floor(line), (this.srcLines || 1) - 1));
+    const fallback = { top: top + line * lh, h: lh, x: left };
+    if (!tn) return fallback;
+    const starts = this.lineStarts();
+    const a = starts[line] ?? 0;
+    // 行尾（不含换行符）
+    const b = line + 1 < starts.length ? starts[line + 1] - 1 : tn.length;
+    if (b <= a) return fallback;
+    const c = Math.max(0, Math.min(col, b - a));
     const r = document.createRange();
-    r.setStart(tn, a);
-    r.setEnd(tn, Math.max(a, Math.min(b, tn.length)));
+    let x;
+    if (c < b - a) { r.setStart(tn, a + c); r.setEnd(tn, a + c + 1); }
+    else { r.setStart(tn, b - 1); r.setEnd(tn, b); }
     const rect = r.getClientRects()[0];
     if (!rect || !rect.height) return fallback;
+    x = c < b - a ? rect.left : rect.right;
     const pr = this.src.getBoundingClientRect();
-    return { top: rect.top - pr.top + this.src.scrollTop, h: rect.height };
+    return { top: rect.top - pr.top + this.src.scrollTop, h: rect.height, x: x - pr.left + this.src.scrollLeft };
   }
 
   scrollSourceTo(line, behavior = 'instant') {
@@ -321,33 +346,75 @@ export class DocView {
     this.src.scrollTo({ top: Math.max(0, top + line * lh - 8), behavior });
   }
 
-  /** 双击跳源码（F2-02）：切到源码（分屏时留在分屏），把第 line 行滚到视口上部并标出来 */
-  revealSource(line) {
+  /** 双击跳源码（F2-02）：切到源码（分屏时留在分屏），光标放到第 line 行行首，这一行滚到视口上部并闪一下 */
+  revealSource(line, col = 0) {
     if (!this.data) return;
     if (this.tab.mode === 'read') this.setMode('source');
     this.buildSource();
     this.srcCursor = Math.max(0, Math.min(Math.floor(line), (this.srcLines || 1) - 1));
+    this.srcCol = Math.max(0, col | 0);
     const box = this.placeSrcCursor();
     this.userTouched = true;
-    this.src.scrollTo({ top: Math.max(0, box.top - this.src.clientHeight / 3), behavior: 'instant' });
+    // 横向滚过头时，让光标露出来
+    let left = this.src.scrollLeft;
+    if (box.x < left + 8 || box.x > left + this.src.clientWidth - 24) left = Math.max(0, box.x - 48);
+    this.src.scrollTo({ top: Math.max(0, box.top - this.src.clientHeight / 3), left, behavior: 'instant' });
     flash(this.srcHl);
     this.src.focus({ preventScroll: true });
     this.saveLine();
   }
 
+  /** 画出源码视图的当前行底色和光标 */
   placeSrcCursor() {
-    const box = this.srcLineBox(this.srcCursor);
+    const box = this.srcLineBox(this.srcCursor, this.srcCol);
     const s = this.srcHl.style;
     s.top = box.top + 'px';
     s.height = box.h + 'px';
     s.width = Math.max(this.src.clientWidth, this.srcBox.scrollWidth) + 'px';
     this.srcHl.hidden = false;
+    const c = this.srcCaret;
+    c.style.top = box.top + 'px';
+    c.style.height = box.h + 'px';
+    c.style.left = box.x + 'px';
+    c.hidden = false;
+    // 每次移动后重新开始闪烁，移动时光标保持可见
+    c.classList.remove('blink');
+    void c.offsetWidth;
+    c.classList.add('blink');
     return box;
   }
 
   hideSrcCursor() {
     this.srcCursor = null;
     this.srcHl.hidden = true;
+    this.srcCaret.hidden = true;
+  }
+
+  /** 在源码视图里单击：光标移到点中的字符前（拖选文字时不动） */
+  onSourceClick(e) {
+    if (e.button !== 0 || !this.srcBuilt || !this.data) return;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && String(sel)) return;
+    const tn = this.srcBox.querySelector('.code')?.firstChild;
+    if (!tn) return;
+    const r = document.caretRangeFromPoint ? document.caretRangeFromPoint(e.clientX, e.clientY) : null;
+    let line, col = 0;
+    if (r && r.startContainer === tn) {
+      const starts = this.lineStarts();
+      const off = r.startOffset;
+      let lo = 0, hi = starts.length;
+      while (lo < hi) { const m = (lo + hi) >> 1; if (starts[m] <= off) lo = m + 1; else hi = m; }
+      line = lo - 1;
+      col = off - starts[line];
+    } else {
+      // 点在行号或空白处：按纵坐标取行，光标放行首
+      const { lh, top } = this.srcMetrics();
+      const y = e.clientY - this.src.getBoundingClientRect().top + this.src.scrollTop;
+      line = Math.max(0, Math.min((this.srcLines || 1) - 1, Math.floor((y - top) / lh)));
+    }
+    this.srcCursor = line;
+    this.srcCol = col;
+    this.placeSrcCursor();
   }
 
   /** 块元素里点中的位置对应的源码行：代码块按行精确换算，其他块按纵向比例在起止行之间估算 */
@@ -371,6 +438,19 @@ export class DocView {
       }
     }
     return Math.max(0, line + off);
+  }
+
+  /** 图片或图表在源码里的行：图表取代码第一行，图片按它在段落里的纵向位置估算 */
+  lineOfFigure(fig) {
+    if (!this.data || this.gated) return null;
+    const blk = fig.matches('[data-line]') ? fig : fig.closest('[data-line]');
+    if (!blk || !this.content.contains(blk)) return null;
+    if (blk.classList.contains('mermaid-block')) {
+      const off = this.data.kind === 'markdown' ? 1 : 0;
+      return Math.max(0, Number(blk.getAttribute('data-line')) + off);
+    }
+    const r = fig.getBoundingClientRect();
+    return this.lineAt(blk, r.top + r.height / 2);
   }
 
   // ---------- 位置 ----------
@@ -519,7 +599,10 @@ export class DocView {
       clearTimeout(this.lbTimer);
       if (e.detail > 1) return;
       if (zoomable.matches('.mermaid-block') && !zoomable.querySelector('.mermaid-svg svg')) return;
-      this.lbTimer = setTimeout(() => openLightbox(zoomable), 220);
+      this.lbTimer = setTimeout(() => {
+        const line = this.lineOfFigure(zoomable);
+        openLightbox(zoomable, line == null ? {} : { onSource: () => this.revealSource(line) });
+      }, 220);
     }
   }
 
@@ -593,6 +676,9 @@ export class DocView {
       return;
     }
     this.goToElement(target);
+    // 跳到哪里闪一下，免得找不到（脚注、表格里的锚点尤其需要）
+    const blk = target.closest(FLASH_BLOCK) || target;
+    if (this.tab.mode !== 'source' && this.content.contains(blk)) flash(blk);
   }
 
   dispose() {

@@ -11,12 +11,14 @@ const newId = () => 't' + Date.now().toString(36) + (++seq).toString(36);
 const key = (p) => String(p || '').replace(/\//g, '\\').toLowerCase();
 
 export class TabManager {
-  constructor({ tabsEl, viewsEl, onActive, onCommand, onRendered }) {
+  constructor({ tabsEl, viewsEl, onActive, onCommand, onRendered, extraState }) {
     this.tabsEl = tabsEl;
     this.viewsEl = viewsEl;
     this.onActive = onActive;
     this.onCommand = onCommand;
     this.onRendered = onRendered || (() => {});
+    /** 和标签一起上报的窗口级状态（侧栏等） */
+    this.extraState = extraState || (() => ({}));
     this.tabs = [];
     this.activeId = null;
     this.workspace = null;
@@ -56,7 +58,7 @@ export class TabManager {
 
   snapshot() {
     const i = this.tabs.findIndex((t) => t.id === this.activeId);
-    return { tabs: this.tabs.map((t) => this.serialize(t)), active: i < 0 ? null : i, workspace: this.workspace };
+    return { tabs: this.tabs.map((t) => this.serialize(t)), active: i < 0 ? null : i, workspace: this.workspace, ...this.extraState() };
   }
 
   /** structural：标签增删、切换、模式变化，马上上报；滚动只做延迟上报 */

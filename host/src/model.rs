@@ -61,6 +61,29 @@ impl TabState {
     }
 }
 
+/// 侧栏的开关和宽度（F9-04 按窗口记住）
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SideState {
+    #[serde(default)]
+    pub open: bool,
+    #[serde(default = "side_width")]
+    pub width: u32,
+}
+
+pub const SIDE_MIN_W: u32 = 160;
+pub const SIDE_MAX_W: u32 = 520;
+
+fn side_width() -> u32 {
+    248
+}
+
+impl SideState {
+    pub fn sanitize(&mut self) {
+        self.width = self.width.clamp(SIDE_MIN_W, SIDE_MAX_W);
+    }
+}
+
 /// 物理像素：外框左上角 + 客户区尺寸
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct Bounds {
@@ -83,6 +106,8 @@ pub struct WinSnap {
     pub bounds: Option<Bounds>,
     #[serde(default)]
     pub maximized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<SideState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -113,6 +138,9 @@ impl Session {
         for w in &mut self.windows {
             for t in &mut w.tabs {
                 t.sanitize();
+            }
+            if let Some(s) = &mut w.side {
+                s.sanitize();
             }
             if let Some(a) = w.active {
                 if a >= w.tabs.len() {
@@ -177,6 +205,20 @@ mod tests {
         assert_eq!(t.line, 0.0);
         assert_eq!(t.zoom, 1.0);
         assert_eq!(s.windows[0].active, Some(0));
+    }
+
+    #[test]
+    fn window_side_state() {
+        let mut s: Session = serde_json::from_str(
+            r#"{"windows":[{"tabs":[],"side":{"open":true,"width":9999}},{"tabs":[],"side":{"open":false}},{"tabs":[]}]}"#,
+        )
+        .unwrap();
+        s.sanitize();
+        assert_eq!(s.windows[0].side, Some(SideState { open: true, width: SIDE_MAX_W }));
+        assert_eq!(s.windows[1].side, Some(SideState { open: false, width: 248 }));
+        assert_eq!(s.windows[2].side, None);
+        let j = serde_json::to_string(&s.windows[2]).unwrap();
+        assert!(!j.contains("side"), "{j}");
     }
 
     #[test]
