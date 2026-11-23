@@ -66,7 +66,9 @@ if (args.has('--check')) {
   process.exit(0);
 }
 
-if (!fs.existsSync(path.join(root, 'web', 'ui', 'vendor', 'postil-vendor.js'))) {
+// 第三方库缺任何一部分（包括后来加入的编辑器 cm/）就重新生成
+const vendor = path.join(root, 'web', 'ui', 'vendor');
+if (!['postil-vendor.js', 'mermaid.min.js', 'cm/editor.js'].every((f) => fs.existsSync(path.join(vendor, f)))) {
   execSync('node tools/fetch-vendor.mjs', { cwd: root, stdio: 'inherit' });
 }
 

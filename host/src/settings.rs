@@ -1,0 +1,82 @@
+//! 设置：数据目录里的 `settings.json`（F13 设置界面的 JSON 通道；0.5 只有编辑器的几项，从菜单修改）
+//!
+//! 按“默认值 + 文件里的值”合并；认识的字段校验类型和取值，不认识的字段原样保留（后续版本加的设置项不会被旧版本删掉）。
+use serde_json::{json, Map, Value};
+
+pub fn defaults() -> Value {
+    json!({
+        "editor": {
+            // 自动换行（F3-02）
+            "wordWrap": true,
+            // 自动保存（F3-04）：off 关闭 · afterDelay 停顿后保存 · onBlur 窗口失去焦点时保存
+            "autoSave": "off",
+            // afterDelay 的停顿时间（毫秒）
+            "autoSaveDelay": 1000
+        }
+    })
+}
+
+/// 把 patch 深度合并进 dst（对象逐键合并，其他值整体替换）
+pub fn merge(dst: &mut Value, patch: &Value) {
+    match (dst, patch) {
+        (Value::Object(d), Value::Object(p)) => {
+            for (k, v) in p {
+                match d.get_mut(k) {
+                    Some(slot) if slot.is_object() && v.is_object() => merge(slot, v),
+                    _ => {
+                        d.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (d, p) => *d = p.clone(),
+    }
+}
+
+/// 认识的字段类型不对或超出范围时改回默认值
+pub fn sanitize(v: &mut Value) {
+    if !v.is_object() {
+        *v = Value::Object(Map::new());
+    }
+    let def = defaults();
+    let mut out = def.clone();
+    merge(&mut out, v);
+    let ed = out["editor"].as_object_mut().expect("editor 是对象");
+    if !ed.get("wordWrap").is_some_and(Value::is_boolean) {
+        ed.insert("wordWrap".into(), def["editor"]["wordWrap"].clone());
+    }
+    if !ed.get("autoSave").and_then(Value::as_str).is_some_and(|s| ["off", "afterDelay", "onBlur"].contains(&s)) {
+        ed.insert("autoSave".into(), def["editor"]["autoSave"].clone());
+    }
+    let delay = ed.get("autoSaveDelay").and_then(Value::as_u64).unwrap_or(1000).clamp(200, 60_000);
+    ed.insert("autoSaveDelay".into(), json!(delay));
+    *v = out;
+}
+
+pub fn load(path: &std::path::Path) -> Value {
+    let mut v = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
+    sanitize(&mut v);
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_and_sanitize() {
+        let mut v = json!({ "editor": { "wordWrap": "yes", "autoSave": "afterDelay", "autoSaveDelay": 5 }, "future": { "x": 1 } });
+        sanitize(&mut v);
+        assert_eq!(v["editor"]["wordWrap"], json!(true));
+        assert_eq!(v["editor"]["autoSave"], json!("afterDelay"));
+        assert_eq!(v["editor"]["autoSaveDelay"], json!(200));
+        assert_eq!(v["future"]["x"], json!(1), "不认识的字段保留");
+        merge(&mut v, &json!({ "editor": { "wordWrap": false, "autoSave": "bogus" } }));
+        sanitize(&mut v);
+        assert_eq!(v["editor"]["wordWrap"], json!(false));
+        assert_eq!(v["editor"]["autoSave"], json!("off"));
+        let mut n = Value::Null;
+        sanitize(&mut n);
+        assert_eq!(n, defaults());
+    }
+}

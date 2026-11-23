@@ -34,6 +34,10 @@ pub struct Win {
     pub merged: bool,
     /// 就绪前要显示的提示（消息, 是否错误），init_window 时补发
     pub toasts: Vec<(String, bool)>,
+    /// 有标签存在未保存的修改：关窗时先交给页面询问（F3-04）
+    pub dirty: bool,
+    /// 页面已经处理完未保存的修改，这次关窗直接放行
+    pub close_ok: bool,
 }
 
 impl Win {
@@ -116,6 +120,11 @@ impl State {
         self.files.get(&path_key(path))
     }
 
+    /// 所有窗口里现有标签的 id
+    pub fn live_tab_ids(&self) -> Vec<String> {
+        self.windows.iter().flat_map(|w| w.tabs.iter().map(|t| t.id.clone())).filter(|id| !id.is_empty()).collect()
+    }
+
     /// 根据前端上报的标签更新每个文件的状态。
     /// `prev` 是这个窗口上一次上报的标签：只采用相对它真正变化了的字段，同一文件开在多个窗口时，
     /// 后台标签的旧值不会盖掉别的窗口里更新的改动。本窗口新出现的标签（新打开、拖入、重新打开）
@@ -190,6 +199,8 @@ impl State {
 
 pub struct Core {
     pub paths: Paths,
+    /// settings.json 的内容（已合并默认值）
+    pub settings: Mutex<serde_json::Value>,
     state: Mutex<State>,
     saver: Mutex<Option<Sender<()>>>,
     write_lock: Mutex<()>,
@@ -217,7 +228,8 @@ impl Core {
                 st.files.insert(path_key(&fs.path), fs);
             }
         }
-        Arc::new(Core { paths, state: Mutex::new(st), saver: Mutex::new(None), write_lock: Mutex::new(()) })
+        let settings = crate::settings::load(&paths.settings_file());
+        Arc::new(Core { paths, settings: Mutex::new(settings), state: Mutex::new(st), saver: Mutex::new(None), write_lock: Mutex::new(()) })
     }
 
     pub fn lock(&self) -> MutexGuard<'_, State> {

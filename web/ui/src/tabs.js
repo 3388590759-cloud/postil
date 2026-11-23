@@ -1,9 +1,11 @@
-// 标签管理（F1-01、F1-03）：标签栏、切换、关闭与重新打开、拖动排序、拖出成新窗口 / 合并到别的窗口
+// 标签管理（F1-01、F1-03）：标签栏、切换、关闭与重新打开、拖动排序、拖出成新窗口 / 合并到别的窗口；
+// 未保存的标签显示圆点，关闭前询问保存（F3-04），拖到别的窗口时未保存的内容跟着走
 import { invoke, log } from './ipc.js';
 import { el, basename, toast } from './util.js';
 import { DocView } from './docview.js';
 import { StartPage } from './startpage.js';
 import { showMenu } from './menu.js';
+import { confirmClose } from './save.js';
 
 const KNOWN = new Set(['id', 'path', 'mode', 'line', 'zoom', 'encoding', 'jump', 'seen']);
 let seq = 0;
@@ -11,7 +13,7 @@ const newId = () => 't' + Date.now().toString(36) + (++seq).toString(36);
 const key = (p) => String(p || '').replace(/\//g, '\\').toLowerCase();
 
 export class TabManager {
-  constructor({ tabsEl, viewsEl, onActive, onCommand, onRendered, extraState }) {
+  constructor({ tabsEl, viewsEl, onActive, onCommand, onRendered, extraState, onCursor, onEdited }) {
     this.tabsEl = tabsEl;
     this.viewsEl = viewsEl;
     this.onActive = onActive;
@@ -19,6 +21,10 @@ export class TabManager {
     this.onRendered = onRendered || (() => {});
     /** 和标签一起上报的窗口级状态（侧栏等） */
     this.extraState = extraState || (() => ({}));
+    this.onCursor = onCursor || (() => {});
+    this.onEdited = onEdited || (() => {});
+    /** 上一次报给 Rust 的“本窗口有未保存的修改” */
+    this.dirtyReported = false;
     this.tabs = [];
     this.activeId = null;
     this.workspace = null;
@@ -30,6 +36,10 @@ export class TabManager {
       status: (view) => { if (view.tab.id === this.activeId) this.onActive(this.active()); },
       openDoc: (path, anchor) => this.openDoc(path, anchor),
       rendered: (view) => { if (view.tab.id === this.activeId) this.onRendered(view); },
+      dirty: (view) => this.onDirty(view),
+      renamed: (view) => this.onRenamed(view),
+      cursor: (view) => { if (view.tab.id === this.activeId) this.onCursor(view); },
+      edited: (view) => { if (view.tab.id === this.activeId) this.onEdited(view); },
     };
     /** 跨文档链接首次打开目标文件时要定位的锚点：{ key, anchor }，目标标签加入时取走 */
     this.pendingAnchor = null;
@@ -145,7 +155,7 @@ export class TabManager {
         t.view.scrollToLine(t.line);
         t.view.map.flashLine(t.line);
       } else {
-        t.view.saved = null;
+        t.view.hidePos = null;
       }
     }
   }
@@ -155,10 +165,19 @@ export class TabManager {
     return t;
   }
 
-  close(id, { record = true } = {}) {
-    const i = this.tabs.findIndex((t) => t.id === id);
-    if (i < 0) return;
-    const t = this.tabs[i];
+  /**
+   * 关闭标签；有未保存的修改时先询问（ask = false：已经处理过，例如标签移到了别的窗口）。
+   * 返回是否关掉了
+   */
+  async close(id, { record = true, ask = true } = {}) {
+    let t = this.tabs.find((x) => x.id === id);
+    if (!t) return false;
+    if (ask && t.view && t.view.dirty) {
+      this.activate(t.id);
+      if (!(await confirmClose([t.view]))) return false;
+    }
+    const i = this.tabs.indexOf(t);
+    if (i < 0) return false;
     if (record && t.path) {
       invoke('push_closed', { tab: this.serialize(t), index: i }).catch(() => {});
     }
@@ -173,21 +192,67 @@ export class TabManager {
       else this.showStart();
     }
     this.changed(true);
+    this.reportDirty();
+    return true;
   }
 
-  closeOthers(id) {
-    for (const t of this.tabs.slice()) if (t.id !== id) this.close(t.id);
+  /** 依次关闭；某个未保存的标签选了“取消”就停下 */
+  async closeMany(list) {
+    for (const t of list) if (!(await this.close(t.id))) return false;
+    return true;
   }
+
+  closeOthers(id) { return this.closeMany(this.tabs.filter((t) => t.id !== id)); }
 
   closeRight(id) {
     const i = this.tabs.findIndex((t) => t.id === id);
-    for (const t of this.tabs.slice(i + 1)) this.close(t.id);
+    return this.closeMany(this.tabs.slice(i + 1));
   }
 
   closeActiveOrWindow() {
     const t = this.active();
     if (t) this.close(t.id);
     else invoke('close_window', { merged: false });
+  }
+
+  // ---------- 未保存的修改（F3-04） ----------
+  onDirty(view) {
+    const t = view.tab;
+    if (t.el) {
+      t.el.classList.toggle('dirty', view.dirty);
+      t.el.title = (t.path || '新标签页') + (view.dirty ? '（未保存）' : '');
+    }
+    if (t.id === this.activeId) this.onActive(t);
+    this.reportDirty();
+  }
+
+  anyDirty() { return this.tabs.some((t) => t.view && t.view.dirty); }
+
+  /** 告诉 Rust 本窗口有没有未保存的修改：有的话关窗时先拦下来交给页面询问 */
+  reportDirty() {
+    const d = this.anyDirty();
+    if (d === this.dirtyReported) return;
+    this.dirtyReported = d;
+    invoke('set_dirty', { dirty: d }).catch(() => {});
+  }
+
+  /** Rust 拦下了关窗（有未保存的修改）：询问后再关 */
+  async confirmCloseWindow() {
+    const dirty = this.tabs.filter((t) => t.view && t.view.dirty);
+    if (dirty.length === 1) this.activate(dirty[0].id);
+    if (!(await confirmClose(dirty.map((t) => t.view)))) return false;
+    this.reportDirty();
+    await invoke('close_window', { merged: false, force: true });
+    return true;
+  }
+
+  /** 另存为之后标签换了文件 */
+  onRenamed(view) {
+    const t = view.tab;
+    t.el.querySelector('.tab-title').textContent = basename(t.path);
+    t.el.title = t.path + (view.dirty ? '（未保存）' : '');
+    if (t.id === this.activeId) this.onActive(t);
+    this.changed(true);
   }
 
   move(id, to) {
@@ -418,16 +483,25 @@ export class TabManager {
   async detach(t, cursor = null, forceNew = false) {
     if (!t.path) { if (this.tabs.length > 1) this.close(t.id, { record: false }); return { action: 'none' }; }
     const last = this.tabs.length === 1;
+    const state = this.serialize(t);
+    // 未保存的内容跟着标签走：先写进备份，接收的窗口按原标签 id 取回（F3-05 的备份机制）
+    if (t.view && t.view.dirty && !last) {
+      t.view.backupVer = null;
+      await t.view.writeBackup();
+      state.draftFrom = t.id;
+    }
     let r;
     try {
-      r = await invoke('tab_drop', { tab: this.serialize(t), last, cursor, newWindow: forceNew });
+      r = await invoke('tab_drop', { tab: state, last, cursor, newWindow: forceNew });
     } catch (e) {
       log('error', `拖出标签失败：${e}`);
       toast(String(e), { error: true });
       return { action: 'none', error: String(e) };
     }
     if (r.action === 'moved') {
-      this.close(t.id, { record: false });
+      // 备份已经交给新标签，这里不删
+      if (t.view) { t.view.hasBackup = false; t.view.discard(); }
+      await this.close(t.id, { record: false, ask: false });
       if (!this.tabs.length) invoke('close_window', { merged: true });
     }
     return r;

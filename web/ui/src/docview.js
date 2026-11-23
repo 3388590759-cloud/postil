@@ -1,11 +1,16 @@
 // 一个标签对应一个文档视图：读取、渲染（含增量渲染）、三种模式、阅读位置、缩放、字数统计、
-// 链接、双击跳源码、图表懒渲染与看大图、大文档保护
-import { invoke } from './ipc.js';
+// 链接、双击跳源码、图表懒渲染与看大图、大文档保护；
+// 源码编辑（F3）：编辑器按需创建，未保存状态、保存、编码与换行转换、崩溃恢复备份、分屏同步
+import { invoke, log } from './ipc.js';
 import { el, esc, dirname, debounce, toast, visibleText, linkTip } from './util.js';
 import { renderDocument, toLocalPath, splitHash, slugify } from './render.js';
 import { renderMermaidBlocks } from './mermaid.js';
 import { LineMap, flash } from './linemap.js';
 import { openLightbox, closeLightboxOf } from './lightbox.js';
+import { SourceEditor, loadEditor, dominantEol } from './editor.js';
+import { SplitSync } from './sync.js';
+import { saveView } from './save.js';
+import { settings } from './settings.js';
 
 const { morphdom } = window.PostilV;
 
@@ -18,6 +23,10 @@ export const appearance = { theme: 'report', scheme: 'light' };
 export const LARGE_DOC = 5 * 1024 * 1024;
 /** 文本变化后，停止变化这么久再刷新阅读视图（F2-01） */
 export const REFRESH_MS = 300;
+/** 有未保存的修改时，每隔这么久备份一次（F3-05） */
+export const BACKUP_MS = 10000;
+/** 只看源码时，超过这个长度的文档不在输入时刷新（看不见的）阅读视图，切回阅读或分屏时再刷新 */
+const DEFER_HIDDEN_RENDER = 512 * 1024;
 
 const CJK_RE = /[㐀-鿿豈-﫿\u{20000}-\u{2fa1f}]/gu;
 const WORD_RE = /[A-Za-z0-9À-ɏ]+(?:['’.\-][A-Za-z0-9À-ɏ]+)*/g;
@@ -25,10 +34,25 @@ const WORD_RE = /[A-Za-z0-9À-ɏ]+(?:['’.\-][A-Za-z0-9À-ɏ]+)*/g;
 const STATS_SKIP = '.katex-mathml, .mermaid-src, .ln, .code-head, .front-matter, .callout-title .ct-en';
 /** 锚点跳转后闪一下的块：标题、段落、列表项（脚注）、表格行等 */
 const FLASH_BLOCK = 'h1, h2, h3, h4, h5, h6, p, li, tr, dt, dd, blockquote, pre, .code-block, .mermaid-block, .math-block, figure';
+/** 分屏时点击这些元素不跳源码（它们有自己的点击行为） */
+const NO_CLICK_JUMP = 'a, button, input, summary, label, img, .mermaid-block, .doc-gate, .code-copy';
 const ABS_LOCAL = /^([a-zA-Z]:[\\/]|\\\\|\/\/)/;
 const URI_SCHEME = /^([a-zA-Z][a-zA-Z0-9+.-]+):/;
 
 const fmtMB = (n) => (n / 1024 / 1024).toFixed(1) + ' MB';
+const fmtTime = (ms) => {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+
+/** 文件已经不在时，按扩展名推断文档类型（与 Rust 的 docs::kind_of 一致） */
+function kindOfPath(p) {
+  const ext = String(p).split('.').pop().toLowerCase();
+  if (['mmd', 'mermaid'].includes(ext)) return { kind: 'mermaid', lang: '' };
+  const code = { dot: 'dot', gv: 'dot', csv: 'plaintext', tsv: 'plaintext', json: 'json', yaml: 'yaml', yml: 'yaml', log: 'plaintext', txt: 'plaintext' };
+  return code[ext] ? { kind: 'code', lang: code[ext] } : { kind: 'markdown', lang: '' };
+}
 
 /** 增量渲染时保留没变的节点：画好的 Mermaid 图、展开的 details、表格的横向滚动标记 */
 function keepNode(from, to) {
@@ -58,37 +82,56 @@ function openDetails(el) {
 export class DocView {
   /**
    * @param tab   标签状态对象（由 TabManager 持有，这里直接读写 mode / line / zoom / encoding / jump）
-   * @param hooks { changed(view, structural), status(view), openDoc(path, anchor), rendered(view) }
+   * @param hooks { changed(view, structural), status(view), openDoc(path, anchor), rendered(view),
+   *                dirty(view), renamed(view), cursor(view), edited(view) }
    */
   constructor(tab, hooks) {
     this.tab = tab;
     this.hooks = hooks;
     this.el = el('section', 'doc');
+    // 源码编辑器（CodeMirror）挂在这里，第一次进入源码或分屏时才创建
     this.src = el('div', 'pane pane-source', { tabindex: '-1' });
-    this.srcBox = el('div', 'source');
-    this.srcHl = el('div', 'src-hl', { 'aria-hidden': 'true' });
-    this.srcHl.hidden = true;
-    // 源码视图目前只读，光标是画出来的（F3 换成 CodeMirror 的真光标，接口仍是 revealSource）
-    this.srcCaret = el('div', 'src-caret', { 'aria-hidden': 'true' });
-    this.srcCaret.hidden = true;
-    this.src.append(this.srcBox, this.srcHl, this.srcCaret);
+    this.srcMsg = el('div', 'src-msg', { text: '正在打开编辑器…' });
+    this.src.append(this.srcMsg);
     this.read = el('div', 'pane pane-read', { tabindex: '-1' });
     this.content = el('article', 'content');
     this.read.append(this.content);
-    this.el.append(this.src, this.read);
+    // 恢复未保存内容等提示，浮在文档顶部
+    this.banner = el('div', 'doc-banner', { role: 'alert' });
+    this.banner.hidden = true;
+    this.el.append(this.src, this.read, this.banner);
     this.map = new LineMap(this.read, this.content);
     this.data = null;
     this.error = null;
     this.loading = null;
-    this.srcBuilt = false;
-    this.srcStarts = null;
-    /** 源码视图里光标所在的行和列（从 0 开始；双击跳源码的落点，或在源码里点击的位置） */
-    this.srcCursor = null;
-    this.srcCol = 0;
+    /** 源码编辑器（SourceEditor），按需创建 */
+    this.editor = null;
+    this.editorP = null;
+    /** 编辑器创建好之前请求的光标位置（双击跳源码）：{ line, col } */
+    this.pendingReveal = null;
+    /** 有未保存的修改（内容变了，或换行符转换了还没保存） */
+    this.dirty = false;
+    /** 用户转换了换行符、还没保存：CRLF | LF */
+    this.eolOverride = null;
+    /** 编辑所基于的磁盘版本的指纹：保存时和磁盘上的文件比对（F3-04） */
+    this.baseHash = null;
+    /** 正在进行的保存（save.js） */
+    this.saving = null;
+    /** 自动保存遇到冲突或错误后暂停，手动保存成功后恢复 */
+    this.autoPaused = false;
+    this.autoTimer = 0;
+    this.editTimer = 0;
+    this.backupTimer = 0;
+    this.backupVer = null;
+    this.hasBackup = false;
+    /** 阅读视图落后于当前内容（只看源码时没刷新） */
+    this.stale = false;
+    this.disposed = false;
     this.userTouched = false;
     this.targetLine = 0;
     this.stats = null;
-    this.saved = null;
+    /** 切走标签前的位置，切回来时恢复 */
+    this.hidePos = null;
     /** 超过 LARGE_DOC 时先不渲染；用户点“仍然渲染”后置 true */
     this.gated = false;
     this.forceRender = false;
@@ -112,22 +155,25 @@ export class DocView {
 
     const touch = () => { this.userTouched = true; };
     for (const p of [this.read, this.src]) {
-      p.addEventListener('wheel', touch, { passive: true });
-      p.addEventListener('pointerdown', touch);
-      p.addEventListener('keydown', touch);
-      p.addEventListener('scroll', () => this.saveLine(), { passive: true });
+      // 编辑器的滚动容器在 .pane-source 里面，滚动事件不冒泡，源码一侧用捕获阶段收
+      const capture = p === this.src;
+      p.addEventListener('wheel', touch, { passive: true, capture });
+      p.addEventListener('pointerdown', touch, { capture });
+      p.addEventListener('keydown', touch, { capture });
+      p.addEventListener('scroll', () => this.saveLine(), { passive: true, capture });
     }
     this.content.addEventListener('click', (e) => this.onClick(e));
     this.content.addEventListener('dblclick', (e) => this.onDblClick(e));
     this.content.addEventListener('mouseover', (e) => this.onHover(e));
     this.content.addEventListener('mouseout', (e) => { if (e.target.closest('a[href]')) linkTip(null); });
-    this.src.addEventListener('click', (e) => this.onSourceClick(e));
+    this.banner.addEventListener('click', (e) => this.onBanner(e));
     this.saveLine = debounce(() => {
       if (!this.data || !this.visible()) return;
       this.tab.line = this.currentLine();
       this.hooks.changed(this, false);
     }, 250);
     this.refreshSoon = debounce(() => this.update(), REFRESH_MS);
+    this.sync = new SplitSync(this);
   }
 
   visible() { return this.el.classList.contains('active'); }
@@ -143,6 +189,7 @@ export class DocView {
   async load() {
     const t0 = performance.now();
     const had = !!this.data && !this.error;
+    const first = !this.data && !this.error;
     try {
       this.data = await invoke('read_doc', { path: this.tab.path, encoding: this.tab.encoding || null });
       this.error = null;
@@ -150,12 +197,21 @@ export class DocView {
       this.data = null;
       this.error = String(e);
     }
+    if (this.disposed) return;
+    if (this.data) {
+      this.baseHash = this.data.hash;
+      this.eolOverride = null;
+      // 重新读取（换编码重新解码、别的窗口保存了同一文件）：编辑器内容整体换成新读到的
+      if (this.editor) this.editor.reset(this.data.text);
+      this.updateDirty();
+    }
     // 已经显示过的文档（换编码重新读取）走增量渲染，保留阅读位置和画好的图
     if (had && this.data) this.update(); else this.render();
     this.loadMs = performance.now() - t0;
     this.loadedAt = Date.now();
     this.el.dataset.loaded = '1';
     this.hooks.status(this);
+    if (first) this.checkBackup();
   }
 
   /** 以指定编码重新读取（状态栏切换编码） */
@@ -167,28 +223,38 @@ export class DocView {
     this.hooks.changed(this, true);
   }
 
+  /** 当前内容：编辑器里的（换行为 \n），没打开过编辑器就是读到的原文 */
+  text() {
+    return this.editor ? this.editor.text() : (this.data ? this.data.text : '');
+  }
+
   /**
-   * 文本变了（F3 的编辑、F6 的外部修改）：停止变化 REFRESH_MS 后增量刷新阅读视图（F2-01）。
-   * 只比对、替换变化的节点，阅读位置和没变的图表保持不动
+   * 内容被整体换掉（F6 的外部修改）：作为新的基准，停止变化 REFRESH_MS 后增量刷新阅读视图（F2-01）。
+   * 只比对、替换变化的节点，阅读位置和没变的图表保持不动。用户自己的编辑走编辑器，不经过这里
    */
   setText(text) {
     if (!this.data) return;
     this.data.text = String(text);
-    this.srcBuilt = false;
+    if (this.editor) {
+      // 不是用户的编辑：不走输入时的刷新、备份和自动保存
+      this.external = true;
+      try { this.editor.replaceText(this.data.text, { history: false }); } finally { this.external = false; }
+      this.editor.markSaved();
+      this.updateDirty();
+    }
     this.refreshSoon();
   }
 
   // ---------- 渲染 ----------
   /** 首次渲染：整篇替换，然后按记住的行号 / 命令行行号 / 跨文档锚点定位 */
   render() {
-    this.refreshSoon.cancel();
+    this.cancelRefresh();
     this.map.invalidate();
-    this.srcBuilt = false;
-    this.hideSrcCursor();
+    this.sync.clearCursor();
     if (this.error) {
       this.el.dataset.kind = 'error';
       this.content.innerHTML = `<div class="doc-error"><h2>无法打开这个文件</h2><p>${esc(this.error)}</p><p class="doc-error-path">${esc(this.tab.path)}</p></div>`;
-      this.srcBox.textContent = '';
+      this.srcMsg.textContent = '无法打开这个文件';
       this.stats = null;
       this.afterContent();
       return;
@@ -198,10 +264,11 @@ export class DocView {
     this.gated = d.size > LARGE_DOC && !this.forceRender;
     const t0 = performance.now();
     if (this.gated) this.content.replaceChildren(this.gateEl());
-    else this.content.replaceChildren(renderDocument(d.text, { kind: d.kind, lang: d.lang, baseDir: dirname(d.path), fragment: true }));
+    else this.content.replaceChildren(renderDocument(this.text(), { kind: d.kind, lang: d.lang, baseDir: dirname(d.path), fragment: true }));
+    this.stale = false;
     this.renderMs = performance.now() - t0;
     this.afterContent();
-    if (this.tab.mode !== 'read') this.buildSource();
+    this.refreshCost = performance.now() - t0;
     // 命令行 文件:行号（从 1 开始）优先于记住的阅读位置
     let flashIt = false;
     if (this.tab.jump != null) {
@@ -223,24 +290,31 @@ export class DocView {
     this.targetLine = this.tab.line || 0;
     this.userTouched = false;
     if (this.visible()) this.scrollToLine(this.targetLine);
-    if (flashIt) setTimeout(() => this.map.flashLine(this.targetLine), 60);
+    if (this.tab.mode !== 'read') this.ensureEditor();
+    if (flashIt) setTimeout(() => { if (this.tab.mode !== 'source') this.map.flashLine(this.targetLine); if (this.editor && this.tab.mode !== 'read') this.editor.flashLine(this.targetLine); }, 60);
     if (anchorEl && this.visible()) setTimeout(() => this.flashAnchor(anchorEl), 60);
   }
 
   /** 增量渲染：新内容和页面逐节点比对（morphdom），只改变化的部分 */
   update() {
-    this.refreshSoon.cancel();
-    if (!this.data || this.error || this.gated || !this.content.firstChild) { this.render(); return; }
+    this.cancelRefresh();
+    if (!this.data || this.error) { this.render(); return; }
+    // 大文档没有渲染：只更新字数统计，不要因为编辑重新定位
+    if (this.gated) { this.computeStats(); this.stale = false; return; }
+    if (!this.content.firstChild) { this.render(); return; }
     const d = this.data;
     const t0 = performance.now();
     const box = document.createElement('article');
-    box.append(renderDocument(d.text, { kind: d.kind, lang: d.lang, baseDir: dirname(d.path), fragment: true }));
+    box.append(renderDocument(this.text(), { kind: d.kind, lang: d.lang, baseDir: dirname(d.path), fragment: true }));
+    // 光标所在块的高亮类不参与比对，渲染完再加回来
+    this.sync.clearCursor();
     morphdom(this.content, box, { childrenOnly: true, getNodeKey: nodeKey, onBeforeElUpdated: keepNode });
+    this.stale = false;
     this.renderMs = performance.now() - t0;
-    this.srcBuilt = false;
-    this.hideSrcCursor();
-    if (this.tab.mode !== 'read') this.buildSource();
     this.afterContent();
+    this.sync.realign();
+    // 一次刷新的全部耗时（含字数统计、目录），输入时据此缩短等待
+    this.refreshCost = performance.now() - t0;
   }
 
   afterContent() {
@@ -273,6 +347,7 @@ export class DocView {
       this.markTables();
       // 图表绘制完成后高度变化：用户还没动过就按行号重新定位一次
       if (!this.userTouched && this.visible() && this.tab.mode !== 'source') this.map.scrollToLine(this.targetLine);
+      else this.sync.realign();
     });
   }
 
@@ -288,156 +363,293 @@ export class DocView {
     }
   }
 
-  // ---------- 源码视图（只读占位，F3 换成 CodeMirror 6） ----------
-  buildSource() {
-    if (this.srcBuilt || !this.data) return;
-    const text = this.data.text.replace(/\r\n?/g, '\n');
-    let n = 1;
-    for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) n++;
-    const ln = el('div', 'ln', { 'aria-hidden': 'true' });
-    ln.textContent = Array.from({ length: n }, (_, i) => i + 1).join('\n');
-    const code = el('pre', 'code');
-    code.textContent = text;
-    this.srcBox.replaceChildren(ln, code);
-    this.srcLines = n;
-    this.srcStarts = null;
-    this.srcBuilt = true;
-  }
-
-  /** 源码视图的行高、第一行顶部、正文起点的横坐标（都是源码滚动容器里的坐标） */
-  srcMetrics() {
-    const ln = this.srcBox.firstElementChild;
-    const code = this.srcBox.querySelector('.code');
-    if (!ln || !code) return { lh: 20, top: 0, left: 0 };
-    const pr = this.src.getBoundingClientRect();
-    const r = ln.getBoundingClientRect();
-    const top = r.top - pr.top + this.src.scrollTop;
-    const pad = (parseFloat(getComputedStyle(code).paddingLeft) || 0) * (this.tab.zoom || 1);
-    const left = code.getBoundingClientRect().left - pr.left + this.src.scrollLeft + pad;
-    return { lh: r.height / Math.max(1, this.srcLines) || 20, top, left };
-  }
-
-  /** 每一行在源码文本里的起始偏移 */
-  lineStarts() {
-    const tn = this.srcBox.querySelector('.code')?.firstChild;
-    if (!tn) return [0];
-    if (!this.srcStarts) {
-      const s = [0];
-      const t = tn.data;
-      for (let i = t.indexOf('\n'); i >= 0; i = t.indexOf('\n', i + 1)) s.push(i + 1);
-      this.srcStarts = s;
+  // ---------- 源码编辑器（F3-02） ----------
+  /** 创建（或等到）这个文档的编辑器；文件打不开时返回 null */
+  ensureEditor() {
+    if (this.editor) return Promise.resolve(this.editor);
+    if (!this.editorP) {
+      this.editorP = (async () => {
+        await this.ensureLoaded();
+        await loadEditor();
+        if (this.disposed || !this.data) return null;
+        if (!this.editor) this.createEditor();
+        return this.editor;
+      })().catch((e) => {
+        this.editorP = null;
+        log('error', `编辑器加载失败：${(e && e.stack) || e}`);
+        this.srcMsg.textContent = '编辑器加载失败';
+        return null;
+      });
     }
-    return this.srcStarts;
+    return this.editorP;
   }
 
-  /** 源码第 line 行（从 0 开始）在源码滚动容器里的位置 { top, h, x }；x 是第 col 个字符前面的横坐标 */
-  srcLineBox(line, col = 0) {
-    const tn = this.srcBox.querySelector('.code')?.firstChild;
-    const { lh, top, left } = this.srcMetrics();
-    line = Math.max(0, Math.min(Math.floor(line), (this.srcLines || 1) - 1));
-    const fallback = { top: top + line * lh, h: lh, x: left };
-    if (!tn) return fallback;
-    const starts = this.lineStarts();
-    const a = starts[line] ?? 0;
-    // 行尾（不含换行符）
-    const b = line + 1 < starts.length ? starts[line + 1] - 1 : tn.length;
-    if (b <= a) return fallback;
-    const c = Math.max(0, Math.min(col, b - a));
-    // 直接量插入点（折叠的 Range）：字符矩形的左边只在从左到右的文字里是“字符前”，
-    // 希伯来文、阿拉伯文等从右向左的文字正好相反
-    const r = document.createRange();
-    r.setStart(tn, a + c);
-    r.collapse(true);
-    let rect = r.getClientRects()[0];
-    let x;
-    if (rect && rect.height) {
-      x = rect.left;
+  createEditor() {
+    const d = this.data;
+    this.srcMsg.hidden = true;
+    this.editor = new SourceEditor({
+      parent: this.src,
+      text: d.text,
+      kind: d.kind,
+      lang: d.lang,
+      readOnly: d.readonly,
+      wrap: settings.editor.wordWrap,
+      zoom: this.tab.zoom || 1,
+      hooks: {
+        change: () => this.onEdited(),
+        cursor: () => { this.sync.cursorMoved(); this.hooks.cursor && this.hooks.cursor(this); },
+      },
+    });
+    if (this.tab.mode !== 'read' && this.visible()) {
+      const r = this.pendingReveal;
+      this.pendingReveal = null;
+      if (r) this.editor.setCursor(r.line, r.col, { scroll: 'third', flash: true, focus: true });
+      else this.editor.scrollToLine(this.targetLine);
+    }
+    this.hooks.status(this);
+  }
+
+  /** 编辑器里的内容变了 */
+  onEdited() {
+    if (this.external) { this.hooks.edited && this.hooks.edited(this); return; }
+    this.updateDirty();
+    // 只看源码时阅读视图看不见：大文档先不刷新，切回阅读或分屏时再刷新
+    if (this.tab.mode === 'source' && this.editor.doc.length > DEFER_HIDDEN_RENDER) { this.stale = true; this.cancelRefresh(); }
+    else this.editRefresh();
+    if (this.dirty) this.scheduleBackup();
+    if (this.dirty && settings.editor.autoSave === 'afterDelay') this.autoSaveSoon();
+    this.hooks.edited && this.hooks.edited(this);
+  }
+
+  /**
+   * 输入引起的预览刷新：停止输入后连同渲染在 REFRESH_MS 内完成（PRD §8：100KB 文档 ≤ 300ms），
+   * 等待时间按上一次刷新的完整耗时（放宽 25%）扣减，最少等 80ms，连续输入时不逐字渲染
+   */
+  editRefresh() {
+    this.refreshSoon.cancel();
+    clearTimeout(this.editTimer);
+    const wait = Math.max(80, REFRESH_MS - Math.ceil((this.refreshCost || 0) * 1.25) - 50);
+    this.editTimer = setTimeout(() => { this.editTimer = 0; this.update(); }, wait);
+  }
+
+  cancelRefresh() {
+    this.refreshSoon.cancel();
+    clearTimeout(this.editTimer);
+    this.editTimer = 0;
+  }
+
+  updateDirty() {
+    const d = !!(this.editor && this.editor.isDirty()) || !!this.eolOverride;
+    if (d === this.dirty) return;
+    this.dirty = d;
+    if (!d) this.dropBackup();
+    this.hooks.dirty && this.hooks.dirty(this);
+  }
+
+  /** 编辑器设置变了（自动换行） */
+  applySettings() {
+    if (this.editor) this.editor.setWrap(settings.editor.wordWrap);
+    if (settings.editor.autoSave !== 'afterDelay') clearTimeout(this.autoTimer);
+  }
+
+  // ---------- 保存（F3-04、F3-06） ----------
+  save(opts) { return saveView(this, opts); }
+
+  autoSaveSoon() {
+    clearTimeout(this.autoTimer);
+    this.autoTimer = setTimeout(() => { if (this.dirty) saveView(this, { auto: true }); }, settings.editor.autoSaveDelay || 1000);
+  }
+
+  beginSave() { if (this.editor) this.editor.beginSave(); }
+  endSave(ok) { if (this.editor) this.editor.endSave(ok); }
+
+  /** 要写进文件的全文：没改动的地方保留原来的换行符（混合换行的文件新输入的行用出现最多的那种） */
+  outputText() {
+    const d = this.data;
+    if (!this.editor) return d.text;
+    const eol = d.eol === 'Mixed' ? dominantEol(d.text) : d.eol;
+    return this.editor.rawText(d.text, eol, this.eolOverride);
+  }
+
+  /** 保存成功（save.js 调用）：写出的内容成为新的基准 */
+  saved(res, { text, path }) {
+    const d = this.data;
+    const renamed = path !== this.tab.path;
+    d.text = text;
+    d.hash = res.hash;
+    d.mtime = res.mtime;
+    d.size = res.size;
+    d.encoding = res.encoding;
+    d.bom = res.bom;
+    d.lossy = false;
+    if (this.eolOverride) d.eol = this.eolOverride;
+    this.eolOverride = null;
+    this.baseHash = res.hash;
+    this.autoPaused = false;
+    this.endSave(true);
+    // 编码转换后，按文件记住的“手动指定编码”跟着改，下次打开不会按旧编码解码
+    if (this.tab.encoding && this.tab.encoding !== res.encoding) this.tab.encoding = res.encoding;
+    this.updateDirty();
+    if (renamed) {
+      this.tab.path = path;
+      d.path = path;
+      this.hooks.renamed && this.hooks.renamed(this);
+      // 相对路径的图片、链接按新位置解析
+      this.update();
+    }
+    this.hooks.status(this);
+  }
+
+  /** 转换换行符（状态栏）：记为未保存的修改，保存时整篇按新的换行符写出 */
+  async setEol(eol) {
+    if (!this.data || this.data.readonly) return;
+    const ed = await this.ensureEditor();
+    if (!ed) return;
+    this.eolOverride = eol === this.data.eol ? null : eol;
+    this.updateDirty();
+    if (this.dirty) this.scheduleBackup();
+    this.hooks.status(this);
+  }
+
+  /** 关闭时选了“不保存”：丢掉备份，不再算未保存 */
+  discard() {
+    clearTimeout(this.autoTimer);
+    this.dropBackup();
+    this.eolOverride = null;
+    if (!this.dirty) return;
+    this.dirty = false;
+    this.hooks.dirty && this.hooks.dirty(this);
+  }
+
+  // ---------- 崩溃恢复（F3-05） ----------
+  scheduleBackup() {
+    if (this.backupTimer) return;
+    this.backupTimer = setTimeout(() => { this.backupTimer = 0; this.writeBackup(); }, BACKUP_MS);
+  }
+
+  /** 把未保存的内容写进数据目录的备份；内容没变就不重复写 */
+  async writeBackup() {
+    if (!this.dirty || !this.editor || !this.data) return;
+    const ver = `${this.editor.version}:${this.eolOverride || ''}`;
+    if (ver === this.backupVer) return;
+    this.backupVer = ver;
+    try {
+      await invoke('backup_write', { backup: { id: this.tab.id, path: this.tab.path, text: this.editor.text(), eol: this.eolOverride, base: this.baseHash } });
+      this.hasBackup = true;
+    } catch (e) {
+      this.backupVer = null;
+      log('error', `写备份失败：${e}`);
+    }
+    if (!this.dirty) this.dropBackup();
+  }
+
+  dropBackup() {
+    clearTimeout(this.backupTimer);
+    this.backupTimer = 0;
+    this.backupVer = null;
+    if (this.hasBackup) {
+      this.hasBackup = false;
+      invoke('backup_remove', { id: this.tab.id }).catch(() => {});
+    }
+  }
+
+  /** 打开后找有没有异常退出留下的未保存内容 */
+  async checkBackup() {
+    // 打不开的文件只在“文件不存在”时找备份（文件被删了，未保存的内容还能恢复）
+    if (!this.data && this.error !== '文件不存在') return;
+    const from = this.tab.extra && this.tab.extra.draftFrom;
+    if (from) { delete this.tab.extra.draftFrom; this.hooks.changed(this, true); }
+    let b = null;
+    try { b = await invoke('backup_find', { id: this.tab.id, path: this.tab.path, from: from || null }); } catch { /* 没有 */ }
+    if (!b || this.disposed) return;
+    // 标签从别的窗口拖过来：随它转来的未保存内容直接接上
+    if (from && b.id === from) { await this.applyBackup(b); return; }
+    this.pendingBackup = b;
+    this.showBanner(this.data
+      ? `上次异常退出时，这个文件有未保存的修改（${fmtTime(b.at)}）。`
+      : `文件已经不在了。上次异常退出时，它有未保存的修改（${fmtTime(b.at)}），恢复后可以另存为。`,
+    [{ act: 'restore', label: '恢复' }, { act: 'drop', label: '丢弃' }]);
+  }
+
+  /** 把备份的内容放进编辑器（可以撤销），记为未保存 */
+  async applyBackup(b) {
+    if (!this.data) {
+      // 文件已经不在：按备份新建一份内存里的文档，保存时提示重新创建或另存为
+      const { kind, lang } = kindOfPath(this.tab.path);
+      this.data = { path: this.tab.path, text: '', encoding: 'UTF-8', bom: false, lossy: false, eol: b.eol || 'CRLF', size: 0, mtime: 0, kind, lang, readonly: false, hash: null };
+      this.error = null;
+      this.baseHash = b.base || 'missing';
+      this.content.replaceChildren();
+    }
+    const ed = await this.ensureEditor();
+    if (!ed || this.disposed) return;
+    ed.replaceText(b.text);
+    if (b.eol && b.eol !== this.data.eol) this.eolOverride = b.eol;
+    // 磁盘上的文件在那之后又被改过：保存时按冲突处理，不会悄悄覆盖
+    if (b.base && b.base !== this.data.hash) this.baseHash = b.base;
+    this.updateDirty();
+    this.update();
+    if (b.id !== this.tab.id) invoke('backup_remove', { id: b.id }).catch(() => {});
+    else this.hasBackup = true;
+    this.backupVer = null;
+    this.writeBackup();
+    this.hooks.status(this);
+  }
+
+  showBanner(msg, acts) {
+    this.banner.replaceChildren(el('span', 'doc-banner-msg', { text: msg }));
+    for (const a of acts) this.banner.append(el('button', 'doc-banner-btn', { type: 'button', 'data-act': a.act, text: a.label }));
+    this.banner.hidden = false;
+  }
+
+  async onBanner(e) {
+    const act = e.target.closest('[data-act]')?.dataset.act;
+    const b = this.pendingBackup;
+    if (!act || !b) return;
+    this.banner.hidden = true;
+    this.pendingBackup = null;
+    if (act === 'restore') {
+      await this.applyBackup(b);
+      toast('已恢复未保存的修改');
     } else {
-      // 量不到插入点时按字符矩形估算（只对从左到右的文字准确）
-      if (c < b - a) { r.setStart(tn, a + c); r.setEnd(tn, a + c + 1); }
-      else { r.setStart(tn, b - 1); r.setEnd(tn, b); }
-      rect = r.getClientRects()[0];
-      if (!rect || !rect.height) return fallback;
-      x = c < b - a ? rect.left : rect.right;
+      invoke('backup_remove', { id: b.id }).catch(() => {});
     }
-    const pr = this.src.getBoundingClientRect();
-    return { top: rect.top - pr.top + this.src.scrollTop, h: rect.height, x: x - pr.left + this.src.scrollLeft };
   }
 
-  scrollSourceTo(line, behavior = 'instant') {
-    const { lh, top } = this.srcMetrics();
-    this.src.scrollTo({ top: Math.max(0, top + line * lh - 8), behavior });
+  // ---------- 源码视图的光标与滚动 ----------
+  /** 编辑器里光标所在的行和列（从 0 开始）；编辑器还没建好时是请求的位置 */
+  cursorInfo() {
+    if (this.editor) return this.editor.cursor();
+    return this.pendingReveal ? { line: this.pendingReveal.line, col: this.pendingReveal.col } : null;
   }
 
-  /** 双击跳源码（F2-02）：切到源码（分屏时留在分屏），光标放到第 line 行行首，这一行滚到视口上部并闪一下 */
-  revealSource(line, col = 0) {
+  scrollSourceTo(line) {
+    if (this.editor) this.editor.scrollToLine(line);
+  }
+
+  /** 双击跳源码（F2-02）：切到源码（分屏时留在分屏），光标放到第 line 行第 col 列，这一行滚到视口上部并闪一下 */
+  async revealSource(line, col = 0) {
     if (!this.data) return;
     if (this.tab.mode === 'read') this.setMode('source');
-    this.buildSource();
-    this.srcCursor = Math.max(0, Math.min(Math.floor(line), (this.srcLines || 1) - 1));
-    this.srcCol = Math.max(0, col | 0);
-    const box = this.placeSrcCursor();
     this.userTouched = true;
-    // 横向滚过头时，让光标露出来
-    let left = this.src.scrollLeft;
-    if (box.x < left + 8 || box.x > left + this.src.clientWidth - 24) left = Math.max(0, box.x - 48);
-    this.src.scrollTo({ top: Math.max(0, box.top - this.src.clientHeight / 3), left, behavior: 'instant' });
-    flash(this.srcHl);
-    this.src.focus({ preventScroll: true });
+    if (!this.editor) {
+      this.pendingReveal = { line: Math.max(0, Math.floor(line)), col: Math.max(0, col | 0) };
+      await this.ensureEditor();
+      return;
+    }
+    this.editor.setCursor(line, col, { scroll: 'third', flash: true, focus: true });
     this.saveLine();
   }
 
-  /** 画出源码视图的当前行底色和光标 */
-  placeSrcCursor() {
-    const box = this.srcLineBox(this.srcCursor, this.srcCol);
-    const s = this.srcHl.style;
-    s.top = box.top + 'px';
-    s.height = box.h + 'px';
-    s.width = Math.max(this.src.clientWidth, this.srcBox.scrollWidth) + 'px';
-    this.srcHl.hidden = false;
-    const c = this.srcCaret;
-    c.style.top = box.top + 'px';
-    c.style.height = box.h + 'px';
-    c.style.left = box.x + 'px';
-    c.hidden = false;
-    // 每次移动后重新开始闪烁，移动时光标保持可见
-    c.classList.remove('blink');
-    void c.offsetWidth;
-    c.classList.add('blink');
-    return box;
-  }
-
-  hideSrcCursor() {
-    this.srcCursor = null;
-    this.srcHl.hidden = true;
-    this.srcCaret.hidden = true;
-  }
-
-  /** 在源码视图里单击：光标移到点中的字符前（拖选文字时不动） */
-  onSourceClick(e) {
-    if (e.button !== 0 || !this.srcBuilt || !this.data) return;
+  /** 分屏时单击预览：光标移到对应的源码行（F3-03） */
+  clickToSource(e) {
+    if (this.tab.mode !== 'split' || !this.editor || this.gated || e.detail !== 1) return;
+    if (e.target.closest(NO_CLICK_JUMP)) return;
     const sel = window.getSelection();
     if (sel && !sel.isCollapsed && String(sel)) return;
-    const tn = this.srcBox.querySelector('.code')?.firstChild;
-    if (!tn) return;
-    const r = document.caretRangeFromPoint ? document.caretRangeFromPoint(e.clientX, e.clientY) : null;
-    let line, col = 0;
-    if (r && r.startContainer === tn) {
-      const starts = this.lineStarts();
-      const off = r.startOffset;
-      let lo = 0, hi = starts.length;
-      while (lo < hi) { const m = (lo + hi) >> 1; if (starts[m] <= off) lo = m + 1; else hi = m; }
-      line = lo - 1;
-      col = off - starts[line];
-    } else {
-      // 点在行号或空白处：按纵坐标取行，光标放行首
-      const { lh, top } = this.srcMetrics();
-      const y = e.clientY - this.src.getBoundingClientRect().top + this.src.scrollTop;
-      line = Math.max(0, Math.min((this.srcLines || 1) - 1, Math.floor((y - top) / lh)));
-    }
-    this.srcCursor = line;
-    this.srcCol = col;
-    this.placeSrcCursor();
+    const blk = e.target.closest('[data-line]');
+    if (!blk || !this.content.contains(blk)) return;
+    this.editor.setCursor(this.lineAt(blk, e.clientY), 0, { scroll: 'nearest', flash: true, focus: true });
   }
 
   /** 块元素里点中的位置对应的源码行：代码块按行精确换算，其他块按纵向比例在起止行之间估算 */
@@ -485,10 +697,7 @@ export class DocView {
   // ---------- 位置 ----------
   currentLine() {
     if (!this.data) return this.tab.line || 0;
-    if (this.tab.mode === 'source') {
-      const { lh, top } = this.srcMetrics();
-      return Math.max(0, (this.src.scrollTop - top) / lh);
-    }
+    if (this.tab.mode === 'source') return this.editor ? this.editor.topLine() : (this.tab.line || 0);
     return this.map.currentLine();
   }
 
@@ -496,7 +705,7 @@ export class DocView {
   scrollToLine(line, behavior = 'instant') {
     this.targetLine = line;
     if (this.tab.mode !== 'source') this.map.scrollToLine(line, behavior);
-    if (this.tab.mode !== 'read') this.scrollSourceTo(line, behavior);
+    if (this.tab.mode !== 'read') this.scrollSourceTo(line);
   }
 
   /** 跳到页面里的某个元素（目录、锚点、查找）：折叠的 details 先展开；分屏时源码一起跳 */
@@ -507,7 +716,7 @@ export class DocView {
     if (this.tab.mode !== 'source') this.read.scrollTo({ top: Math.max(0, this.map.top(target) - offset), behavior });
     if (this.tab.mode !== 'read') {
       const ln = Number(target.closest('[data-line]')?.getAttribute('data-line'));
-      if (Number.isFinite(ln)) this.scrollSourceTo(ln, behavior);
+      if (Number.isFinite(ln)) this.scrollSourceTo(ln);
     }
   }
 
@@ -532,25 +741,26 @@ export class DocView {
     return true;
   }
 
-  /** 切换标签时：隐藏前记住像素位置，显示后原样恢复 */
+  /** 切换标签时：隐藏前记住位置，显示后原样恢复 */
   beforeHide() {
     // 切走标签：还没弹出的大图不再弹出，已经打开的一起关闭
     clearTimeout(this.lbTimer);
     closeLightboxOf(this);
     if (this.data) this.tab.line = this.currentLine();
-    this.saved = { read: this.read.scrollTop, src: this.src.scrollTop };
+    this.hidePos = { read: this.read.scrollTop, src: this.editor && this.tab.mode !== 'read' ? this.editor.topLine() : null };
     linkTip(null);
   }
 
   afterShow() {
     this.map.invalidate();
-    if (this.saved) {
-      this.read.scrollTop = this.saved.read;
-      this.src.scrollTop = this.saved.src;
+    if (this.hidePos) {
+      this.read.scrollTop = this.hidePos.read;
+      if (this.editor && this.hidePos.src != null) this.editor.scrollToLine(this.hidePos.src);
       this.targetLine = this.tab.line || 0;
     } else if (this.data) {
       this.scrollToLine(this.tab.line || 0);
     }
+    this.sync.cursorMoved();
   }
 
   // ---------- 模式与缩放 ----------
@@ -560,12 +770,15 @@ export class DocView {
     if (mode === this.tab.mode) return;
     const line = this.currentLine();
     this.tab.mode = mode;
-    if (mode !== 'read') this.buildSource();
     this.applyMode();
     this.map.invalidate();
     this.tab.line = line;
+    // 只看源码时没刷新的阅读视图，现在要看了
+    if (mode !== 'source' && this.stale) this.update();
     this.scrollToLine(line);
-    if (this.srcCursor != null && mode !== 'read') this.placeSrcCursor();
+    if (mode !== 'read' && !this.editor) this.ensureEditor();
+    this.sync.driver = null;
+    this.sync.cursorMoved();
     this.hooks.changed(this, true);
     this.hooks.status(this);
   }
@@ -578,9 +791,9 @@ export class DocView {
     const line = this.currentLine();
     this.tab.zoom = z;
     this.applyZoom();
+    if (this.editor) this.editor.setZoom(z);
     this.map.invalidate();
     this.scrollToLine(line);
-    if (this.srcCursor != null && this.tab.mode !== 'read') this.placeSrcCursor();
     this.hooks.changed(this, true);
     this.hooks.status(this);
   }
@@ -590,13 +803,14 @@ export class DocView {
     const d = this.data;
     if (!d) { this.stats = null; return; }
     if (d.kind !== 'markdown') {
+      const t = this.text();
       let n = 1;
-      for (let i = d.text.indexOf('\n'); i >= 0; i = d.text.indexOf('\n', i + 1)) n++;
+      for (let i = t.indexOf('\n'); i >= 0; i = t.indexOf('\n', i + 1)) n++;
       this.stats = { lines: n };
       return;
     }
     // 没渲染的大文档按源码粗略统计
-    const text = this.gated ? d.text : visibleText(this.content, STATS_SKIP);
+    const text = this.gated ? this.text() : visibleText(this.content, STATS_SKIP);
     const cjk = (text.match(CJK_RE) || []).length;
     const words = (text.replace(CJK_RE, ' ').match(WORD_RE) || []).length;
     this.stats = { chars: cjk + words, minutes: Math.max(1, Math.round(cjk / 400 + words / 200)) };
@@ -635,7 +849,9 @@ export class DocView {
         const line = this.lineOfFigure(zoomable);
         openLightbox(zoomable, line == null ? { owner: this } : { owner: this, onSource: () => this.revealSource(line) });
       }, 220);
+      return;
     }
+    this.clickToSource(e);
   }
 
   followLink(href) {
@@ -718,12 +934,17 @@ export class DocView {
   }
 
   dispose() {
+    this.disposed = true;
     this.saveLine.cancel();
-    this.refreshSoon.cancel();
+    this.cancelRefresh();
     clearTimeout(this.lbTimer);
+    clearTimeout(this.autoTimer);
+    clearTimeout(this.backupTimer);
     closeLightboxOf(this);
     this.io.disconnect();
     this.map.dispose();
+    if (this.editor) this.editor.destroy();
+    this.editor = null;
     this.el.remove();
   }
 }

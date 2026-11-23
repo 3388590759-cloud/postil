@@ -1,0 +1,481 @@
+// 源码编辑器（F3-02）：CodeMirror 6 的封装，每个文档视图一个。
+// - CodeMirror 按需加载（vendor/cm/editor.js，ES 模块 + 代码分割）；代码块里各语言的解析器用到才加载
+// - Markdown 语法高亮（代码块按语言高亮、front matter 按 YAML）、行号、自动换行开关、撤销重做、括号匹配、中文输入法
+// - 编辑器内部的换行统一是 \n。记下自上次保存以来的全部改动（ChangeSet），保存时没改动的地方逐字取原文，
+//   原来的换行符（CRLF / LF / 混合）原样保留，只有改动的地方用文件的换行符（PRD 原则 2：不改写源码）
+// - 查找替换由应用的查找栏驱动（find.js），这里提供 CodeMirror 搜索的接口；匹配高亮用 CodeMirror 自己的
+import { log } from './ipc.js';
+
+let CM = null;
+let loading = null;
+/** 主题、高亮样式等，加载 CodeMirror 后建一次 */
+let K = null;
+
+export function loadEditor() {
+  if (!loading) {
+    loading = import('../vendor/cm/editor.js').then((m) => { CM = m; K = build(m); return m; }, (e) => { loading = null; throw e; });
+  }
+  return loading;
+}
+
+export const editorLoaded = () => !!CM;
+
+const EOLS = { CRLF: '\r\n', LF: '\n', CR: '\r' };
+export const eolString = (name) => EOLS[name] || '\n';
+
+/** 混合换行的文件里，新输入的行用出现最多的那种换行 */
+export function dominantEol(text) {
+  const crlf = (text.match(/\r\n/g) || []).length;
+  const cr = (text.match(/\r(?!\n)/g) || []).length;
+  const lf = (text.match(/(^|[^\r])\n/g) || []).length;
+  if (crlf >= lf && crlf >= cr) return crlf ? 'CRLF' : 'LF';
+  return lf >= cr ? 'LF' : 'CR';
+}
+
+/** 代码字号（与只读源码视图一致），乘以缩放比例 */
+const FONT_PX = 13;
+/** 查找时计数的上限（与阅读视图的查找一致） */
+const FIND_LIMIT = 10000;
+
+function build(m) {
+  const { EditorView, HighlightStyle, tags: t, StateEffect, StateField, Decoration } = m;
+  const theme = EditorView.theme({
+    '&': { height: '100%', backgroundColor: 'var(--code-bg)', color: 'var(--code-fg)' },
+    '&.cm-focused': { outline: 'none' },
+    '.cm-scroller': { fontFamily: 'var(--font-mono)', lineHeight: '1.6', overflow: 'auto' },
+    '.cm-content': { padding: '16px 0', caretColor: 'var(--accent)' },
+    '.cm-line': { padding: '0 24px 0 12px' },
+    '.cm-gutters': { backgroundColor: 'var(--code-bg)', color: 'var(--muted)', border: 'none', paddingLeft: '8px' },
+    '.cm-lineNumbers .cm-gutterElement': { padding: '0 6px 0 8px', minWidth: '28px', opacity: '.6' },
+    '.cm-activeLineGutter': { backgroundColor: 'transparent', color: 'var(--fg)' },
+    '.cm-activeLineGutter.cm-gutterElement': { opacity: '1' },
+    '.cm-activeLine': { backgroundColor: 'color-mix(in srgb, var(--accent-soft) 75%, transparent)' },
+    '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--accent)', borderLeftWidth: '2px' },
+    '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': { backgroundColor: 'var(--selection) !important' },
+    '&.cm-focused .cm-matchingBracket': { backgroundColor: 'var(--accent-soft)', outline: '1px solid color-mix(in srgb, var(--accent) 45%, transparent)' },
+    '&.cm-focused .cm-nonmatchingBracket': { backgroundColor: 'var(--c-danger-bg)' },
+    '.cm-searchMatch': { backgroundColor: 'var(--find-bg)', borderRadius: '2px' },
+    '.cm-searchMatch.cm-searchMatch-selected': { backgroundColor: 'var(--find-cur-bg)', color: '#000' },
+    // 查找栏是应用自己的（find.js），CodeMirror 的面板只是个看不见的占位，用来打开匹配高亮
+    '.cm-panels': { display: 'none' },
+    '.cm-specialChar': { color: 'var(--c-danger)' },
+    '.cm-flash': { animation: 'srcFlash 1.6s ease' },
+  });
+  const highlight = HighlightStyle.define([
+    { tag: t.heading, fontWeight: '700', color: 'var(--heading)' },
+    { tag: t.strong, fontWeight: '700', color: 'var(--strong)' },
+    { tag: t.emphasis, fontStyle: 'italic' },
+    { tag: t.strikethrough, textDecoration: 'line-through', color: 'var(--muted)' },
+    { tag: [t.link, t.url], color: 'var(--link)' },
+    { tag: t.monospace, color: 'var(--ic-fg)' },
+    { tag: t.quote, color: 'var(--quote-fg)' },
+    // Markdown 的标记符号：# * ` > - 等
+    { tag: [t.processingInstruction, t.contentSeparator], color: 'var(--muted)' },
+    { tag: [t.keyword, t.controlKeyword, t.operatorKeyword, t.definitionKeyword, t.moduleKeyword, t.modifier, t.self], color: 'var(--hl-keyword)' },
+    { tag: [t.string, t.special(t.string), t.regexp, t.character, t.escape], color: 'var(--hl-string)' },
+    { tag: [t.comment, t.lineComment, t.blockComment, t.docComment], color: 'var(--hl-comment)', fontStyle: 'italic' },
+    { tag: [t.number, t.integer, t.float, t.bool, t.null, t.atom, t.unit, t.literal], color: 'var(--hl-number)' },
+    { tag: [t.function(t.variableName), t.function(t.propertyName), t.definition(t.function(t.variableName)), t.macroName], color: 'var(--hl-title)' },
+    { tag: [t.typeName, t.className, t.namespace, t.standard(t.variableName), t.standard(t.tagName)], color: 'var(--hl-type)' },
+    { tag: [t.propertyName, t.attributeName, t.labelName, t.special(t.variableName)], color: 'var(--hl-attr)' },
+    { tag: [t.tagName, t.angleBracket, t.meta, t.documentMeta, t.annotation], color: 'var(--hl-meta)' },
+    { tag: t.deleted, color: 'var(--hl-deletion)' },
+    { tag: t.inserted, color: 'var(--hl-meta)' },
+    { tag: t.invalid, color: 'var(--c-danger)' },
+  ]);
+  // 跳转到的行闪一下（双击跳源码、点击预览跳到源码）
+  const flashEffect = StateEffect.define();
+  const flashField = StateField.define({
+    create: () => Decoration.none,
+    update(deco, tr) {
+      deco = deco.map(tr.changes);
+      for (const e of tr.effects) {
+        if (e.is(flashEffect)) deco = e.value == null ? Decoration.none : Decoration.set([Decoration.line({ class: 'cm-flash' }).range(e.value)]);
+      }
+      return deco;
+    },
+    provide: (f) => EditorView.decorations.from(f),
+  });
+  return { theme, highlight, flashEffect, flashField };
+}
+
+function zoomTheme(z) {
+  return CM.EditorView.theme({ '&': { fontSize: `${Math.round(FONT_PX * (z || 1) * 100) / 100}px` } });
+}
+
+function languageFor(kind, lang) {
+  if (kind === 'markdown') {
+    // 代码块按语言高亮（@codemirror/language-data 按需加载各语言）；开头的 front matter 按 YAML 高亮
+    return CM.yamlFrontmatter({ content: CM.markdown({ base: CM.markdownLanguage, codeLanguages: CM.languages }) });
+  }
+  if (lang === 'json') return CM.json();
+  if (lang === 'yaml') return CM.yaml();
+  return [];
+}
+
+export class SourceEditor {
+  /**
+   * @param o.parent    挂载的元素
+   * @param o.text      初始内容（原文，换行符随意）
+   * @param o.kind      markdown | mermaid | code
+   * @param o.lang      kind = code 时的语言
+   * @param o.readOnly  只读（如 .mdx）
+   * @param o.wrap      自动换行
+   * @param o.zoom      缩放比例
+   * @param o.hooks     { change(ed), cursor(ed), focus(ed, has) }
+   */
+  constructor(o) {
+    this.hooks = o.hooks || {};
+    this.cfg = { kind: o.kind, lang: o.lang, readOnly: !!o.readOnly, wrap: !!o.wrap, zoom: o.zoom || 1 };
+    this.wrapC = new CM.Compartment();
+    this.roC = new CM.Compartment();
+    this.zoomC = new CM.Compartment();
+    this.langC = new CM.Compartment();
+    /** 文档每变一次加一 */
+    this.version = 0;
+    this.flashT = 0;
+    this.textVer = -1;
+    this.textCache = '';
+    this.dirtyVer = -1;
+    this.dirtyVal = false;
+    /** 保存进行中：保存开始时的文档和之后的改动（保存期间继续输入时，这些改动在保存后仍算未保存） */
+    this.pending = null;
+    this.view = new CM.EditorView({ parent: o.parent, state: this.makeState(o.text) });
+    this.markSaved();
+  }
+
+  makeState(text) {
+    const c = CM;
+    const ext = [
+      c.lineNumbers(), c.highlightActiveLineGutter(), c.highlightSpecialChars(), c.history(), c.drawSelection(), c.dropCursor(),
+      c.EditorState.allowMultipleSelections.of(true), c.indentOnInput(), c.syntaxHighlighting(K.highlight), c.bracketMatching(),
+      c.rectangularSelection(), c.crosshairCursor(), c.highlightActiveLine(), c.scrollPastEnd(),
+      c.keymap.of([...c.defaultKeymap, ...c.historyKeymap, c.indentWithTab]),
+      c.search({ top: true, createPanel: () => ({ dom: document.createElement('div'), top: true }), scrollToMatch: (r) => c.EditorView.scrollIntoView(r, { y: 'center' }) }),
+      K.flashField,
+      this.wrapC.of(this.cfg.wrap ? c.EditorView.lineWrapping : []),
+      this.roC.of(c.EditorState.readOnly.of(this.cfg.readOnly)),
+      this.zoomC.of(zoomTheme(this.cfg.zoom)),
+      this.langC.of(languageFor(this.cfg.kind, this.cfg.lang)),
+      K.theme,
+      c.EditorView.contentAttributes.of({ 'aria-label': '源码' }),
+      c.EditorView.updateListener.of((u) => this.onUpdate(u)),
+    ];
+    return c.EditorState.create({ doc: String(text ?? ''), extensions: ext });
+  }
+
+  onUpdate(u) {
+    if (u.docChanged) {
+      for (const tr of u.transactions) {
+        if (!tr.docChanged) continue;
+        try {
+          if (this.changes) this.changes = this.changes.compose(tr.changes);
+        } catch (e) {
+          // 不应发生；万一对不上，保存时整篇按文件的换行符输出（内容不会错）
+          log('error', `编辑器改动记录对不上：${e}`);
+          this.changes = null;
+        }
+        if (this.pending) {
+          try { this.pending.after = this.pending.after.compose(tr.changes); } catch { this.pending.after = null; }
+        }
+      }
+      this.version++;
+      this.hooks.change && this.hooks.change(this);
+    }
+    if (u.selectionSet || u.docChanged) this.hooks.cursor && this.hooks.cursor(this);
+    if (u.focusChanged) this.hooks.focus && this.hooks.focus(this, u.view.hasFocus);
+  }
+
+  get doc() { return this.view.state.doc; }
+
+  /** 当前全文（换行为 \n） */
+  text() {
+    if (this.textVer !== this.version) {
+      this.textCache = this.doc.toString();
+      this.textVer = this.version;
+    }
+    return this.textCache;
+  }
+
+  /** 和上次保存（或打开）时的内容不同 */
+  isDirty() {
+    if (this.dirtyVer !== this.version) {
+      const d = this.doc;
+      this.dirtyVal = d.length !== this.base.length || !d.eq(this.base);
+      this.dirtyVer = this.version;
+    }
+    return this.dirtyVal;
+  }
+
+  /** 当前内容作为新的基准（打开、保存成功后） */
+  markSaved() {
+    this.base = this.doc;
+    this.changes = CM.ChangeSet.empty(this.base.length);
+    this.dirtyVer = -1;
+  }
+
+  /** 保存开始：记下这一刻的文档；之后的输入单独记，保存成功后仍算未保存 */
+  beginSave() {
+    this.pending = { doc: this.doc, changes: this.changes, after: CM.ChangeSet.empty(this.doc.length) };
+  }
+
+  endSave(ok) {
+    const p = this.pending;
+    this.pending = null;
+    if (!ok || !p) return;
+    this.base = p.doc;
+    this.changes = p.after;
+    this.dirtyVer = -1;
+  }
+
+  /**
+   * 要写进文件的全文。没改动的地方逐字取 baseRaw（上次保存或打开时文件里的原文），每一处原来的换行符都保留；
+   * 改动的地方换行用 eol。override：用户转换过换行符时整篇按它输出。
+   * 保存进行中时按保存开始那一刻的文档输出
+   */
+  rawText(baseRaw, eol, override) {
+    const doc = this.pending ? this.pending.doc : this.doc;
+    const changes = this.pending ? this.pending.changes : this.changes;
+    const sep = eolString(eol);
+    if (override) return doc.sliceString(0, doc.length, eolString(override));
+    if (!changes) return doc.sliceString(0, doc.length, sep);
+    // 原文里每个 CRLF 在“换行统一为 \n 的文本”里的位置：把编辑器里的位置换算成原文里的位置
+    const crlf = [];
+    const re = /\r\n/g;
+    for (let m = re.exec(baseRaw); m; m = re.exec(baseRaw)) crlf.push(m.index - crlf.length);
+    const raw = (p) => {
+      let lo = 0, hi = crlf.length;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (crlf[mid] < p) lo = mid + 1; else hi = mid; }
+      return p + lo;
+    };
+    const out = [];
+    let a = 0;
+    changes.iterChanges((fromA, toA, fromB, toB, ins) => {
+      out.push(baseRaw.slice(raw(a), raw(fromA)), ins.sliceString(0, ins.length, sep));
+      a = toA;
+    });
+    out.push(baseRaw.slice(raw(a)));
+    const text = out.join('');
+    // 核对：还原出的全文统一换行后必须和编辑器里的一致；万一不一致，整篇按文件的换行符输出（内容不会错）
+    if (text.replace(/\r\n?/g, '\n') !== doc.toString()) {
+      log('error', '保存时按原文还原换行符失败，改为整篇统一换行');
+      return doc.sliceString(0, doc.length, sep);
+    }
+    return text;
+  }
+
+  /** 整篇换成 text（只替换实际不同的中间一段，前后没变的部分和那里的换行符保持不动）。history：能否撤销 */
+  replaceText(text, { history = true } = {}) {
+    const next = String(text).replace(/\r\n?/g, '\n');
+    const cur = this.text();
+    if (cur === next) return false;
+    const n = Math.min(cur.length, next.length);
+    let a = 0;
+    while (a < n && cur.charCodeAt(a) === next.charCodeAt(a)) a++;
+    let b = 0;
+    while (b < n - a && cur.charCodeAt(cur.length - 1 - b) === next.charCodeAt(next.length - 1 - b)) b++;
+    this.view.dispatch({
+      changes: { from: a, to: cur.length - b, insert: next.slice(a, next.length - b) },
+      annotations: history ? [] : [CM.Transaction.addToHistory.of(false)],
+      userEvent: 'input.replace',
+    });
+    return true;
+  }
+
+  /** 重新读取文件后（换编码重新解码）：内容整体换掉，清空撤销记录，作为新的基准 */
+  reset(text) {
+    const top = this.topLine();
+    this.view.setState(this.makeState(text));
+    this.version++;
+    this.markSaved();
+    this.scrollToLine(top);
+  }
+
+  // ---------- 光标与滚动（行号从 0 开始） ----------
+  cursor() {
+    const s = this.view.state;
+    const h = s.selection.main.head;
+    const l = s.doc.lineAt(h);
+    return { line: l.number - 1, col: h - l.from, selected: s.selection.ranges.reduce((n, r) => n + r.to - r.from, 0), lines: s.doc.lines };
+  }
+
+  /**
+   * 光标放到第 line 行第 col 列。scroll：third 让这一行停在视口上部 1/3 处（双击跳源码），nearest 只在看不见时滚动；
+   * flash：这一行闪一下
+   */
+  setCursor(line, col = 0, { scroll = 'third', flash = false, focus = true } = {}) {
+    const v = this.view;
+    const doc = v.state.doc;
+    const l = doc.line(Math.max(1, Math.min(doc.lines, Math.floor(line) + 1)));
+    const pos = l.from + Math.max(0, Math.min(col | 0, l.length));
+    const effects = [];
+    if (scroll === 'third') effects.push(CM.EditorView.scrollIntoView(pos, { y: 'start', yMargin: Math.round(v.scrollDOM.clientHeight / 3) }));
+    else if (scroll === 'nearest') effects.push(CM.EditorView.scrollIntoView(pos, { y: 'nearest', yMargin: 48 }));
+    if (flash) effects.push(K.flashEffect.of(l.from));
+    v.dispatch({ selection: { anchor: pos }, effects, userEvent: 'select' });
+    if (focus) v.focus();
+    if (flash) {
+      clearTimeout(this.flashT);
+      this.flashT = setTimeout(() => { if (this.view) this.view.dispatch({ effects: K.flashEffect.of(null) }); }, 1700);
+    }
+  }
+
+  /** 视口顶部对应的源码行（从 0 开始，带小数：自动换行时一行很高，按在行内的比例） */
+  topLine() {
+    const v = this.view;
+    const r = v.scrollDOM.getBoundingClientRect();
+    if (!r.height) return this.lastTop || 0;
+    const h = r.top - v.documentTop;
+    if (h <= 0) return 0;
+    const b = v.lineBlockAtHeight(h);
+    const n = v.state.doc.lineAt(b.from).number - 1;
+    return n + Math.max(0, Math.min(0.999, (h - b.top) / Math.max(1, b.height)));
+  }
+
+  /**
+   * 滚到第 line 行（可以带小数）在视口顶部。行高按编辑器的估算，远处没量过的行（自动换行时）可能有偏差，
+   * settle 时等编辑器量过之后再校正一次
+   */
+  scrollToLine(line, { settle = true } = {}) {
+    const v = this.view;
+    const sd = v.scrollDOM;
+    const r = sd.getBoundingClientRect();
+    this.lastTop = Math.max(0, line);
+    if (!r.height) return;
+    const doc = v.state.doc;
+    const n = Math.max(0, Math.min(doc.lines - 1, Math.floor(line)));
+    const f = line >= doc.lines ? 0 : Math.max(0, Math.min(0.999, line - n));
+    const place = () => {
+      const b = v.lineBlockAt(doc.line(n + 1).from);
+      const docTop = v.documentTop - sd.getBoundingClientRect().top + sd.scrollTop;
+      sd.scrollTop = Math.max(0, docTop + b.top + f * b.height);
+      return sd.scrollTop;
+    };
+    const set = place();
+    if (!settle) return;
+    let frames = 0;
+    const fix = () => {
+      // 用户已经动过就不再校正
+      if (!this.view || Math.abs(sd.scrollTop - set) > 1) return;
+      if (++frames < 2) { requestAnimationFrame(fix); return; }
+      place();
+    };
+    requestAnimationFrame(fix);
+  }
+
+  get scrollTop() { return this.view.scrollDOM.scrollTop; }
+
+  focus() { this.view.focus(); }
+  /** 焦点在编辑器里（只看页面内的焦点：窗口不在前台时 CodeMirror 的 hasFocus 恒为 false） */
+  hasFocus() {
+    const a = document.activeElement;
+    return !!a && this.view.dom.contains(a);
+  }
+
+  flashLine(line) { this.setCursor(line, 0, { scroll: false, flash: true, focus: false }); }
+
+  // ---------- 设置 ----------
+  setWrap(on) {
+    if (this.cfg.wrap === !!on) return;
+    this.cfg.wrap = !!on;
+    const top = this.topLine();
+    this.view.dispatch({ effects: this.wrapC.reconfigure(on ? CM.EditorView.lineWrapping : []) });
+    this.scrollToLine(top);
+  }
+
+  setReadOnly(on) {
+    this.cfg.readOnly = !!on;
+    this.view.dispatch({ effects: this.roC.reconfigure(CM.EditorState.readOnly.of(!!on)) });
+  }
+
+  setZoom(z) {
+    if (this.cfg.zoom === z) return;
+    this.cfg.zoom = z;
+    this.view.dispatch({ effects: this.zoomC.reconfigure(zoomTheme(z)) });
+  }
+
+  // ---------- 编辑命令（右键菜单） ----------
+  selectedText() {
+    const s = this.view.state;
+    return s.selection.ranges.map((r) => s.sliceDoc(r.from, r.to)).join(s.lineBreak);
+  }
+
+  replaceSelection(text, userEvent = 'input.paste') {
+    if (this.cfg.readOnly) return;
+    this.view.dispatch(this.view.state.replaceSelection(String(text)), { userEvent, scrollIntoView: true });
+  }
+
+  undo() { return CM.undo(this.view); }
+  redo() { return CM.redo(this.view); }
+  canUndo() { return CM.undoDepth(this.view.state) > 0; }
+  canRedo() { return CM.redoDepth(this.view.state) > 0; }
+  selectAll() { CM.selectAll(this.view); this.view.focus(); }
+
+  // ---------- 查找替换（由应用的查找栏驱动） ----------
+  /** 设定查找条件并打开匹配高亮；返回条件是否有效（正则写错时无效） */
+  setFind({ search, caseSensitive = false, regexp = false, replace = '' }) {
+    const q = new CM.SearchQuery({ search: search || '', caseSensitive, regexp, literal: !regexp, replace });
+    if (!CM.searchPanelOpen(this.view.state)) CM.openSearchPanel(this.view);
+    this.view.dispatch({ effects: CM.setSearchQuery.of(q) });
+    return q.valid;
+  }
+
+  /** 选中 pos 处或之后的第一个匹配（到末尾就从头找），滚到视口中部 */
+  findFrom(pos) {
+    const s = this.view.state;
+    const q = CM.getSearchQuery(s);
+    if (!q.valid || !q.search) return false;
+    let r = q.getCursor(s, pos).next();
+    if (r.done) r = q.getCursor(s, 0).next();
+    if (r.done) return false;
+    this.view.dispatch({ selection: { anchor: r.value.from, head: r.value.to }, effects: CM.EditorView.scrollIntoView(r.value.from, { y: 'center' }), userEvent: 'select.search' });
+    return true;
+  }
+
+  /** 视口顶部那一行的开头：查找从正在看的位置开始 */
+  viewportStart() {
+    const v = this.view;
+    const h = v.scrollDOM.getBoundingClientRect().top - v.documentTop;
+    return h <= 0 ? 0 : v.lineBlockAtHeight(h).from;
+  }
+
+  findStep(dir) { return dir < 0 ? CM.findPrevious(this.view) : CM.findNext(this.view); }
+
+  /** 匹配数（最多 FIND_LIMIT）和当前选中的是第几个 */
+  matchInfo() {
+    const s = this.view.state;
+    const q = CM.getSearchQuery(s);
+    if (!q.search) return { count: 0, index: -1, capped: false, valid: true, current: null };
+    if (!q.valid) return { count: 0, index: -1, capped: false, valid: false, current: null };
+    const sel = s.selection.main;
+    const cur = q.getCursor(s);
+    let count = 0, index = -1, capped = false;
+    for (let r = cur.next(); !r.done; r = cur.next()) {
+      if (count >= FIND_LIMIT) { capped = true; break; }
+      if (r.value.from === sel.from && r.value.to === sel.to) index = count;
+      count++;
+    }
+    return { count, index, capped, valid: true, current: index >= 0 ? s.sliceDoc(sel.from, sel.to) : null };
+  }
+
+  replaceOne() { return !this.cfg.readOnly && CM.replaceNext(this.view); }
+
+  replaceAll() {
+    if (this.cfg.readOnly) return 0;
+    const n = this.matchInfo().count;
+    CM.replaceAll(this.view);
+    return n;
+  }
+
+  closeFind() {
+    if (CM.searchPanelOpen(this.view.state)) CM.closeSearchPanel(this.view);
+  }
+
+  findOpen() { return CM.searchPanelOpen(this.view.state); }
+
+  destroy() {
+    clearTimeout(this.flashT);
+    this.view.destroy();
+    this.view = null;
+  }
+}

@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assoc;
+mod backup;
 mod cli;
 mod commands;
 mod docs;
@@ -9,6 +10,7 @@ mod ipc;
 mod model;
 mod paths;
 mod platform;
+mod settings;
 mod store;
 mod util;
 mod wm;
@@ -88,6 +90,14 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::reopen_closed,
             commands::new_window,
             commands::close_window,
+            commands::set_dirty,
+            commands::save_doc,
+            commands::save_dialog,
+            commands::backup_write,
+            commands::backup_remove,
+            commands::backup_find,
+            commands::get_settings,
+            commands::set_settings,
             commands::set_title,
             commands::recent_files,
             commands::open_external,

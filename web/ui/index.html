@@ -34,13 +34,23 @@
   <aside id="sidebar" aria-label="侧栏"></aside>
   <main id="views">
     <div id="findbar" role="search" hidden>
-      <input id="find-input" type="text" placeholder="查找" spellcheck="false" autocomplete="off" aria-label="查找">
-      <span id="find-count" aria-live="polite"></span>
-      <button id="find-case" class="fb-toggle" type="button" title="区分大小写 (Alt+C)" aria-pressed="false">Aa</button>
-      <button id="find-regex" class="fb-toggle" type="button" title="正则表达式 (Alt+R)" aria-pressed="false">.*</button>
-      <button id="find-prev" class="icon-btn" type="button" title="上一个 (Shift+F3)" aria-label="上一个"><svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></button>
-      <button id="find-next" class="icon-btn" type="button" title="下一个 (F3)" aria-label="下一个"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
-      <button id="find-close" class="icon-btn" type="button" title="关闭 (Esc)" aria-label="关闭"><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg></button>
+      <button id="find-expand" class="icon-btn" type="button" title="替换 (Ctrl+H)" aria-label="显示替换" aria-expanded="false" hidden><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
+      <div class="fb-rows">
+        <div class="fb-row">
+          <input id="find-input" type="text" placeholder="查找" spellcheck="false" autocomplete="off" aria-label="查找">
+          <span id="find-count" aria-live="polite"></span>
+          <button id="find-case" class="fb-toggle" type="button" title="区分大小写 (Alt+C)" aria-pressed="false">Aa</button>
+          <button id="find-regex" class="fb-toggle" type="button" title="正则表达式 (Alt+R)" aria-pressed="false">.*</button>
+          <button id="find-prev" class="icon-btn" type="button" title="上一个 (Shift+F3)" aria-label="上一个"><svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></button>
+          <button id="find-next" class="icon-btn" type="button" title="下一个 (F3)" aria-label="下一个"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
+          <button id="find-close" class="icon-btn" type="button" title="关闭 (Esc)" aria-label="关闭"><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg></button>
+        </div>
+        <div id="replace-row" class="fb-row" hidden>
+          <input id="replace-input" type="text" placeholder="替换为（正则可用 $1 引用分组）" spellcheck="false" autocomplete="off" aria-label="替换为">
+          <button id="replace-one" class="fb-btn" type="button" title="替换当前这处并找下一个 (Enter)">替换</button>
+          <button id="replace-all" class="fb-btn" type="button" title="全部替换 (Ctrl+Alt+Enter)">全部替换</button>
+        </div>
+      </div>
     </div>
   </main>
 </div>
@@ -48,7 +58,9 @@
 <footer id="statusbar">
   <button id="sb-enc" class="sb-item" type="button" title="编码：点击以其他编码重新打开"></button>
   <button id="sb-eol" class="sb-item" type="button" title="换行符"></button>
+  <span id="sb-ro" class="sb-item sb-badge" title="这种文件只能查看"></span>
   <button id="sb-mode" class="sb-item" type="button" title="切换阅读 / 源码 (Ctrl+E)"></button>
+  <button id="sb-pos" class="sb-item" type="button" title="光标位置：点击转到行 (Ctrl+G)"></button>
   <span id="sb-words" class="sb-item"></span>
   <span class="sb-fill"></span>
   <button id="sb-zoom" class="sb-item" type="button" title="缩放：点击恢复 100%"></button>

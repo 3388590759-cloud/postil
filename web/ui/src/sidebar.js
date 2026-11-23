@@ -187,8 +187,10 @@ export class Sidebar {
       this.seq = -1;
       if (view) {
         for (const p of [view.read, view.src]) {
-          p.addEventListener('scroll', this.onScroll, { passive: true });
-          for (const ev of ['wheel', 'pointerdown', 'keydown']) p.addEventListener(ev, this.onUser, { passive: true });
+          // 源码编辑器的滚动容器在 .pane-source 里面，scroll 事件不冒泡，用捕获阶段收
+          const capture = p === view.src;
+          p.addEventListener('scroll', this.onScroll, { passive: true, capture });
+          for (const ev of ['wheel', 'pointerdown', 'keydown']) p.addEventListener(ev, this.onUser, { passive: true, capture });
         }
       }
     }
@@ -199,8 +201,9 @@ export class Sidebar {
     const v = this.view;
     if (!v) return;
     for (const p of [v.read, v.src]) {
-      p.removeEventListener('scroll', this.onScroll);
-      for (const ev of ['wheel', 'pointerdown', 'keydown']) p.removeEventListener(ev, this.onUser);
+      const capture = p === v.src;
+      p.removeEventListener('scroll', this.onScroll, { capture });
+      for (const ev of ['wheel', 'pointerdown', 'keydown']) p.removeEventListener(ev, this.onUser, { capture });
     }
   }
 

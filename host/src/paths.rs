@@ -43,6 +43,15 @@ impl Paths {
     pub fn log_file(&self) -> PathBuf {
         self.data_dir.join("postil.log")
     }
+
+    /// 未保存内容的备份（F3-05）
+    pub fn backup_dir(&self) -> PathBuf {
+        self.data_dir.join("backups")
+    }
+
+    pub fn settings_file(&self) -> PathBuf {
+        self.data_dir.join("settings.json")
+    }
 }
 
 fn default_dir() -> PathBuf {

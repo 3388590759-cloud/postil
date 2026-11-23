@@ -18,6 +18,12 @@ pub const EV_ACTIVATE: &str = "postil://activate";
 pub const EV_ADOPT: &str = "postil://adopt-tab";
 pub const EV_DRAG: &str = "postil://drag";
 pub const EV_TOAST: &str = "postil://toast";
+/// 关窗时有未保存的修改：交给页面询问保存（F3-04）
+pub const EV_CLOSE_REQ: &str = "postil://close-request";
+/// 设置变了（所有窗口）
+pub const EV_SETTINGS: &str = "postil://settings";
+/// 某个窗口保存了文档：其他窗口里没有未保存修改的同一文件重新读取
+pub const EV_DOC_SAVED: &str = "postil://doc-saved";
 
 const DEFAULT_W: f64 = 1120.0;
 const DEFAULT_H: f64 = 800.0;
@@ -29,6 +35,14 @@ pub fn core<R: Runtime>(app: &AppHandle<R>) -> Arc<Core> {
 pub fn emit_to<R: Runtime, S: Serialize + Clone>(app: &AppHandle<R>, label: &str, ev: &str, payload: S) {
     if let Err(e) = app.emit_to(EventTarget::webview_window(label), ev, payload) {
         crate::log_err!("发送事件 {ev} 到 {label} 失败：{e}");
+    }
+}
+
+/// 发给所有已就绪的窗口（except：不发给这个窗口）
+pub fn broadcast<R: Runtime, S: Serialize + Clone>(app: &AppHandle<R>, ev: &str, payload: S, except: Option<&str>) {
+    let labels: Vec<String> = core(app).lock().windows.iter().filter(|w| w.ready && Some(w.label.as_str()) != except).map(|w| w.label.clone()).collect();
+    for l in labels {
+        emit_to(app, &l, ev, payload.clone());
     }
 }
 
@@ -124,6 +138,8 @@ pub fn create_window<R: Runtime>(app: &AppHandle<R>, init: WinInit) -> Result<St
         .visible(false)
         .focused(init.activate && !platform::no_activate())
         .data_directory(core.paths.webview_dir())
+        // 编辑器右键菜单里的“粘贴”要读剪贴板（navigator.clipboard.readText）
+        .enable_clipboard_access()
         .on_navigation(|url| {
             let ok = is_app_url(url);
             if !ok {
@@ -245,6 +261,7 @@ pub fn startup<R: Runtime>(app: &AppHandle<R>, req: OpenRequest) -> Result<(), S
             restored += 1;
         }
     }
+    restored += restore_orphans(app)?;
     let has_items = !req.items.is_empty();
     if has_items || req.new_window {
         open(app, req, None)?;
@@ -252,6 +269,44 @@ pub fn startup<R: Runtime>(app: &AppHandle<R>, req: OpenRequest) -> Result<(), S
         create_window(app, WinInit::empty(true))?;
     }
     Ok(())
+}
+
+/// 异常退出留下的备份里，会话中没有对应标签的（标签刚打开不到 1 秒就退出，会话还没记下）：
+/// 启动时为它重新打开文件，标签沿用备份的 id，页面加载后提示恢复（F3-05）。返回新建的窗口数
+fn restore_orphans<R: Runtime>(app: &AppHandle<R>) -> Result<usize, String> {
+    use crate::util::path_key;
+    let core = core(app);
+    let (live, mut open): (Vec<String>, Vec<String>) = {
+        let st = core.lock();
+        (st.live_tab_ids(), st.windows.iter().flat_map(|w| w.tabs.iter().filter_map(|t| t.path.as_deref().map(path_key))).collect())
+    };
+    let mut tabs = Vec::new();
+    for b in crate::backup::list(&core.paths.backup_dir()) {
+        let k = path_key(&b.path);
+        // 已经开着同一文件的标签：它加载时按路径认领这份备份
+        if live.contains(&b.id) || open.contains(&k) {
+            continue;
+        }
+        open.push(k);
+        let mut t = make_tab(&core, &b.path, None);
+        t.id = b.id.clone();
+        tabs.push(t);
+    }
+    if tabs.is_empty() {
+        return Ok(0);
+    }
+    crate::log_info!("恢复 {} 个异常退出前未保存的文件", tabs.len());
+    let target = {
+        let st = core.lock();
+        st.focus.iter().find(|l| st.win(l).is_some()).cloned()
+    };
+    if let Some(l) = target {
+        deliver_open(app, &l, tabs, None);
+        return Ok(0);
+    }
+    let n = tabs.len();
+    create_window(app, WinInit { active: Some(n - 1), tabs, ..WinInit::empty(true) })?;
+    Ok(1)
 }
 
 fn visible_on(b: &Bounds, monitors: &[(i32, i32, u32, u32)]) -> bool {
@@ -549,8 +604,17 @@ pub fn on_window_event<R: Runtime>(window: &tauri::Window<R>, event: &WindowEven
             drop(st);
             core.touch();
         }
-        WindowEvent::CloseRequested { .. } => {
+        WindowEvent::CloseRequested { api, .. } => {
             let mut st = core.lock();
+            // 有未保存的修改：先不关，交给页面询问保存；页面处理完后再调用 close_window（force）
+            if let Some(w) = st.win_mut(&label) {
+                if w.dirty && !w.close_ok && w.ready {
+                    api.prevent_close();
+                    drop(st);
+                    emit_to(app, &label, EV_CLOSE_REQ, json!({}));
+                    return;
+                }
+            }
             if st.windows.len() <= 1 {
                 // 最后一个窗口：保留在会话里，下次启动恢复
                 st.quitting = true;

@@ -35,7 +35,7 @@ fs.writeFileSync(path.join(dir, 'README.txt'), '\uFEFF' + [
   `Postil ${version}（Windows x64 便携版）`,
   '',
   '运行：双击 postil.exe。需要 Microsoft Edge WebView2 Runtime（Windows 11 自带；Windows 10 若打不开，请从微软官网安装）。',
-  '数据：会话和阅读记录保存在本文件夹的 data\\ 里。删掉 portable 文件后改存到 %APPDATA%\\Postil。',
+  '数据：会话、阅读记录、设置和未保存内容的备份保存在本文件夹的 data\\ 里。删掉 portable 文件后改存到 %APPDATA%\\Postil。',
   '打开方式：菜单 ⋯ → 设为默认打开方式；或在命令行运行 postil.exe --register-file-types。移动文件夹后需要重新注册。',
   '命令行：postil.exe --help',
   '',

@@ -35,6 +35,23 @@ const { metafile } = esbuild.buildSync({
   metafile: true,
 });
 
+// 源码编辑器 CodeMirror 6（按需加载）：ES 模块 + 代码分割，代码块里各语言的解析器各自一个分块，用到才加载
+const editor = esbuild.buildSync({
+  entryPoints: [path.join(web, 'vendor-src', 'editor.mjs')],
+  bundle: true,
+  minify: true,
+  format: 'esm',
+  splitting: true,
+  target: ['chrome110', 'safari16'],
+  charset: 'utf8',
+  legalComments: 'none',
+  outdir: path.join(out, 'cm'),
+  entryNames: 'editor',
+  chunkNames: 'chunks/[name]-[hash]',
+  absWorkingDir: web,
+  metafile: true,
+});
+
 // Mermaid（按需加载）
 fs.copyFileSync(path.join(nm, 'mermaid', 'dist', 'mermaid.min.js'), path.join(out, 'mermaid.min.js'));
 
@@ -49,7 +66,7 @@ for (const f of fs.readdirSync(path.join(nm, 'katex', 'dist', 'fonts'))) {
 }
 
 // 第三方许可证随包发布：按实际打进 vendor 的包收集，不维护手写清单。
-// 来源：postil-vendor.js 的 esbuild 输入；mermaid.min.js 是预编译包，自带的依赖从它的 source map 里取。
+// 来源：postil-vendor.js 和 cm/（编辑器）的 esbuild 输入；mermaid.min.js 是预编译包，自带的依赖从它的 source map 里取。
 // 找不到包或许可证文件就报错退出，升级依赖时不会悄悄漏掉声明
 const lic = path.join(out, 'LICENSES');
 fs.mkdirSync(lic, { recursive: true });
@@ -60,7 +77,7 @@ const pkgOf = (p) => {
   const m = /^(.*node_modules\/((?:@[^/]+\/)?[^/]+))\//.exec(p.split(path.sep).join('/'));
   return m ? [m[1], m[2]] : [null, null];
 };
-for (const f of Object.keys(metafile.inputs)) {
+for (const f of [...Object.keys(metafile.inputs), ...Object.keys(editor.metafile.inputs)]) {
   const [dir] = pkgOf(f);
   if (dir) pkgDirs.add(path.resolve(web, dir));
 }
@@ -97,7 +114,8 @@ if (problems.length) {
   console.error('第三方许可证收集失败：\n  ' + problems.join('\n  '));
   process.exit(1);
 }
-console.log(`第三方许可证：${fs.readdirSync(lic).length} 个 npm 包（postil-vendor.js ${Object.keys(metafile.inputs).length} 个输入文件，mermaid.min.js 含 ${mermaidPkgs.size} 个依赖包）`);
+console.log(`第三方许可证：${fs.readdirSync(lic).length} 个 npm 包（postil-vendor.js ${Object.keys(metafile.inputs).length} 个输入文件，` +
+  `编辑器 ${Object.keys(editor.metafile.inputs).length} 个输入文件，mermaid.min.js 含 ${mermaidPkgs.size} 个依赖包）`);
 
 let total = 0, count = 0;
 (function walk(d) {

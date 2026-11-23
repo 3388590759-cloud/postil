@@ -1,7 +1,9 @@
-// 页内查找（F2-04）：Ctrl+F 打开，区分大小写、正则；Enter / F3 下一个，Shift+Enter / Shift+F3 上一个。
-// 匹配用 CSS Custom Highlight API 标出来，不改动文档 DOM（不影响增量渲染、行号映射和复制）。
-// 阅读、分屏模式查阅读视图，源码模式查源码
-import { $, textWalker } from './util.js';
+// 页内查找（F2-04）与源码的查找替换（F3-02）：一个查找栏，两种对象。
+// - 阅读视图：Ctrl+F 打开，区分大小写、正则；Enter / F3 下一个，Shift+Enter / Shift+F3 上一个。
+//   匹配用 CSS Custom Highlight API 标出来，不改动文档 DOM（不影响增量渲染、行号映射和复制）
+// - 源码编辑器（源码模式，或分屏时焦点在编辑器里）：用 CodeMirror 的搜索，可以展开替换行（Ctrl+H），
+//   支持正则替换（$1 引用分组）；匹配高亮由编辑器画
+import { $, textWalker, toast } from './util.js';
 
 // .callout-title .ct-en：提示卡片的英文标题，主题里隐藏着，不能算匹配（否则计数里有看不见的结果）。
 // 范围与主题一致：正文里同名、看得见的元素照常查找
@@ -18,64 +20,137 @@ export class FindBar {
     this.count = $('#find-count');
     this.caseBtn = $('#find-case');
     this.reBtn = $('#find-regex');
+    this.expandBtn = $('#find-expand');
+    this.replaceRow = $('#replace-row');
+    this.replaceInput = $('#replace-input');
     this.opts = { caseSensitive: false, regex: false };
     this.query = '';
+    /** 'doc'：阅读视图；'editor'：源码编辑器 */
+    this.target = 'doc';
+    this.replaceOn = false;
     this.ranges = [];
     this.idx = -1;
+    this.capped = false;
+    /** 编辑器一侧的匹配数 */
+    this.ecount = 0;
     this.view = null;
+    /** 打开了编辑器搜索的那个视图（切走时要关掉它的高亮） */
+    this.edView = null;
     this.root = null;
     this.seq = -1;
     this.error = '';
     this.timer = 0;
+    this.countTimer = 0;
 
     this.input.addEventListener('input', () => {
       clearTimeout(this.timer);
       this.timer = setTimeout(() => this.search({ keep: false }), 120);
     });
     this.input.addEventListener('keydown', (e) => {
+      if (e.isComposing) return;
       // 查找词刚改过、还没来得及查：这次 Enter 只是查出来并停在第一个
       if (e.key === 'Enter') { e.preventDefault(); if (!this.flushInput()) this.step(e.shiftKey ? -1 : 1); }
       else if (e.key === 'Escape') { e.preventDefault(); this.close(); }
       else if (e.altKey && (e.code === 'KeyC' || e.code === 'KeyR')) { e.preventDefault(); this.toggle(e.code === 'KeyC' ? 'caseSensitive' : 'regex'); }
     });
+    this.replaceInput.addEventListener('keydown', (e) => {
+      if (e.isComposing) return;
+      if (e.key === 'Enter') { e.preventDefault(); if ((e.ctrlKey || e.metaKey) && e.altKey) this.replaceAll(); else this.replaceOne(); }
+      else if (e.key === 'Escape') { e.preventDefault(); this.close(); }
+      else if (e.altKey && (e.code === 'KeyC' || e.code === 'KeyR')) { e.preventDefault(); this.toggle(e.code === 'KeyC' ? 'caseSensitive' : 'regex'); }
+    });
     this.caseBtn.addEventListener('click', () => this.toggle('caseSensitive'));
     this.reBtn.addEventListener('click', () => this.toggle('regex'));
+    this.expandBtn.addEventListener('click', () => { this.showReplace(!this.replaceOn); (this.replaceOn ? this.replaceInput : this.input).focus(); });
     $('#find-prev').addEventListener('click', () => { if (!this.flushInput()) this.step(-1); });
     $('#find-next').addEventListener('click', () => { if (!this.flushInput()) this.step(1); });
     $('#find-close').addEventListener('click', () => this.close());
+    $('#replace-one').addEventListener('click', () => this.replaceOne());
+    $('#replace-all').addEventListener('click', () => this.replaceAll());
   }
 
   isOpen() { return !this.box.hidden; }
 
-  open() {
-    const sel = String(window.getSelection() || '').trim();
-    // 页面里选中了一小段文字：直接拿来查
+  /**
+   * @param o.editor  查源码编辑器（源码模式，或分屏时焦点在编辑器里）
+   * @param o.replace 同时展开替换行（只对源码编辑器）
+   */
+  open({ editor = false, replace = false } = {}) {
+    const v = this.getView();
+    const target = editor && v && v.editor ? 'editor' : 'doc';
+    // 选中了一小段文字：直接拿来查
+    const sel = (target === 'editor' ? v.editor.selectedText() : String(window.getSelection() || '')).trim();
     if (sel && sel.length <= 200 && !sel.includes('\n') && !this.box.contains(document.activeElement)) {
       this.input.value = this.opts.regex ? sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : sel;
     }
+    const was = this.isOpen() && this.view === v && this.target === target;
     this.box.hidden = false;
-    this.input.focus();
-    this.input.select();
-    this.search({ keep: false });
+    this.target = target;
+    this.applyTarget();
+    if (replace && this.canReplace()) this.showReplace(true);
+    const f = replace && this.replaceOn && this.input.value ? this.replaceInput : this.input;
+    f.focus();
+    f.select();
+    // 已经开着、对象没变：不重新查，免得跳走
+    if (!was) this.search({ keep: false });
   }
 
   close() {
     if (this.box.hidden) return;
     this.box.hidden = true;
+    const ed = this.target === 'editor';
     this.clear();
+    this.showReplace(false);
     const v = this.getView();
-    if (v) (v.tab.mode === 'source' ? v.src : v.read).focus({ preventScroll: true });
+    if (!v) return;
+    if (ed && v.editor) v.editor.focus();
+    else (v.tab.mode === 'source' ? v.src : v.read).focus({ preventScroll: true });
+  }
+
+  canReplace() {
+    const v = this.getView();
+    return this.target === 'editor' && !!(v && v.editor && v.data && !v.data.readonly);
+  }
+
+  showReplace(on) {
+    this.replaceOn = !!on && this.canReplace();
+    this.replaceRow.hidden = !this.replaceOn;
+    this.expandBtn.classList.toggle('on', this.replaceOn);
+    this.expandBtn.setAttribute('aria-expanded', String(this.replaceOn));
+  }
+
+  applyTarget() {
+    this.box.classList.toggle('editor', this.target === 'editor');
+    this.expandBtn.hidden = !this.canReplace();
+    if (!this.canReplace()) this.showReplace(false);
+    this.input.placeholder = this.target === 'editor' ? '在源码中查找' : '查找';
+  }
+
+  /** 现在应该查哪一边：源码模式查编辑器，阅读模式查阅读视图，分屏时沿用打开时的选择 */
+  targetFor(v) {
+    if (!v || !v.data) return 'doc';
+    if (v.tab.mode === 'source') return 'editor';
+    if (v.tab.mode === 'read') return 'doc';
+    return v === this.view ? this.target : 'doc';
   }
 
   /** F3 / Shift+F3：查找栏关着时打开并沿用上次的查找词 */
-  step(dir) {
+  step(dir, { editor = null } = {}) {
     if (this.box.hidden) {
-      if (!this.input.value) { this.open(); return; }
+      if (!this.input.value) { this.open({ editor: !!editor }); return; }
+      const v = this.getView();
       this.box.hidden = false;
+      this.target = editor && v && v.editor ? 'editor' : 'doc';
+      this.applyTarget();
       this.search({ keep: false });
       return;
     }
     this.retarget();
+    if (this.target === 'editor') {
+      const ed = this.view && this.view.editor;
+      if (ed && this.query) { ed.findStep(dir); this.refreshEditor(); }
+      return;
+    }
     if (!this.ranges.length) return;
     const n = this.ranges.length;
     this.idx = this.idx < 0 ? (dir > 0 ? 0 : n - 1) : (this.idx + dir + n) % n;
@@ -105,24 +180,38 @@ export class FindBar {
   retarget() {
     if (this.box.hidden) return;
     const v = this.getView();
-    const root = this.rootOf(v);
-    if (v !== this.view || root !== this.root || (v && v.renderSeq !== this.seq)) {
-      this.search({ keep: v === this.view && root === this.root });
+    const target = this.targetFor(v);
+    if (v !== this.view || target !== this.target) {
+      const keep = v === this.view;
+      this.target = target;
+      this.applyTarget();
+      this.search({ keep });
+      return;
     }
+    if (target === 'doc' && (this.rootOf(v) !== this.root || (v && v.renderSeq !== this.seq))) this.search({ keep: true });
+  }
+
+  /** 编辑器里的内容变了：重新计数（高亮由编辑器自己更新） */
+  edited(v) {
+    if (this.box.hidden || this.target !== 'editor' || v !== this.view) return;
+    clearTimeout(this.countTimer);
+    this.countTimer = setTimeout(() => this.refreshEditor(), 150);
   }
 
   rootOf(v) {
     if (!v || !v.data) return null;
-    if (v.tab.mode === 'source') { v.buildSource(); return v.srcBox; }
     return v.content;
   }
 
-  pane(v) { return v.tab.mode === 'source' ? v.src : v.read; }
+  pane(v) { return v.read; }
 
   clear() {
     this.ranges = [];
     this.idx = -1;
+    this.ecount = 0;
     if (HL) { CSS.highlights.delete('postil-find'); CSS.highlights.delete('postil-find-cur'); }
+    if (this.edView && this.edView.editor) this.edView.editor.closeFind();
+    this.edView = null;
   }
 
   pattern() {
@@ -145,6 +234,7 @@ export class FindBar {
     this.query = this.input.value;
     const v = this.getView();
     this.view = v;
+    if (this.target === 'editor') { this.searchEditor(v, keep); return; }
     this.root = this.rootOf(v);
     this.seq = v ? v.renderSeq : -1;
     const re = this.pattern();
@@ -184,6 +274,57 @@ export class FindBar {
     if (!this.ranges.length) { this.paint(); return; }
     this.idx = prev >= 0 ? Math.min(prev, this.ranges.length - 1) : this.firstInView(v);
     this.showCurrent(!keep);
+  }
+
+  searchEditor(v, keep) {
+    this.root = null;
+    this.seq = -1;
+    const ed = v && v.editor;
+    if (!ed) {
+      // 编辑器还在加载：建好后再查
+      if (v && v.data) v.ensureEditor().then(() => { if (!this.box.hidden && this.view === v && this.target === 'editor' && v.editor) this.search({ keep: false }); });
+      this.paint();
+      return;
+    }
+    this.edView = v;
+    const valid = ed.setFind({ search: this.query, caseSensitive: this.opts.caseSensitive, regexp: this.opts.regex, replace: this.replaceInput.value });
+    if (this.query && !valid) this.error = '正则有误';
+    // 从正在看的位置开始
+    if (this.query && valid && !keep) ed.findFrom(ed.viewportStart());
+    this.refreshEditor();
+  }
+
+  refreshEditor() {
+    clearTimeout(this.countTimer);
+    const ed = this.target === 'editor' && this.view && this.view.editor;
+    if (ed) {
+      const info = ed.matchInfo();
+      this.ecount = info.count;
+      this.idx = info.index;
+      this.capped = info.capped;
+      this.ecurrent = info.current;
+      if (!info.valid && this.query) this.error = '正则有误';
+    }
+    this.paint();
+  }
+
+  replaceOne() {
+    if (!this.canReplace() || !this.input.value) return;
+    const ed = this.view.editor;
+    this.flushInput();
+    ed.setFind({ search: this.input.value, caseSensitive: this.opts.caseSensitive, regexp: this.opts.regex, replace: this.replaceInput.value });
+    ed.replaceOne();
+    this.refreshEditor();
+  }
+
+  replaceAll() {
+    if (!this.canReplace() || !this.input.value) return;
+    const ed = this.view.editor;
+    this.flushInput();
+    ed.setFind({ search: this.input.value, caseSensitive: this.opts.caseSensitive, regexp: this.opts.regex, replace: this.replaceInput.value });
+    const n = ed.replaceAll();
+    this.refreshEditor();
+    toast(n ? `已替换 ${n} 处` : '没有可替换的内容', { ms: 1600 });
   }
 
   /** 从视口顶部往下的第一个匹配（没有就从头开始），这样查找从正在读的位置开始 */
@@ -236,21 +377,25 @@ export class FindBar {
     }
   }
 
+  matches() { return this.target === 'editor' ? this.ecount : this.ranges.length; }
+
   paint() {
-    const n = this.ranges.length;
+    const n = this.matches();
     let t = '';
     if (this.error) t = this.error;
     else if (this.input.value && !n) t = '无结果';
-    else if (n) t = `${this.idx + 1}/${n}${this.capped ? '+' : ''}`;
+    else if (n) t = `${this.idx >= 0 ? this.idx + 1 : '?'}/${n}${this.capped ? '+' : ''}`;
     this.count.textContent = t;
     this.box.classList.toggle('none', !!this.input.value && !n);
   }
 
   /** 测试与诊断 */
   state() {
+    const ed = this.target === 'editor';
     return {
-      open: this.isOpen(), query: this.input.value, count: this.ranges.length, index: this.idx,
-      label: this.count.textContent, current: this.ranges[this.idx] ? this.ranges[this.idx].toString() : null, ...this.opts,
+      open: this.isOpen(), query: this.input.value, count: this.matches(), index: this.idx, target: this.target, replace: this.replaceOn,
+      label: this.count.textContent,
+      current: ed ? (this.ecurrent ?? null) : (this.ranges[this.idx] ? this.ranges[this.idx].toString() : null), ...this.opts,
     };
   }
 }

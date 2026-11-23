@@ -1,0 +1,32 @@
+// 设置（数据目录里的 settings.json，由 Rust 读写；0.5 只有编辑器的几项，从菜单修改）。
+// 任何窗口改了设置，Rust 通知所有窗口（postil://settings），各窗口在这里更新并通知订阅者
+import { invoke } from './ipc.js';
+
+export const settings = {
+  editor: { wordWrap: true, autoSave: 'off', autoSaveDelay: 1000 },
+};
+
+const subs = new Set();
+
+/** 订阅设置变化；返回取消订阅的函数 */
+export function onSettings(fn) {
+  subs.add(fn);
+  return () => subs.delete(fn);
+}
+
+export function applySettings(v) {
+  if (!v || typeof v !== 'object') return;
+  for (const [k, val] of Object.entries(v)) {
+    settings[k] = val && typeof val === 'object' && !Array.isArray(val) ? { ...(settings[k] || {}), ...val } : val;
+  }
+  for (const fn of subs) {
+    try { fn(settings); } catch (e) { console.error(e); }
+  }
+}
+
+/** 修改设置（深度合并），写进 settings.json 并通知所有窗口 */
+export async function setSettings(patch) {
+  const v = await invoke('set_settings', { patch });
+  applySettings(v);
+  return v;
+}

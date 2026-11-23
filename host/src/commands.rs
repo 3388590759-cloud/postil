@@ -24,6 +24,7 @@ pub struct InitData {
     data_dir: String,
     portable: bool,
     windows: usize,
+    settings: Value,
 }
 
 /// 页面启动时调用一次：取回本窗口的初始标签（含就绪前到达的打开请求）
@@ -52,6 +53,7 @@ pub fn init_window<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>) -> R
         data_dir: c.paths.data_dir.display().to_string(),
         portable: c.paths.portable,
         windows: n,
+        settings: c.settings.lock().unwrap_or_else(|e| e.into_inner()).clone(),
     };
     drop(st);
     // 就绪前到达的提示：页面先注册监听再调用 init_window，这时发出去一定能收到
@@ -178,15 +180,103 @@ pub async fn new_window<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     wm::create_window(&app, wm::WinInit::empty(true)).map(|_| ())
 }
 
-/// merged = true：标签都拖到了别的窗口，关掉的这个窗口不进“最近关闭”
+/// merged = true：标签都拖到了别的窗口，关掉的这个窗口不进“最近关闭”；
+/// force = true：页面已经处理完未保存的修改（保存或放弃），不再拦下询问
 #[tauri::command]
-pub fn close_window<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, merged: Option<bool>) {
-    if merged.unwrap_or(false) {
-        if let Some(w) = core(&app).lock().win_mut(window.label()) {
+pub fn close_window<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, merged: Option<bool>, force: Option<bool>) {
+    if let Some(w) = core(&app).lock().win_mut(window.label()) {
+        if merged.unwrap_or(false) {
             w.merged = true;
+        }
+        if force.unwrap_or(false) {
+            w.close_ok = true;
         }
     }
     let _ = window.close();
+}
+
+/// 页面上报本窗口有没有未保存的修改：有的话关窗时先拦下询问（F3-04）
+#[tauri::command]
+pub fn set_dirty<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, dirty: bool) {
+    if let Some(w) = core(&app).lock().win_mut(window.label()) {
+        w.dirty = dirty;
+        if dirty {
+            w.close_ok = false;
+        }
+    }
+}
+
+/// 保存文档（F3-04、F3-06）：按指定编码写出；不是强制覆盖时先检查磁盘上的文件是否已被外部修改。
+/// 保存成功后通知其他窗口：没有未保存修改的同一文件重新读取
+#[tauri::command]
+pub async fn save_doc<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, req: crate::docs::SaveReq) -> Result<crate::docs::SaveRes, String> {
+    let path = req.path.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || crate::docs::save_doc(&req)).await.map_err(|e| e.to_string())??;
+    if res.status == "saved" {
+        if let Some(dir) = Path::new(&path).parent() {
+            let _ = app.asset_protocol_scope().allow_directory(dir, true);
+        }
+        crate::log_info!("已保存 {path}（{}，{} 字节）", res.encoding, res.size);
+        wm::broadcast(&app, wm::EV_DOC_SAVED, json!({ "path": path, "hash": res.hash }), Some(window.label()));
+    }
+    Ok(res)
+}
+
+/// 另存为：选择保存位置，返回路径；取消时返回 None
+#[tauri::command]
+pub async fn save_dialog<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, path: String) -> Option<String> {
+    let p = Path::new(&path);
+    let ext = p.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "md".into());
+    let mut d = app.dialog().file().set_parent(&window).set_title("另存为");
+    if let Some(dir) = p.parent().filter(|d| d.is_dir()) {
+        d = d.set_directory(dir);
+    }
+    if let Some(name) = p.file_name() {
+        d = d.set_file_name(name.to_string_lossy());
+    }
+    d = d.add_filter(format!("{} 文件", ext.to_uppercase()), &[ext.as_str()]).add_filter("所有文件", &["*"]);
+    d.blocking_save_file().and_then(|f| f.into_path().ok()).map(|p| path_string(&p))
+}
+
+#[tauri::command]
+pub async fn backup_write<R: Runtime>(app: AppHandle<R>, backup: crate::backup::Backup) -> Result<(), String> {
+    let dir = core(&app).paths.backup_dir();
+    tauri::async_runtime::spawn_blocking(move || crate::backup::write(&dir, &backup)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn backup_remove<R: Runtime>(app: AppHandle<R>, id: String) {
+    crate::backup::remove(&core(&app).paths.backup_dir(), &id);
+}
+
+/// 给标签找可以恢复的未保存内容（F3-05）；from：标签从别的窗口拖来时原标签的 id
+#[tauri::command]
+pub async fn backup_find<R: Runtime>(app: AppHandle<R>, id: String, path: String, from: Option<String>) -> Option<crate::backup::Backup> {
+    let c = core(&app);
+    let live = c.lock().live_tab_ids();
+    let dir = c.paths.backup_dir();
+    tauri::async_runtime::spawn_blocking(move || crate::backup::find(&dir, &id, &path, from.as_deref(), &live)).await.ok().flatten()
+}
+
+#[tauri::command]
+pub fn get_settings<R: Runtime>(app: AppHandle<R>) -> Value {
+    core(&app).settings.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// 修改设置：patch 深度合并进现有设置，写盘，通知所有窗口
+#[tauri::command]
+pub fn set_settings<R: Runtime>(app: AppHandle<R>, patch: Value) -> Result<Value, String> {
+    let c = core(&app);
+    let v = {
+        let mut s = c.settings.lock().unwrap_or_else(|e| e.into_inner());
+        crate::settings::merge(&mut s, &patch);
+        crate::settings::sanitize(&mut s);
+        s.clone()
+    };
+    let j = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
+    crate::util::write_atomic(&c.paths.settings_file(), &j).map_err(|e| format!("保存设置失败：{e}"))?;
+    wm::broadcast(&app, wm::EV_SETTINGS, v.clone(), None);
+    Ok(v)
 }
 
 #[tauri::command]
@@ -358,7 +448,7 @@ pub fn debug_state<R: Runtime>(app: AppHandle<R>) -> Value {
         "focus": st.focus,
         "windows": st.windows.iter().map(|w| json!({
             "label": w.label, "tabs": w.tabs, "active": w.active, "workspace": w.workspace,
-            "ready": w.ready, "shown": w.shown, "bounds": w.bounds, "maximized": w.maximized, "side": w.side,
+            "ready": w.ready, "shown": w.shown, "bounds": w.bounds, "maximized": w.maximized, "side": w.side, "dirty": w.dirty,
         })).collect::<Vec<_>>(),
         "closed": st.closed.len(),
         "files": st.files.len(),
