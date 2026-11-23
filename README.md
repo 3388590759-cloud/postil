@@ -4,7 +4,7 @@
 
 Postil 是一个跨平台的 Markdown 阅读器，带源码编辑、分屏预览和页边批注；批注可以一键交给 Claude Code、Codex 等 AI 工具修改。基于 Tauri 2（Rust + 系统 WebView），完全离线，不收集任何数据，GPL-3.0 开源。
 
-当前处于开发阶段，正朝 PRD 里的 0.5 内测版推进（当前版本号见 `VERSION`）。已完成 F1 应用框架：多窗口多标签、单实例、会话恢复、按文件记住模式和阅读位置、文件关联、命令行、拖放、状态栏。各模块进度见 [PRD §4.2 功能范围矩阵](docs/需求/Postil-PRD.md#42-功能范围矩阵)。
+当前处于开发阶段，正朝 PRD 里的 0.5 内测版推进（当前版本号见 `VERSION`）。已完成 F1 应用框架（多窗口多标签、单实例、会话恢复、按文件记住模式和阅读位置、文件关联、命令行、拖放、状态栏）和 F2 阅读视图（完整渲染、增量刷新、目录、页内查找、看大图、双击跳源码、大文档）。各模块进度见 [PRD §4.2 功能范围矩阵](docs/需求/Postil-PRD.md#42-功能范围矩阵)。
 
 ## 目录结构
 
@@ -24,7 +24,7 @@ Postil 是一个跨平台的 Markdown 阅读器，带源码编辑、分屏预览
 1. **准备**：Windows 10 1809+，已装 WebView2 Runtime（Windows 11 自带）；开发需要 Rust（stable，MSVC 工具链）和 Node.js 20+。
 2. **构建**：`node tools/build.mjs`，产物是 `host/target/release/postil.exe`。只改了前端也要重新构建，页面资源编译进 exe。`node tools/pack.mjs` 打便携版 zip 到 `release/`。
 3. **运行**：`postil.exe 报告.md`。应用已运行时再打开文件会交给已有窗口；`postil --help` 查看全部命令行参数。
-4. **验证**：`cd host && cargo test`（单元测试）；`python -X utf8 tests/e2e/test_f1.py`（端到端测试，需要 `pip install playwright`）。
+4. **验证**：`cd host && cargo test`（单元测试）；`python -X utf8 tests/e2e/test_f1.py`、`python -X utf8 tests/e2e/test_f2.py`（端到端测试，需要 `pip install playwright`）。
 
 ## 数据与隐私
 
