@@ -155,6 +155,16 @@ def read_top(page) -> float:
     return page.evaluate("() => document.querySelector('.doc.active .pane-read').scrollTop")
 
 
+def wait_editor(page):
+    """等当前标签的源码编辑器建好"""
+    return wait_for(lambda: page.evaluate("() => window.__postil.editor()"), what="源码编辑器")
+
+
+def src_line(page) -> str:
+    """源码编辑器里光标所在行的文字"""
+    return active_view(page, "v.editor.doc.lineAt(v.editor.view.state.selection.main.head).text")
+
+
 def in_view(page, selector: str, pane: str = ".pane-read") -> bool:
     return page.evaluate("""([sel, pane]) => {
       const e = document.querySelector('.doc.active ' + sel), p = document.querySelector('.doc.active ' + pane);
@@ -217,8 +227,8 @@ def t_toc(app: Postil, doc: str):
     assert page.evaluate("() => window.__postil.sidebar().shown") == 6
     # 源码模式下按行号高亮
     page.evaluate("() => window.__postil.setMode('source')")
+    wait_editor(page)
     page.evaluate("(l) => window.__postil.mgr.active().view.scrollToLine(l)", LINES["find_para"])
-    page.evaluate("() => window.__postil.mgr.active().view.src.dispatchEvent(new Event('scroll'))")
     wait_for(lambda: page.evaluate("() => window.__postil.sidebar().currentText") == "4 查找", what="源码模式高亮")
     page.evaluate("() => window.__postil.setMode('read')")
     # Ctrl+B 收起 / 显示，状态写进 localStorage
@@ -436,22 +446,22 @@ def lightbox_steps(app: Postil, page, doc: str):
 @case("双击跳源码：段落、多行段落按位置、代码块按行，光标放在行首；分屏时留在分屏；源码里单击移动光标")
 def t_dblclick(app: Postil, doc: str):
     page = next(iter(app.windows(1).values()))
-    v = lambda e: active_view(page, e)  # noqa: E731
     page.evaluate("() => window.__postil.setMode('read')")
     page.evaluate("(l) => window.__postil.mgr.active().view.scrollToLine(l - 2)", LINES["para_dbl"])
     page.dblclick(f".doc.active .content p[data-line='{LINES['para_dbl']}']")
-    a = wait_for(lambda: (lambda x: x if x["mode"] == "source" else None)(Postil.active(page)), what="切到源码")
-    assert a["srcCursor"] == LINES["para_dbl"], (a["srcCursor"], LINES["para_dbl"])
-    assert in_view(page, ".src-hl", ".pane-source"), "目标行不在视口内"
-    # 光标在这一行的行首
-    caret = a["srcCaret"]
-    hl_top = page.evaluate("() => parseFloat(document.querySelector('.doc.active .src-hl').style.top)")
-    assert caret and a["srcCol"] == 0 and abs(caret["top"] - hl_top) < 1, (caret, hl_top)
-    assert page.evaluate("() => document.querySelector('.doc.active .src-caret').classList.contains('blink')")
-    assert v("window.getSelection().toString()") == ""
+    a = wait_for(lambda: (lambda x: x if x["mode"] == "source" and x["editor"] and x["srcCursor"] == LINES["para_dbl"] else None)(Postil.active(page)), what="切到源码")
+    # 光标在这一行的行首，编辑器拿到焦点，这一行在视口上部并闪一下
+    assert a["srcCol"] == 0, a
+    ed = wait_editor(page)
+    assert ed["focus"], ed
+    assert in_view(page, ".cm-activeLine", ".pane-source .cm-scroller"), "目标行不在视口内"
+    pos = page.evaluate("""() => { const s = document.querySelector('.doc.active .cm-scroller').getBoundingClientRect();
+      const r = document.querySelector('.doc.active .cm-activeLine').getBoundingClientRect(); return (r.top - s.top) / s.height; }""")
+    assert 0.1 < pos < 0.5, pos
+    assert page.evaluate("() => !!document.querySelector('.doc.active .cm-line.cm-flash')")
+    assert active_view(page, "window.getSelection().toString()") == ""
     # 源码里标出的就是这一行
-    line_text = v("v.data.text.split('\\n')[v.srcCursor]")
-    assert line_text == "双击这一段跳到源码。", line_text
+    assert src_line(page) == "双击这一段跳到源码。", src_line(page)
     # 多行段落：点第三行的位置
     page.evaluate("() => window.__postil.setMode('read')")
     page.evaluate("(l) => window.__postil.mgr.active().view.scrollToLine(l)", LINES["para_multi"])
@@ -466,23 +476,18 @@ def t_dblclick(app: Postil, doc: str):
     page.mouse.dblclick(code["x"] + 30, code["y"] + code["height"] * (2.5 / 4))
     a = wait_for(lambda: (lambda x: x if x["srcCursor"] == LINES["fence"] + 3 else None)(Postil.active(page)), what="代码第 3 行")
     assert a["mode"] == "split", a
-    assert v("v.data.text.split('\\n')[v.srcCursor]") == "def third_line():"
+    assert src_line(page) == "def third_line():"
     # 在源码里单击 “def first():” 的第 5 个字符：光标移过去
     ln = LINES["fence"] + 1
-    pt = page.evaluate("""(l) => { const v = window.__postil.mgr.active().view; const tn = v.srcBox.querySelector('.code').firstChild;
-      const a = v.lineStarts()[l] + 4; const r = document.createRange(); r.setStart(tn, a); r.setEnd(tn, a + 1);
-      const b = r.getBoundingClientRect(); return { x: b.left + 1, y: b.top + b.height / 2 }; }""", ln)
+    pt = page.evaluate("""(l) => { const e = window.__postil.mgr.active().view.editor; const p = e.doc.line(l + 1).from + 4;
+      const c = e.view.coordsAtPos(p); return { x: c.left + 1, y: (c.top + c.bottom) / 2 }; }""", ln)
     page.mouse.click(pt["x"], pt["y"])
-    a = wait_for(lambda: (lambda x: x if x["srcCursor"] == ln else None)(Postil.active(page)), what="单击移动光标")
-    assert a["srcCol"] == 4 and abs(a["srcCaret"]["left"] - (pt["x"] - 1 - page.evaluate("() => document.querySelector('.doc.active .pane-source').getBoundingClientRect().left"))) < 2, a
-    # 从右向左的文字：“希伯来文：שלום…” 第 6 列在第一个希伯来字母之后，视觉上是这个字母的左边（不是下一个字母的左边）
+    a = wait_for(lambda: (lambda x: x if x["srcCursor"] == ln and x["srcCol"] == 4 else None)(Postil.active(page)), what="单击移动光标")
+    # 从右向左的文字：“希伯来文：שלום…” 第 6 列
     ln = LINES["rtl"]
     page.evaluate("(l) => window.__postil.mgr.active().view.revealSource(l, 6)", ln)
-    want = page.evaluate("""(l) => { const v = window.__postil.mgr.active().view; const tn = v.srcBox.querySelector('.code').firstChild;
-      const a = v.lineStarts()[l] + 5; const r = document.createRange(); r.setStart(tn, a); r.setEnd(tn, a + 1);
-      return r.getBoundingClientRect().left - v.src.getBoundingClientRect().left + v.src.scrollLeft; }""", ln)
     a = Postil.active(page)
-    assert a["srcCursor"] == ln and a["srcCol"] == 6 and abs(a["srcCaret"]["left"] - want) < 1.5, (a["srcCaret"], want)
+    assert a["srcCursor"] == ln and a["srcCol"] == 6, a
     page.evaluate("() => window.__postil.setMode('read')")
     return f"段落第 {LINES['para_dbl'] + 1} 行，代码块第 {LINES['fence'] + 4} 行"
 
@@ -622,7 +627,8 @@ def t_gate(app: Postil, doc: str):
     assert st[0] == "UTF-8" and "字" in st[3], st
     page.click(".doc.active .doc-gate [data-act='source']")
     wait_for(lambda: Postil.active(page)["mode"] == "source", what="只看源码")
-    assert page.evaluate("() => { const v = window.__postil.mgr.active().view; return v.srcBox.querySelector('.code').textContent.length === v.data.text.length; }")
+    wait_editor(page)
+    assert page.evaluate(r"() => { const v = window.__postil.mgr.active().view; return v.editor.text() === v.data.text.replace(/\r\n?/g, '\n'); }")
     page.evaluate("() => window.__postil.setMode('read')")
     t0 = time.perf_counter()
     page.click(".doc.active .doc-gate [data-act='render']")
@@ -786,7 +792,8 @@ def t_sidebar_window(app: Postil, doc: str):
     # 收尾：关掉文件夹窗口，只留一个
     for p in wins.values():
         if is_ws(p.evaluate("() => window.__postil.mgr.workspace")):
-            p.evaluate("() => window.__TAURI__.core.invoke('close_window', { merged: false })")
+            # 窗口可能在命令返回前就销毁，不等 invoke 的结果
+            p.evaluate("() => { setTimeout(() => window.__TAURI__.core.invoke('close_window', { merged: false }), 0); }")
     app.windows(1, timeout=10)
     return f"文档窗口收起，文件夹窗口宽 {w1}px 打开"
 
