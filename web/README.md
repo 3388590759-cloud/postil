@@ -14,11 +14,14 @@
 | 文件 | 职责 |
 |---|---|
 | `ui/index.html` | 页面骨架 |
-| `ui/src/main.js` | 入口：启动流程、快捷键、菜单、状态栏、来自 Rust 的事件、测试入口 `window.__postil` |
+| `ui/src/main.js` | 入口：启动流程、快捷键、菜单、右键菜单、状态栏、来自 Rust 的事件、测试入口 `window.__postil` |
 | `ui/src/tabs.js` | 标签管理：增删、切换、查重、关闭与重新打开、拖动排序、拖出成新窗口 / 合并 |
-| `ui/src/docview.js` | 文档视图：读取、渲染、三种模式、阅读位置、缩放、字数统计、链接处理 |
+| `ui/src/docview.js` | 文档视图：读取、首次渲染与增量渲染（morphdom）、三种模式、阅读位置与前进后退、缩放、字数统计、链接、双击跳源码、图表懒渲染、大文档提示 |
+| `ui/src/sidebar.js` | 左侧栏：目录（当前章节高亮、折叠）、开关与宽度 |
+| `ui/src/find.js` | 页内查找：大小写、正则，用 CSS Custom Highlight API 标出匹配，不改动文档 DOM |
+| `ui/src/lightbox.js` | 看大图：图片和 Mermaid 图的缩放、拖动 |
 | `ui/src/startpage.js` | 起始页：打开文件、最近打开、工作区文件 |
-| `ui/src/render.js`、`mermaid.js`、`linemap.js` | 从 MdReader 0.2 迁移的渲染核心：Markdown → 安全 HTML、Mermaid、源码行号与页面位置映射 |
+| `ui/src/render.js`、`mermaid.js`、`linemap.js` | 从 MdReader 0.2 迁移的渲染核心：Markdown → 安全 HTML（块带源码起止行号）、Mermaid（按需加载、缓存）、源码行号与页面位置映射（位置缓存 + 二分查找） |
 | `ui/src/ipc.js`、`menu.js`、`util.js` | 与 Rust 通信、弹出菜单、小工具 |
 | `ui/themes/` | `base.css` 正文排版、`report.css` 0.5 默认主题、`app.css` 应用外壳 |
 | `vendor-src/entry.mjs` | 第三方库打包入口 |

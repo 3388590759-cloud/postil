@@ -12,6 +12,9 @@
 </head>
 <body>
 <header id="tabbar">
+  <button id="side-btn" class="icon-btn" type="button" title="侧栏 (Ctrl+B)" aria-label="侧栏">
+    <svg viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M9 4.5v15"/></svg>
+  </button>
   <div id="tabs" role="tablist" aria-label="标签"></div>
   <button id="tab-new" class="icon-btn" type="button" title="新建标签 (Ctrl+N)" aria-label="新建标签">
     <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
@@ -27,7 +30,20 @@
   </button>
 </header>
 
-<main id="views"></main>
+<div id="main">
+  <aside id="sidebar" aria-label="侧栏"></aside>
+  <main id="views">
+    <div id="findbar" role="search" hidden>
+      <input id="find-input" type="text" placeholder="查找" spellcheck="false" autocomplete="off" aria-label="查找">
+      <span id="find-count" aria-live="polite"></span>
+      <button id="find-case" class="fb-toggle" type="button" title="区分大小写 (Alt+C)" aria-pressed="false">Aa</button>
+      <button id="find-regex" class="fb-toggle" type="button" title="正则表达式 (Alt+R)" aria-pressed="false">.*</button>
+      <button id="find-prev" class="icon-btn" type="button" title="上一个 (Shift+F3)" aria-label="上一个"><svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></button>
+      <button id="find-next" class="icon-btn" type="button" title="下一个 (F3)" aria-label="下一个"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
+      <button id="find-close" class="icon-btn" type="button" title="关闭 (Esc)" aria-label="关闭"><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg></button>
+    </div>
+  </main>
+</div>
 
 <footer id="statusbar">
   <button id="sb-enc" class="sb-item" type="button" title="编码：点击以其他编码重新打开"></button>
@@ -42,6 +58,7 @@
 <div id="tab-ghost" hidden></div>
 <div id="drop-overlay" hidden><div>松开以打开<small>文件在新标签中打开，文件夹设为工作区</small></div></div>
 <div id="toast" role="status"></div>
+<div id="linktip" aria-hidden="true"></div>
 
 <script src="vendor/postil-vendor.js"></script>
 <script type="module" src="src/main.js"></script>

@@ -91,6 +91,7 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::set_title,
             commands::recent_files,
             commands::open_external,
+            commands::open_uri,
             commands::open_local,
             commands::reveal_path,
             commands::file_types,

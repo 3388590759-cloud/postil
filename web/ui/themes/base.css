@@ -66,7 +66,7 @@ button { font: inherit; }
 .content li::marker { color: var(--muted); }
 .content strong { color: var(--strong); font-weight: 700; }
 .content em { font-style: italic; }
-.content del { color: var(--muted); }
+.content del, .content s { color: var(--muted); }
 .content a { color: var(--link); text-decoration: none; border-bottom: 1px solid transparent; cursor: pointer; }
 .content a:hover { border-bottom-color: currentColor; }
 .content hr { border: 0; height: 1px; background: var(--border); margin-block: 2.2em; }

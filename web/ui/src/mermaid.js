@@ -102,10 +102,15 @@ async function renderOne(block, key, getMm) {
   block.dataset.rendered = key;
 }
 
-/** 渲染根节点下所有未渲染（或主题已变化）的 Mermaid 块；返回全部完成的 Promise */
+/** 渲染根节点下所有未渲染（或主题已变化）的 Mermaid 块；返回全部完成的 Promise（导出等需要整篇图表时用） */
 export function renderMermaid(root, theme, scheme) {
+  return renderMermaidBlocks(root.querySelectorAll('.mermaid-block'), theme, scheme);
+}
+
+/** 渲染指定的 Mermaid 块（阅读视图按进入视口的顺序懒渲染，F2-14） */
+export function renderMermaidBlocks(list, theme, scheme) {
   const key = theme + '|' + scheme;
-  const blocks = Array.from(root.querySelectorAll('.mermaid-block')).filter((b) => b.dataset.rendered !== key);
+  const blocks = Array.from(list).filter((b) => b.isConnected && b.dataset.rendered !== key);
   if (!blocks.length) return chain;
   // 先用缓存同步填充，避免布局跳动
   const pending = [];

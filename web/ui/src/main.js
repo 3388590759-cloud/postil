@@ -4,6 +4,9 @@ import { $, basename, toast, fmtInt } from './util.js';
 import { TabManager } from './tabs.js';
 import { appearance } from './docview.js';
 import { showMenu, closeMenu } from './menu.js';
+import { Sidebar } from './sidebar.js';
+import { FindBar } from './find.js';
+import { lightboxKey, lightboxOpen, lightboxState, closeLightbox } from './lightbox.js';
 import { VERSION } from './version.js';
 
 const MODE_NAMES = { read: '阅读', source: '源码', split: '分屏' };
@@ -24,13 +27,16 @@ darkMq.addEventListener('change', () => {
   for (const t of mgr.tabs) if (t.view && t.view.data) t.view.rerenderDiagrams();
 });
 
-// ---------- 标签与状态栏 ----------
+// ---------- 标签、侧栏、查找、状态栏 ----------
 const mgr = new TabManager({
   tabsEl: $('#tabs'),
   viewsEl: $('#views'),
-  onActive: (t) => updateChrome(t),
+  onActive: (t) => { updateChrome(t); sidebar.setView(t && t.view); find.retarget(); },
   onCommand: (name) => runCommand(name),
+  onRendered: () => { sidebar.refresh(); find.retarget(); },
 });
+const sidebar = new Sidebar($('#sidebar'), { onLayout: () => updateChrome(mgr.active()) });
+const find = new FindBar(() => activeView());
 
 let lastTitle = '';
 function updateChrome(t) {
@@ -42,6 +48,7 @@ function updateChrome(t) {
   if (tab && tab.path) title = `${basename(tab.path)} - Postil`;
   else if (mgr.workspace) title = `${basename(mgr.workspace)} - Postil`;
   if (title !== lastTitle) { lastTitle = title; document.title = title; invoke('set_title', { title }).catch(() => {}); }
+  $('#side-btn').classList.toggle('on', sidebar.open);
   // 模式按钮
   const mode = tab && tab.path ? tab.mode : null;
   for (const b of document.querySelectorAll('#modes button')) {
@@ -116,6 +123,8 @@ function runCommand(name) {
     case 'reopen': return reopenClosed();
     case 'fileTypes': return fileTypesMenu();
     case 'about': return toast(`Postil ${VERSION} · 数据目录：${init ? init.dataDir : ''}${init && init.portable ? '（便携模式）' : ''}`, { ms: 6000 });
+    case 'find': return activeView() && activeView().data ? find.open() : null;
+    case 'sidebar': return sidebar.toggle();
     default: return null;
   }
 }
@@ -127,6 +136,9 @@ function mainMenu() {
     { label: '新建标签', kbd: 'Ctrl+N', action: () => runCommand('newTab') },
     { label: '新建窗口', kbd: 'Ctrl+Shift+N', action: () => runCommand('newWindow') },
     { label: '重新打开关闭的标签', kbd: 'Ctrl+Shift+T', action: () => runCommand('reopen') },
+    { sep: true },
+    { label: '查找…', kbd: 'Ctrl+F', disabled: !(activeView() && activeView().data), action: () => runCommand('find') },
+    { label: sidebar.open ? '收起侧栏' : '显示侧栏', kbd: 'Ctrl+B', action: () => runCommand('sidebar') },
     { sep: true },
     { label: '设为默认打开方式…', action: () => runCommand('fileTypes') },
     { sep: true },
@@ -160,19 +172,41 @@ function eolMenu() {
 }
 
 // ---------- 快捷键 ----------
+/** Ctrl+B：阅读模式下开关侧栏；源码编辑器里留给“加粗”（F3，PRD §9.3） */
+function sidebarKey() {
+  const v = activeView();
+  const inSource = document.activeElement && document.activeElement.closest && document.activeElement.closest('.pane-source');
+  if (v && (v.tab.mode === 'source' || inSource)) return;
+  sidebar.toggle();
+}
+
 window.addEventListener('keydown', (e) => {
   const ctrl = e.ctrlKey || e.metaKey;
   const code = e.code;
-  // 屏蔽会让页面跳走或丢状态的浏览器默认快捷键
-  if (e.key === 'F5' || e.key === 'BrowserBack' || e.key === 'BrowserForward' ||
-      (ctrl && ['KeyR', 'KeyS', 'KeyU', 'KeyF', 'KeyG', 'KeyJ', 'KeyH', 'KeyL', 'KeyD'].includes(code)) ||
+  // 屏蔽会让页面跳走或丢状态的浏览器默认快捷键（含浏览器自带的查找 F3、Ctrl+G）
+  if (e.key === 'F5' || e.key === 'F3' || e.key === 'BrowserBack' || e.key === 'BrowserForward' ||
+      (ctrl && ['KeyR', 'KeyS', 'KeyU', 'KeyF', 'KeyG', 'KeyJ', 'KeyH', 'KeyL', 'KeyD', 'KeyB'].includes(code)) ||
       (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight'))) {
     e.preventDefault();
   }
+  // 看大图时按键先给灯箱
+  if (lightboxOpen()) {
+    if (lightboxKey(e)) { e.preventDefault(); e.stopPropagation(); return; }
+    if (!ctrl) return;
+  }
+  if (e.key === 'F3') { find.step(e.shiftKey ? -1 : 1); e.stopPropagation(); return; }
+  if (e.altKey && !ctrl && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+    const v = activeView();
+    if (v) { if (e.key === 'ArrowLeft') v.goBack(); else v.goForward(); }
+    return;
+  }
+  if (e.key === 'Escape' && find.isOpen()) { find.close(); return; }
   if (!ctrl) return;
   const shift = e.shiftKey;
   let handled = true;
-  if (code === 'KeyO') runCommand(shift ? 'openFolder' : 'open');
+  if (code === 'KeyF' && !shift) runCommand('find');
+  else if (code === 'KeyB' && !shift) sidebarKey();
+  else if (code === 'KeyO') runCommand(shift ? 'openFolder' : 'open');
   else if (code === 'KeyN') runCommand(shift ? 'newWindow' : 'newTab');
   else if (code === 'KeyW' || e.key === 'F4') runCommand('closeTab');
   else if (code === 'KeyT' && shift) runCommand('reopen');
@@ -193,17 +227,42 @@ $('#views').addEventListener('wheel', (e) => {
   zoomBy(e.deltaY < 0 ? 0.1 : -0.1);
 }, { passive: false });
 
-// 自己的右键菜单：只保留复制
+// 鼠标侧键：站内跳转的后退 / 前进
+window.addEventListener('mouseup', (e) => {
+  if (e.button !== 3 && e.button !== 4) return;
+  e.preventDefault();
+  const v = activeView();
+  if (v) { if (e.button === 3) v.goBack(); else v.goForward(); }
+});
+
+// 窗口宽度变化：重新判断宽表格要不要横向滚动
+let resizeTimer = 0;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => { const v = activeView(); if (v && v.data) v.markTables(); }, 150);
+});
+
+// 自己的右键菜单：复制；在阅读视图的块上可以跳到源码对应行
 window.addEventListener('contextmenu', (e) => {
   if (e.target.closest('input, textarea')) return;
   e.preventDefault();
   const sel = String(window.getSelection() || '');
-  if (!sel) return;
-  showMenu([{ label: '复制', kbd: 'Ctrl+C', action: () => navigator.clipboard.writeText(sel) }], { x: e.clientX, y: e.clientY });
+  const items = [];
+  if (sel) items.push({ label: '复制', kbd: 'Ctrl+C', action: () => navigator.clipboard.writeText(sel) });
+  const v = activeView();
+  const blk = v && v.data && !v.gated && v.content.contains(e.target) && e.target.closest('[data-line]');
+  if (blk) {
+    const line = v.lineAt(blk, e.clientY);
+    items.push({ label: `在源码中查看（第 ${line + 1} 行）`, note: '双击', action: () => v.revealSource(line) });
+  }
+  if (v && v.data) items.push({ label: '查找…', kbd: 'Ctrl+F', action: () => runCommand('find') });
+  if (!items.length) return;
+  showMenu(items, { x: e.clientX, y: e.clientY });
 });
 
 // ---------- 界面按钮 ----------
 $('#tab-new').addEventListener('click', () => runCommand('newTab'));
+$('#side-btn').addEventListener('click', () => runCommand('sidebar'));
 $('#menu-btn').addEventListener('click', mainMenu);
 for (const b of document.querySelectorAll('#modes button')) b.addEventListener('click', () => setMode(b.dataset.mode));
 $('#sb-mode').addEventListener('click', () => { const v = activeView(); if (v) setMode(v.tab.mode === 'read' ? 'source' : 'read'); });
@@ -258,8 +317,16 @@ window.__postil = {
       eol: v && v.data ? v.data.eol : null, lossy: v && v.data ? v.data.lossy : null, kind: v && v.data ? v.data.kind : null,
       stats: v ? v.stats : null, loadMs: v ? v.loadMs : null, loadedAt: v ? v.loadedAt : null,
       h1: v ? (v.content.querySelector('h1')?.textContent || null) : null,
+      renderMs: v ? v.renderMs : null, renderSeq: v ? v.renderSeq : null, gated: v ? v.gated : null,
+      srcCursor: v ? v.srcCursor : null, size: v && v.data ? v.data.size : null,
     };
   },
+  sidebar: () => sidebar.state(),
+  toggleSidebar: (open) => sidebar.toggle(open),
+  find: () => find.state(),
+  findBar: find,
+  lightbox: () => lightboxState(),
+  closeLightbox,
   status: () => Array.from(document.querySelectorAll('#statusbar .sb-item')).map((x) => x.textContent).filter(Boolean),
   detach: (id, x, y) => mgr.detach(mgr.tabs.find((t) => t.id === id), [x, y]),
   move: (id, to) => mgr.move(id, to),

@@ -134,11 +134,19 @@ function calloutRule(state) {
   }
 }
 
+// 块级元素带源码行号：data-line 起始行，data-line-end 结束行（不含）。
+// 用于阅读位置、双击跳源码（F2-02）、目录在源码模式下的定位
 function lineAttrs(state) {
   for (const t of state.tokens) {
-    if (t.map && t.block && t.nesting >= 0 && t.type !== 'inline') t.attrSet('data-line', String(t.map[0]));
+    if (t.map && t.block && t.nesting >= 0 && t.type !== 'inline') {
+      t.attrSet('data-line', String(t.map[0]));
+      if (t.map[1] > t.map[0] + 1) t.attrSet('data-line-end', String(t.map[1]));
+    }
   }
 }
+
+// 超过这个长度的代码块不做语法高亮（整篇几 MB 的 JSON、日志也是一个代码块，高亮会卡住页面）
+const HIGHLIGHT_MAX = 300000;
 
 function renderKatexBlock(tex) {
   try {
@@ -148,7 +156,7 @@ function renderKatexBlock(tex) {
   }
 }
 
-function fenceRenderer(tokens, idx) {
+function fenceRenderer(tokens, idx, options, env) {
   const t = tokens[idx];
   const info = (t.info || '').trim();
   const lang = (info.split(/\s+/)[0] || '').toLowerCase();
@@ -157,14 +165,19 @@ function fenceRenderer(tokens, idx) {
   const end = t.map ? t.map[1] : line + 1;
   let code = t.content;
   if (lang === 'mermaid') {
-    return `<div class="mermaid-block" data-line="${line}" data-hash="${hash(code)}"><pre class="mermaid-src">${esc(code)}</pre><div class="mermaid-svg"></div></div>\n`;
+    // data-key：增量渲染时按“源码哈希 + 第几次出现”配对，前面插入新图时后面画好的图不用重画
+    const h = hash(code);
+    const seen = env.postilMm || (env.postilMm = new Map());
+    const k = seen.get(h) || 0;
+    seen.set(h, k + 1);
+    return `<div class="mermaid-block" data-line="${line}" data-line-end="${end}" data-hash="${h}" data-key="mm-${h}-${k}"><pre class="mermaid-src">${esc(code)}</pre><div class="mermaid-svg"></div></div>\n`;
   }
   if (lang === 'math' || lang === 'katex' || (lang === 'tex' && /\\\w/.test(code))) {
-    return `<div class="math-block" data-line="${line}">${renderKatexBlock(code)}</div>\n`;
+    return `<div class="math-block" data-line="${line}" data-line-end="${end}">${renderKatexBlock(code)}</div>\n`;
   }
   if (code.endsWith('\n')) code = code.slice(0, -1);
   let html;
-  if (lang && lang !== 'plaintext' && hljs.getLanguage(lang)) {
+  if (lang && lang !== 'plaintext' && code.length <= HIGHLIGHT_MAX && hljs.getLanguage(lang)) {
     try { html = hljs.highlight(code, { language: lang, ignoreIllegals: true }).value; } catch { html = esc(code); }
   } else {
     html = esc(code);
@@ -195,7 +208,8 @@ function createMd() {
   r.fence = fenceRenderer;
   r.math_block = (tokens, idx) => {
     const t = tokens[idx];
-    return `<div class="math-block" data-line="${t.map ? t.map[0] : 0}">${renderKatexBlock(t.content)}</div>\n`;
+    const [a, b] = t.map || [0, 1];
+    return `<div class="math-block" data-line="${a}" data-line-end="${b}">${renderKatexBlock(t.content)}</div>\n`;
   };
   r.table_open = (tokens, idx, o, env, self) => '<div class="table-wrap">' + self.renderToken(tokens, idx, o);
   r.table_close = (tokens, idx, o, env, self) => self.renderToken(tokens, idx, o) + '</div>\n';
@@ -227,23 +241,32 @@ const PURIFY = {
   ADD_ATTR: ['aria-hidden', 'encoding', 'loading', 'open'],
   FORBID_TAGS: ['style', 'form', 'iframe', 'object', 'embed', 'base', 'meta', 'link', 'frame', 'frameset', 'script'],
   ALLOW_DATA_ATTR: true,
+  // 链接保留 file: 和自定义协议（vscode:、obsidian: 等），只去掉脚本类。页面不会真的跳过去：
+  // 点击一律由 docview.js 拦截，自定义协议要用户确认、危险协议直接拒绝（Rust 的 open_uri），顶层导航也被 Rust 拦截。
+  // 图片的 data: 由 DOMPurify 单独放行，其他协议的图片被 CSP 挡住
+  ALLOWED_URI_REGEXP: /^(?!(?:javascript|vbscript|data|blob):)/i,
 };
+
+const PURIFY_FRAGMENT = { ...PURIFY, RETURN_DOM_FRAGMENT: true };
 
 let md = null;
 
-export function renderMarkdown(text, baseDir) {
+/** @param fragment true 时返回 DocumentFragment（直接插入或拿去做增量比对，省一次 HTML 解析） */
+export function renderMarkdown(text, baseDir, fragment = false) {
   if (!md) md = createMd();
   sanitizeBase = baseDir || '';
   const raw = md.render(String(text || ''), {});
-  return DOMPurify.sanitize(raw, PURIFY);
+  return DOMPurify.sanitize(raw, fragment ? PURIFY_FRAGMENT : PURIFY);
 }
 
 /** 非 Markdown 文件：整篇当作一个代码块或 Mermaid 图来显示（F10 的专用视图做好之前的兜底） */
-export function renderDocument(text, { kind, lang, baseDir }) {
-  if (kind === 'markdown') return renderMarkdown(text, baseDir);
+export function renderDocument(text, { kind, lang, baseDir, fragment = false }) {
+  if (kind === 'markdown') return renderMarkdown(text, baseDir, fragment);
   const body = String(text || '').replace(/\r\n?/g, '\n');
-  const longest = Math.max(2, ...Array.from(body.matchAll(/`{3,}/g), (m) => m[0].length));
+  // 不用 Math.max(...数组)：几 MB 的日志里反引号多时会超出参数个数上限
+  let longest = 2;
+  for (const m of body.matchAll(/`{3,}/g)) if (m[0].length > longest) longest = m[0].length;
   const fence = '`'.repeat(longest + 1);
   const info = kind === 'mermaid' ? 'mermaid' : (lang || 'text');
-  return renderMarkdown(`${fence}${info}\n${body}\n${fence}\n`, baseDir);
+  return renderMarkdown(`${fence}${info}\n${body}\n${fence}\n`, baseDir, fragment);
 }

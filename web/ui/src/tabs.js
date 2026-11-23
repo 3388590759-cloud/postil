@@ -11,11 +11,12 @@ const newId = () => 't' + Date.now().toString(36) + (++seq).toString(36);
 const key = (p) => String(p || '').replace(/\//g, '\\').toLowerCase();
 
 export class TabManager {
-  constructor({ tabsEl, viewsEl, onActive, onCommand }) {
+  constructor({ tabsEl, viewsEl, onActive, onCommand, onRendered }) {
     this.tabsEl = tabsEl;
     this.viewsEl = viewsEl;
     this.onActive = onActive;
     this.onCommand = onCommand;
+    this.onRendered = onRendered || (() => {});
     this.tabs = [];
     this.activeId = null;
     this.workspace = null;
@@ -26,6 +27,7 @@ export class TabManager {
       changed: (view, structural) => this.changed(structural),
       status: (view) => { if (view.tab.id === this.activeId) this.onActive(this.active()); },
       openDoc: (path, anchor) => this.openDoc(path, anchor),
+      rendered: (view) => { if (view.tab.id === this.activeId) this.onRendered(view); },
     };
     /** 跨文档链接首次打开目标文件时要定位的锚点：{ key, anchor }，目标标签加入时取走 */
     this.pendingAnchor = null;

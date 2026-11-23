@@ -1,0 +1,324 @@
+// 左侧栏（F2-03 目录）：跟随当前标签显示文档大纲，滚动时高亮当前章节，可以按章节折叠，侧栏本身可以收起。
+// F9 会在顶部加入文件夹树、批注列表、最近文件等面板。侧栏开关和宽度目前对所有窗口一起记住（F9-04 改成按窗口）
+import { el, textWalker } from './util.js';
+
+const KEY = 'postil.sidebar';
+const MIN_W = 160, MAX_W = 520, DEF_W = 248;
+const HEADINGS = ':scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6';
+const TEXT_SKIP = '.katex-mathml, .footnote-ref';
+const clampW = (w) => Math.round(Math.max(MIN_W, Math.min(MAX_W, Number(w) || DEF_W)));
+
+const ICON = {
+  expand: '<svg viewBox="0 0 24 24"><path d="M7 9l5-5 5 5M7 15l5 5 5-5"/></svg>',
+  collapse: '<svg viewBox="0 0 24 24"><path d="M7 4l5 5 5-5M7 20l5-5 5 5"/></svg>',
+  close: '<svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg>',
+};
+
+function loadPrefs() {
+  try { return JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch { return {}; }
+}
+
+function headingText(h) {
+  const parts = [];
+  const w = textWalker(h, TEXT_SKIP);
+  for (let n = w.nextNode(); n; n = w.nextNode()) parts.push(n.data);
+  return parts.join('').replace(/\s+/g, ' ').trim();
+}
+
+export class Sidebar {
+  constructor(root, { onLayout } = {}) {
+    this.el = root;
+    this.onLayout = onLayout || (() => {});
+    const p = loadPrefs();
+    this.open = typeof p.open === 'boolean' ? p.open : window.innerWidth >= 900;
+    this.width = clampW(p.width);
+
+    const head = el('div', 'side-head');
+    head.append(el('span', 'side-title', { text: '目录' }), el('span', 'side-fill'));
+    for (const [act, title] of [['expand', '全部展开'], ['collapse', '全部折叠'], ['close', '收起侧栏 (Ctrl+B)']]) {
+      const b = el('button', 'icon-btn', { type: 'button', title, 'aria-label': title, 'data-act': act });
+      b.innerHTML = ICON[act];
+      b.addEventListener('click', () => this.command(act));
+      head.append(b);
+    }
+    this.toc = el('div', 'toc', { role: 'tree', 'aria-label': '文档目录' });
+    this.toc.addEventListener('click', (e) => this.onClick(e));
+    const grip = el('div', 'side-resizer', { title: '拖动调整宽度' });
+    grip.addEventListener('pointerdown', (e) => this.resize(e));
+    this.el.append(head, this.toc, grip);
+
+    this.view = null;
+    /** [{ el, level, depth, text, line, key, parent, kids }] */
+    this.items = [];
+    this.rows = new Map();
+    this.tops = [];
+    this.epoch = -1;
+    this.seq = -1;
+    this.cur = -1;
+    /** 点了目录项之后固定高亮它，直到用户自己滚动（最后几节滚不到顶部时也能高亮） */
+    this.pin = null;
+    this.raf = 0;
+    this.onScroll = () => this.schedule();
+    this.onUser = () => { if (this.pin != null) { this.pin = null; this.schedule(); } };
+    this.apply();
+  }
+
+  // ---------- 开关与宽度 ----------
+  apply() {
+    this.el.hidden = !this.open;
+    document.documentElement.style.setProperty('--side-w', this.width + 'px');
+  }
+
+  save() {
+    try { localStorage.setItem(KEY, JSON.stringify({ open: this.open, width: this.width })); } catch { /* 忽略 */ }
+  }
+
+  toggle(force) {
+    const open = typeof force === 'boolean' ? force : !this.open;
+    if (open === this.open) return;
+    this.open = open;
+    this.apply();
+    this.save();
+    if (open) this.refresh();
+    this.onLayout();
+  }
+
+  resize(e) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const grip = e.currentTarget;
+    const left = this.el.getBoundingClientRect().left;
+    try { grip.setPointerCapture(e.pointerId); } catch { /* 已释放 */ }
+    document.body.classList.add('side-resizing');
+    const move = (ev) => {
+      this.width = clampW(ev.clientX - left);
+      this.apply();
+    };
+    const up = () => {
+      grip.removeEventListener('pointermove', move);
+      grip.removeEventListener('pointerup', up);
+      grip.removeEventListener('pointercancel', up);
+      document.body.classList.remove('side-resizing');
+      this.save();
+      this.onLayout();
+    };
+    grip.addEventListener('pointermove', move);
+    grip.addEventListener('pointerup', up);
+    grip.addEventListener('pointercancel', up);
+  }
+
+  command(act) {
+    if (act === 'close') { this.toggle(false); return; }
+    const v = this.view;
+    if (!v) return;
+    const folded = this.folded();
+    folded.clear();
+    if (act === 'collapse') for (const it of this.items) if (it.kids) folded.add(it.key);
+    this.renderList();
+  }
+
+  // ---------- 跟随当前标签 ----------
+  setView(view) {
+    view = view || null;
+    if (view !== this.view) {
+      this.detach();
+      this.view = view;
+      this.pin = null;
+      this.seq = -1;
+      if (view) {
+        for (const p of [view.read, view.src]) {
+          p.addEventListener('scroll', this.onScroll, { passive: true });
+          for (const ev of ['wheel', 'pointerdown', 'keydown']) p.addEventListener(ev, this.onUser, { passive: true });
+        }
+      }
+    }
+    this.refresh();
+  }
+
+  detach() {
+    const v = this.view;
+    if (!v) return;
+    for (const p of [v.read, v.src]) {
+      p.removeEventListener('scroll', this.onScroll);
+      for (const ev of ['wheel', 'pointerdown', 'keydown']) p.removeEventListener(ev, this.onUser);
+    }
+  }
+
+  /** 文档内容变化（首次渲染、增量渲染）或切换了标签、模式之后调用 */
+  refresh() {
+    if (!this.open) return;
+    const v = this.view;
+    const seq = v ? v.renderSeq : -1;
+    if (seq !== this.seq || !v) {
+      this.seq = seq;
+      this.collect();
+      this.renderList();
+    }
+    this.updateCurrent();
+  }
+
+  folded() {
+    const v = this.view;
+    if (!v) return new Set();
+    if (!v.tocFolded) v.tocFolded = new Set();
+    return v.tocFolded;
+  }
+
+  collect() {
+    const v = this.view;
+    this.items = [];
+    this.epoch = -1;
+    this.cur = -1;
+    if (!v || !v.data || v.gated) return;
+    const hs = v.content.querySelectorAll(HEADINGS);
+    let min = 6;
+    for (const h of hs) min = Math.min(min, Number(h.tagName[1]));
+    const stack = [];
+    hs.forEach((h, i) => {
+      const level = Number(h.tagName[1]);
+      while (stack.length && this.items[stack[stack.length - 1]].level >= level) stack.pop();
+      const parent = stack.length ? stack[stack.length - 1] : -1;
+      if (parent >= 0) this.items[parent].kids = true;
+      const line = Number(h.getAttribute('data-line'));
+      this.items.push({
+        el: h, level, depth: Math.min(stack.length, level - min), text: headingText(h) || '（无标题文字）',
+        line: Number.isFinite(line) ? line : null, key: h.id || 'i' + i, parent, kids: false,
+      });
+      stack.push(i);
+    });
+  }
+
+  hiddenByFold(i) {
+    const folded = this.folded();
+    for (let p = this.items[i].parent; p >= 0; p = this.items[p].parent) if (folded.has(this.items[p].key)) return p;
+    return -1;
+  }
+
+  renderList() {
+    const box = this.toc;
+    const v = this.view;
+    this.rows.clear();
+    this.cur = -1;
+    let empty = '';
+    if (!v || (!v.data && !v.error)) empty = '打开文档后，这里显示它的目录';
+    else if (v.error) empty = '';
+    else if (v.gated) empty = '文档较大，渲染后显示目录';
+    else if (!this.items.length) empty = '这份文档没有标题';
+    if (empty || !this.items.length) {
+      box.replaceChildren(...(empty ? [el('div', 'toc-empty', { text: empty })] : []));
+      return;
+    }
+    const folded = this.folded();
+    const frag = document.createDocumentFragment();
+    this.items.forEach((it, i) => {
+      if (this.hiddenByFold(i) >= 0) return;
+      const row = el('div', 'toc-item', { role: 'treeitem', 'data-i': String(i), 'aria-level': String(it.depth + 1), title: it.text });
+      row.style.setProperty('--depth', String(it.depth));
+      const tw = el('span', 'toc-tw');
+      if (it.kids) {
+        const f = folded.has(it.key);
+        row.classList.add('has-kids');
+        row.classList.toggle('folded', f);
+        row.setAttribute('aria-expanded', f ? 'false' : 'true');
+        tw.title = f ? '展开' : '折叠';
+      }
+      row.append(tw, el('span', 'toc-text', { text: it.text }));
+      this.rows.set(i, row);
+      frag.append(row);
+    });
+    box.replaceChildren(frag);
+  }
+
+  onClick(e) {
+    const row = e.target.closest('.toc-item');
+    if (!row) return;
+    const i = Number(row.dataset.i);
+    const it = this.items[i];
+    if (!it) return;
+    if (e.target.closest('.toc-tw') && it.kids) {
+      const folded = this.folded();
+      if (folded.has(it.key)) folded.delete(it.key); else folded.add(it.key);
+      this.renderList();
+      this.updateCurrent();
+      return;
+    }
+    this.go(i);
+  }
+
+  go(i) {
+    const v = this.view;
+    const it = this.items[i];
+    if (!v || !it || !it.el.isConnected) return;
+    v.pushHistory();
+    this.pin = i;
+    this.setCurrent(i);
+    v.goToElement(it.el);
+  }
+
+  // ---------- 当前章节 ----------
+  schedule() {
+    if (this.raf || !this.open) return;
+    this.raf = requestAnimationFrame(() => { this.raf = 0; this.updateCurrent(); });
+  }
+
+  /** 视口上部 1/3 处以上最后一个标题就是当前章节；滚到底时放宽到 60%（最后几节短、滚不到上部） */
+  currentIndex() {
+    const v = this.view;
+    const items = this.items;
+    if (!v || !v.data || !items.length || !v.visible()) return -1;
+    if (this.pin != null) return this.pin;
+    let lo = 0, hi = items.length;
+    if (v.tab.mode === 'source') {
+      const line = v.currentLine() + 1;
+      // 源码模式按行号：没有行号的（HTML 写的标题）跳过
+      let best = -1;
+      for (let i = 0; i < items.length; i++) {
+        if (items[i].line == null) continue;
+        if (items[i].line <= line) best = i; else break;
+      }
+      return best;
+    }
+    const p = v.read;
+    if (this.epoch !== v.map.epoch) {
+      this.tops = items.map((it) => v.map.top(it.el));
+      this.epoch = v.map.epoch;
+    }
+    const atEnd = p.scrollTop + p.clientHeight >= p.scrollHeight - 4;
+    const y = p.scrollTop + p.clientHeight * (atEnd ? 0.6 : 1 / 3);
+    while (lo < hi) {
+      const m = (lo + hi) >> 1;
+      if (this.tops[m] <= y) lo = m + 1; else hi = m;
+    }
+    return lo - 1;
+  }
+
+  updateCurrent() {
+    if (!this.open) return;
+    this.setCurrent(this.currentIndex());
+  }
+
+  setCurrent(i) {
+    // 当前章节被折叠起来了：高亮折叠它的那一项
+    const shown = i >= 0 && this.hiddenByFold(i) >= 0 ? this.hiddenByFold(i) : i;
+    if (shown === this.cur && this.rows.get(shown)?.classList.contains('current')) return;
+    this.rows.get(this.cur)?.classList.remove('current');
+    this.cur = shown;
+    const row = this.rows.get(shown);
+    if (!row) return;
+    row.classList.add('current');
+    // 只滚动目录自己，不用 scrollIntoView（会连带滚动外层的 overflow:hidden 容器）
+    const box = this.toc;
+    const top = row.offsetTop, h = row.offsetHeight;
+    if (top < box.scrollTop + 4) box.scrollTop = Math.max(0, top - box.clientHeight / 3);
+    else if (top + h > box.scrollTop + box.clientHeight - 4) box.scrollTop = top - box.clientHeight * 2 / 3;
+  }
+
+  /** 测试与诊断 */
+  state() {
+    return {
+      open: this.open, width: this.width,
+      items: this.items.map((it) => ({ text: it.text, level: it.level, depth: it.depth, line: it.line, kids: it.kids })),
+      shown: this.rows.size, current: this.cur, currentText: this.items[this.cur]?.text ?? null,
+    };
+  }
+}

@@ -233,6 +233,53 @@ pub fn open_external<R: Runtime>(app: AppHandle<R>, url: String) -> Result<(), S
     app.opener().open_url(u, None::<&str>).map_err(|e| e.to_string())
 }
 
+/// 不打开的协议：脚本类，以及曾被用来远程执行代码的 Windows 协议（如 ms-msdt、search-ms）
+const BLOCKED_SCHEMES: &[&str] = &[
+    "javascript", "vbscript", "data", "blob", "file", "about", "ms-msdt", "search-ms", "search", "ms-officecmd",
+    "ms-cxh", "ms-cxh-full", "ms-appinstaller", "ms-excel", "ms-word", "ms-powerpoint", "ms-access", "ms-visio",
+    "ms-project", "ms-publisher", "ms-infopath", "ms-spd", "ms-word-template", "shell", "hcp", "its", "mk",
+    "res", "ms-its", "mhtml", "jar", "ldap", "ms-settings-cloudstorage", "microsoft-edge-holographic",
+];
+
+/// 自定义协议链接（vscode:、obsidian: 等）的协议名检查：返回小写的协议名
+pub fn check_uri(url: &str) -> Result<String, String> {
+    let u = url.trim();
+    let scheme = u.split(':').next().unwrap_or("");
+    let valid = u.contains(':')
+        && scheme.len() >= 2
+        && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !valid || u.chars().any(|c| c.is_control()) {
+        return Err("不是有效的链接".into());
+    }
+    let s = scheme.to_ascii_lowercase();
+    if BLOCKED_SCHEMES.contains(&s.as_str()) {
+        return Err(format!("出于安全考虑，不打开 {s}: 链接"));
+    }
+    Ok(s)
+}
+
+/// 自定义协议链接：确认后交给系统里注册的程序打开（§6.3）；http/https/mailto 直接用系统浏览器
+#[tauri::command]
+pub async fn open_uri<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, url: String) -> Result<bool, String> {
+    let scheme = check_uri(&url)?;
+    let u = url.trim().to_string();
+    if !matches!(scheme.as_str(), "http" | "https" | "mailto") {
+        let ok = app
+            .dialog()
+            .message(format!("用系统中注册的程序打开这个链接？\n\n{u}"))
+            .title("打开外部链接")
+            .parent(&window)
+            .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom("打开".into(), "取消".into()))
+            .blocking_show();
+        if !ok {
+            return Ok(false);
+        }
+    }
+    app.opener().open_url(&u, None::<&str>).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 /// 用系统默认程序打开 Postil 不支持的本地文件，打开前确认
 #[tauri::command]
 pub async fn open_local<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, path: String) -> Result<bool, String> {
@@ -308,4 +355,20 @@ pub fn debug_state<R: Runtime>(app: AppHandle<R>) -> Value {
         "closed": st.closed.len(),
         "files": st.files.len(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_uri;
+
+    #[test]
+    fn custom_scheme_links() {
+        assert_eq!(check_uri("vscode://file/C:/a.md:3").unwrap(), "vscode");
+        assert_eq!(check_uri(" Obsidian://open?vault=x ").unwrap(), "obsidian");
+        assert_eq!(check_uri("https://example.com").unwrap(), "https");
+        // 危险协议、盘符、没有协议、控制字符
+        for bad in ["javascript:alert(1)", "ms-msdt:/id PCWDiagnostic", "search-ms:query=x", "FILE:///C:/x", r"C:\a.md", "a.md", ":x", "vscode://a\nb"] {
+            assert!(check_uri(bad).is_err(), "{bad}");
+        }
+    }
 }
