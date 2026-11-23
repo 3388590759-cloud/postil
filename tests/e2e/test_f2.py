@@ -2,21 +2,25 @@
 以及侧栏按窗口记住（F9-04）、窄窗口时侧栏浮层。
 
 用法：
-  python -X utf8 tests/e2e/test_f2.py [--exe host/target/release/postil.exe] [--work <临时目录>]
+  python -X utf8 tests/e2e/test_f2.py [--exe host/target/release/postil.exe] [--work <临时目录>] [--native-clipboard]
 
 和 test_f1.py 一样：不注入全局输入（页面内操作走 CDP），窗口不抢前台，进程按 PID 结束。
 测试文档在 --work 目录下现生成，不进 tests/samples。
+复制图片默认写进页面里的内存出口，不碰系统剪贴板；--native-clipboard 时第一张图写进 Windows 剪贴板并读回核对，
+会覆盖当前用户的剪贴板，只在独立的测试用户会话里用。
 """
 from __future__ import annotations
 
 import argparse
 import json
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import traceback
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -26,6 +30,7 @@ RESULTS: list[tuple[str, bool, str]] = []
 METRICS: dict[str, object] = {}
 WORK = Path(tempfile.gettempdir())
 LINES: dict[str, int] = {}
+NATIVE_CLIP = False
 
 
 def case(name):
@@ -93,6 +98,17 @@ def build_f2_doc() -> str:
     L += ["## 5 末节", ""]
     mark("tail_para")
     L += ["末节的段落，增量渲染测试会改写这一段。", ""]
+    # 以下放在末节，不改变前面各节的篇幅（增量渲染、懒渲染的用例按位置判断）
+    # 分行写的两张等高图片（渲染后并排）和独立 HTML 块里的图片：“定位源码”各自跳到自己的行
+    mark("img_a")
+    L += ["![甲](assets/a64.png)", "![乙](assets/b96.png)", ""]
+    mark("img_html")
+    L += ['<p align="center"><img src="assets/logo.png" alt="丙"></p>', ""]
+    # 正文里看得见的 .ct-en（不在提示卡片标题里）：照常查找、统计
+    L += ['Before <span class="ct-en">VisibleEnglishWord</span> after.', ""]
+    # 从右向左书写的文字：源码光标画在插入点上
+    mark("rtl")
+    L += ["希伯来文：שלום עולם。", ""]
     L += filler("末节", 6)
     L += ["[^1]: 脚注的内容。", ""]
     return "\n".join(L)
@@ -106,10 +122,22 @@ def write_doc(name: str, text: str) -> str:
     return str(p)
 
 
+def write_png(p: Path, w: int, h: int, rgb=(200, 80, 40)):
+    """纯色 RGB PNG"""
+    def chunk(t: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + t + data + struct.pack(">I", zlib.crc32(t + data) & 0xFFFFFFFF)
+    raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+    p.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                  + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
 def prepare_docs():
     d = WORK / "docs"
     (d / "assets").mkdir(parents=True, exist_ok=True)
     shutil.copy(SAMPLES / "assets" / "logo.png", d / "assets" / "logo.png")
+    # 等高、不等宽的两张图：并排图片的定位源码、连续复制两张图
+    write_png(d / "assets" / "a64.png", 64, 64)
+    write_png(d / "assets" / "b96.png", 96, 64, (40, 120, 200))
     shutil.copy(SAMPLES / "other.md", d / "other.md")
     return write_doc("f2.md", build_f2_doc())
 
@@ -244,6 +272,17 @@ def t_find(app: Postil, doc: str):
     # 提示卡片的英文标题（TIP）在主题里是隐藏的，不能算匹配
     page.fill("#find-input", "TIP")
     wait_for(lambda: page.evaluate("() => window.__postil.find().label") == "无结果", what="隐藏的卡片标题不算匹配")
+    # 正文里看得见的 .ct-en 照常查找
+    page.fill("#find-input", "VisibleEnglishWord")
+    wait_for(lambda: page.evaluate("() => window.__postil.find().count") == 1, what="正文里的 .ct-en 能查到")
+    # 字数统计：正文里的 .ct-en 去掉类名前后一样；卡片标题里隐藏的英文改长了也不变
+    st = page.evaluate("""() => { const v = window.__postil.mgr.active().view;
+      const n = () => { v.computeStats(); return v.stats.chars; };
+      const s = v.content.querySelector('p > span.ct-en'), c = v.content.querySelector('.callout-title .ct-en');
+      const base = n(); s.classList.remove('ct-en'); const plain = n(); s.classList.add('ct-en');
+      const old = c.textContent; c.textContent = 'many hidden words here'; const hidden = n(); c.textContent = old; n();
+      return { base, plain, hidden }; }""")
+    assert st["base"] == st["plain"] == st["hidden"], st
     # 源码模式查源码（含 Markdown 标记）
     page.evaluate("() => window.__postil.setMode('source')")
     page.fill("#find-input", "**加粗**")
@@ -260,9 +299,40 @@ def t_find(app: Postil, doc: str):
     page.keyboard.press("Escape")
 
 
-@case("看大图：点击图片打开，滚轮缩放、拖动、复制图片、Esc 关闭；Mermaid 图同样可以看大图，并能定位源码")
+# 内存剪贴板出口：记下每次写入的 PNG 解码后的尺寸，不碰系统剪贴板
+MEM_CLIP = """() => { window.__clip = []; window.__postil.useClipboard({ write: async (items) => {
+  const b = await items[0].getType('image/png'); const bm = await createImageBitmap(b);
+  window.__clip.push({ type: b.type, w: bm.width, h: bm.height }); } }); }"""
+
+# 同时复制甲（64×64）、乙（96×64）两张图，宽为 slow 的那张生成 PNG 时晚 300ms 回调
+COPY_RACE = """async (slow) => {
+  const imgs = ['甲', '乙'].map((a) => document.querySelector(`.doc.active .content img[alt='${a}']`));
+  await Promise.all(imgs.map((i) => (i.complete && i.naturalWidth ? 0 : new Promise((r) => i.addEventListener('load', r, { once: true })))));
+  const orig = HTMLCanvasElement.prototype.toBlob;
+  HTMLCanvasElement.prototype.toBlob = function (cb, ...a) {
+    const d = this.width === slow ? 300 : 0;
+    return orig.call(this, (b) => setTimeout(() => cb(b), d), ...a);
+  };
+  window.__clip = [];
+  try {
+    const r = await Promise.all(imgs.map((i) => window.__postil.copyImage(i)));
+    return { results: r.map((x) => x && x.w), clip: window.__clip.map((c) => c.w), toast: document.getElementById('toast').textContent };
+  } finally { HTMLCanvasElement.prototype.toBlob = orig; }
+}"""
+
+
+@case("看大图：点击图片打开，滚轮缩放、拖动、复制图片、Esc 关闭；Mermaid 图同样可以看大图，并能定位源码；连续复制以最后一次为准；切走标签时大图关闭")
 def t_lightbox(app: Postil, doc: str):
     page = next(iter(app.windows(1).values()))
+    try:
+        return lightbox_steps(app, page, doc)
+    finally:
+        page.evaluate("() => window.__postil.useClipboard(null)")
+
+
+def lightbox_steps(app: Postil, page, doc: str):
+    if not NATIVE_CLIP:
+        page.evaluate(MEM_CLIP)
     page.evaluate("() => window.__postil.mgr.active().view.scrollToLine(0)")
     page.click(".doc.active .content img")
     st = wait_for(lambda: page.evaluate("() => window.__postil.lightbox()"), what="灯箱打开")
@@ -279,18 +349,28 @@ def t_lightbox(app: Postil, doc: str):
     x1 = page.evaluate("() => window.__postil.lightbox().x")
     assert abs(x1 - x0 - 60) < 2, (x0, x1)
     assert page.evaluate("() => window.__postil.lightbox() !== null"), "拖动后不应关闭"
-    # 复制图片：写进系统剪贴板的是原始尺寸的 PNG。窗口不在前台，用 CDP 让页面认为自己有焦点
-    cdp = page.context.new_cdp_session(page)
-    cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
+    # 复制图片：写出的是原始尺寸的 PNG
+    cdp = None
+    if NATIVE_CLIP:
+        # 写系统剪贴板要求页面有焦点；窗口不在前台，用 CDP 让页面认为自己有焦点
+        cdp = page.context.new_cdp_session(page)
+        cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
     t0 = time.time() * 1000
     page.click(".lightbox .lb-btn:has-text('复制图片')")
     cp = wait_for(lambda: (lambda c: c if c and c["at"] >= t0 else None)(page.evaluate("() => window.__postil.lightbox().lastCopy")), what="复制图片")
     assert cp["w"] == 128 and cp["h"] == 128 and cp["bytes"] > 100, cp
     wait_for(lambda: "已复制图片" in page.evaluate("() => document.getElementById('toast').textContent"), what="复制提示")
-    clip = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command",
-                           "Add-Type -AssemblyName System.Windows.Forms; $i = [System.Windows.Forms.Clipboard]::GetImage(); if ($i) { $i.Width } else { 0 }"],
-                          capture_output=True, text=True, timeout=30)
-    assert clip.stdout.strip() == "128", ("剪贴板里的图片", clip.stdout, clip.stderr)
+    if NATIVE_CLIP:
+        clip = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command",
+                               "Add-Type -AssemblyName System.Windows.Forms; $i = [System.Windows.Forms.Clipboard]::GetImage(); if ($i) { $i.Width } else { 0 }"],
+                              capture_output=True, text=True, timeout=30)
+        assert clip.stdout.strip() == "128", ("剪贴板里的图片", clip.stdout, clip.stderr)
+        cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": False})
+        # 后面的复制都走内存出口
+        page.evaluate(MEM_CLIP)
+    else:
+        clip = page.evaluate("() => window.__clip")
+        assert clip == [{"type": "image/png", "w": 128, "h": 128}], clip
     page.keyboard.press("Escape")
     assert page.evaluate("() => window.__postil.lightbox()") is None
     # Mermaid：矢量图，适应窗口
@@ -304,6 +384,8 @@ def t_lightbox(app: Postil, doc: str):
     page.keyboard.press("Control+C")
     cp = wait_for(lambda: (lambda c: c if c and c["at"] >= t0 else None)(page.evaluate("() => window.__postil.lightbox().lastCopy")), what="复制图表")
     assert abs(cp["w"] - st["w"] * 2) <= 1, (cp, st["w"])
+    got = page.evaluate("() => window.__clip[window.__clip.length - 1]")
+    assert got == {"type": "image/png", "w": cp["w"], "h": cp["h"]}, (got, cp)
     # 点击空白处关闭
     page.mouse.click(3, 3)
     wait_for(lambda: page.evaluate("() => window.__postil.lightbox()") is None, what="点空白关闭")
@@ -314,9 +396,41 @@ def t_lightbox(app: Postil, doc: str):
     a = wait_for(lambda: (lambda x: x if x["mode"] == "source" else None)(Postil.active(page)), what="定位源码")
     assert page.evaluate("() => window.__postil.lightbox()") is None
     assert a["srcCursor"] == LINES["mermaid"] + 1, (a["srcCursor"], LINES["mermaid"])
-    cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": False})
+    # 分行写的并排图片、HTML 块里的图片：定位源码各自跳到自己的行。前提：甲乙渲染后在同一行、等高
+    page.evaluate("(l) => { window.__postil.setMode('read'); window.__postil.mgr.active().view.scrollToLine(l); }", max(0, LINES["img_a"] - 2))
+    tops = wait_for(lambda: (lambda t: t if t[0]["h"] > 0 and abs(t[0]["h"] - t[1]["h"]) < 1 else None)(page.evaluate(
+        "() => ['甲', '乙'].map((a) => { const r = document.querySelector(`.doc.active .content img[alt='${a}']`).getBoundingClientRect(); return { top: r.top, h: r.height }; })")),
+        what="并排图片加载")
+    assert abs(tops[0]["top"] - tops[1]["top"]) < 1, tops
+    for alt, line in (("甲", LINES["img_a"]), ("乙", LINES["img_a"] + 1), ("丙", LINES["img_html"])):
+        page.evaluate("(l) => { window.__postil.setMode('read'); window.__postil.mgr.active().view.scrollToLine(l); }", max(0, line - 2))
+        page.click(f".doc.active .content img[alt='{alt}']")
+        st = wait_for(lambda: page.evaluate("() => window.__postil.lightbox()"), what=f"图片{alt}的灯箱")
+        assert st["source"], f"图片{alt}没有“定位源码”"
+        page.click(".lightbox .lb-btn:has-text('定位源码')")
+        a = wait_for(lambda: (lambda x: x if x["mode"] == "source" else None)(Postil.active(page)), what=f"图片{alt}定位源码")
+        assert a["srcCursor"] == line, (alt, a["srcCursor"], line)
     page.evaluate("() => window.__postil.setMode('read')")
-    return f"图片放大到 {s1 * 100:.0f}%，图表复制为 {cp['w']}×{cp['h']}"
+    # 连续复制两张图：较早的那次生成 PNG 较慢时也不能最后写入；较晚的那次较慢时照常写入
+    for slow in (64, 96):
+        r = page.evaluate(COPY_RACE, slow)
+        assert r["results"] == [None, 96] and r["clip"] == [96] and "96 × 64" in r["toast"], (slow, r)
+    # 看大图时切到别的标签：大图随即关闭，原文档不会被“定位源码”切到源码
+    other = str(WORK / "docs" / "other.md")
+    app.send(other)
+    Postil.wait_loaded(page, "other.md")
+    activate(page, doc)
+    idx = page.evaluate("(p) => { const m = window.__postil.mgr; return m.tabs.indexOf(m.byPath(p)); }", other)
+    page.evaluate("(l) => window.__postil.mgr.active().view.scrollToLine(l)", max(0, LINES["img_a"] - 2))
+    page.click(".doc.active .content img[alt='甲']")
+    wait_for(lambda: page.evaluate("() => window.__postil.lightbox()"), what="灯箱")
+    page.keyboard.press(f"Control+{idx + 1}")
+    wait_for(lambda: (Postil.active(page)["path"] or "").endswith("other.md"), what="切到 other.md")
+    assert page.evaluate("() => window.__postil.lightbox()") is None, "切走标签后大图应关闭"
+    assert page.evaluate("(p) => window.__postil.mgr.byPath(p).mode", doc) == "read"
+    page.evaluate("(p) => { const m = window.__postil.mgr; m.close(m.byPath(p).id, { record: false }); }", other)
+    Postil.wait_loaded(page, "f2.md")
+    return f"图片放大到 {s1 * 100:.0f}%，图表复制为 {cp['w']}×{cp['h']}，并排图片与 HTML 块图片各自定位"
 
 
 @case("双击跳源码：段落、多行段落按位置、代码块按行，光标放在行首；分屏时留在分屏；源码里单击移动光标")
@@ -361,6 +475,14 @@ def t_dblclick(app: Postil, doc: str):
     page.mouse.click(pt["x"], pt["y"])
     a = wait_for(lambda: (lambda x: x if x["srcCursor"] == ln else None)(Postil.active(page)), what="单击移动光标")
     assert a["srcCol"] == 4 and abs(a["srcCaret"]["left"] - (pt["x"] - 1 - page.evaluate("() => document.querySelector('.doc.active .pane-source').getBoundingClientRect().left"))) < 2, a
+    # 从右向左的文字：“希伯来文：שלום…” 第 6 列在第一个希伯来字母之后，视觉上是这个字母的左边（不是下一个字母的左边）
+    ln = LINES["rtl"]
+    page.evaluate("(l) => window.__postil.mgr.active().view.revealSource(l, 6)", ln)
+    want = page.evaluate("""(l) => { const v = window.__postil.mgr.active().view; const tn = v.srcBox.querySelector('.code').firstChild;
+      const a = v.lineStarts()[l] + 5; const r = document.createRange(); r.setStart(tn, a); r.setEnd(tn, a + 1);
+      return r.getBoundingClientRect().left - v.src.getBoundingClientRect().left + v.src.scrollLeft; }""", ln)
+    a = Postil.active(page)
+    assert a["srcCursor"] == ln and a["srcCol"] == 6 and abs(a["srcCaret"]["left"] - want) < 1.5, (a["srcCaret"], want)
     page.evaluate("() => window.__postil.setMode('read')")
     return f"段落第 {LINES['para_dbl'] + 1} 行，代码块第 {LINES['fence'] + 4} 行"
 
@@ -536,6 +658,23 @@ def t_links(app: Postil, doc: str):
     assert href, "ms-msdt 链接被净化掉了，无法测试"
     page.click(".doc.active a[href^='ms-msdt']")
     wait_for(lambda: "出于安全考虑" in page.evaluate("() => document.getElementById('toast').textContent"), what="危险协议提示")
+    # 跨文档锚点，目标在收起的 <details> 里：首次打开和再次打开都展开折叠块、标题进入视口并闪一下
+    tgt = write_doc("anchor-target.md", "\n".join(["# 锚点目标", ""] + filler("前文", 20) + [
+        "<details>", "<summary>折叠的一节</summary>", "", "## 藏起来的标题", "", "折叠里的正文。", "", "</details>", ""] + filler("后文", 10)))
+    src = write_doc("anchor-src.md", "# 锚点来源\n\n[去折叠里的标题](anchor-target.md#藏起来的标题)\n")
+    hid = "[id='藏起来的标题']"
+    shown = "(s) => { const h = document.querySelector('.doc.active ' + s); return !!h && !!h.closest('details')?.open && h.classList.contains('postil-flash'); }"
+    app.send(src)
+    Postil.wait_loaded(page, "anchor-src.md")
+    for what in ("首次打开", "再次打开"):
+        page.click(".doc.active a[href^='anchor-target.md']")
+        Postil.wait_loaded(page, "anchor-target.md")
+        wait_for(lambda: page.evaluate(shown, hid), what=f"{what}：展开折叠块并闪一下")
+        wait_for(lambda: in_view(page, hid), what=f"{what}：标题进入视口")
+        # 收起、去掉闪烁，回到来源文档再点一次
+        page.evaluate("(s) => { const h = document.querySelector('.doc.active ' + s); h.classList.remove('postil-flash'); h.closest('details').open = false; }", hid)
+        activate(page, src)
+    page.evaluate("(ps) => { const m = window.__postil.mgr; for (const p of ps) m.close(m.byPath(p).id, { record: false }); }", [src, tgt])
     return f"锚点位于 {y_anchor:.0f}px"
 
 
@@ -596,7 +735,7 @@ def t_sidebar_float(app: Postil, doc: str):
     return f"正文宽 {w0}px 不变"
 
 
-@case("侧栏按窗口记住（F9-04）：两个窗口各自的开关和宽度，重启后分别恢复；新窗口沿用最近一次的设置")
+@case("侧栏按窗口记住（F9-04）：两个窗口各自的开关和宽度，重启后分别恢复；新窗口沿用最近一次的设置；只有工作区的窗口也记住自己的")
 def t_sidebar_window(app: Postil, doc: str):
     page = next(iter(app.windows(1).values()))
     activate(page, doc)
@@ -610,40 +749,46 @@ def t_sidebar_window(app: Postil, doc: str):
     page.mouse.up()
     w1 = sidebar_st(page)["width"]
     assert abs(w1 - w_before - 60) <= 2, (w_before, w1)
-    # 第二个窗口：沿用最近一次的设置（打开、同样宽），然后收起
-    other = str(WORK / "docs" / "other.md")
-    app.send("--new-window", other)
+    # 第二个窗口只打开一个文件夹（没有标签）：沿用最近一次的设置（打开、同样宽）
+    ws = WORK / "ws"
+    ws.mkdir(exist_ok=True)
+    (ws / "readme.md").write_text("# 工作区\n", encoding="utf-8")
+    app.send("--new-window", str(ws))
     wins = app.windows(2, timeout=20)
     l1 = page.evaluate("() => window.__postil.label")
     l2 = next(l for l in wins if l != l1)
     p2 = wins[l2]
-    Postil.wait_loaded(p2, "other.md")
+    is_ws = lambda x: bool(x) and Path(x).name == "ws"  # noqa: E731
+    assert p2.evaluate("() => window.__postil.mgr.active()") is None and is_ws(p2.evaluate("() => window.__postil.mgr.workspace"))
     st2 = sidebar_st(p2)
     assert st2["open"] is True and st2["width"] == w1, st2
-    p2.evaluate("() => window.__postil.toggleSidebar(false)")
+    # 只在第一个窗口收起：没动过的第二个窗口也要记住自己启动时的设置
+    page.evaluate("() => window.__postil.toggleSidebar(false)")
     sides = lambda: {w["label"]: w["side"] for w in app.debug_state(page)["windows"]}  # noqa: E731
-    wait_for(lambda: (lambda s: s if (s.get(l1) or {}).get("width") == w1 and (s.get(l2) or {}).get("open") is False else None)(sides()), what="两个窗口的侧栏状态")
+    wait_for(lambda: (lambda s: s if (s.get(l1) or {}).get("open") is False and s.get(l2) == {"open": True, "width": w1} else None)(sides()),
+             what="两个窗口的侧栏状态")
     time.sleep(1.5)  # 等写盘
     app.kill()
     sess = app.read_json("session.json")
-    got = sorted((w.get("side") or {}).get("open") for w in sess["windows"])
-    assert got == [False, True], sess["windows"]
+    got = {("ws" if w.get("workspace") and not w["tabs"] else "doc"): w.get("side") for w in sess["windows"]}
+    assert got == {"doc": {"open": False, "width": w1}, "ws": {"open": True, "width": w1}}, sess["windows"]
     app.launch()
     wins = app.windows(2, timeout=20)
     res = {}
     for p in wins.values():
-        a = Postil.wait_loaded(p)
-        res[Path(a["path"]).name] = sidebar_st(p)
-    assert res["f2.md"]["open"] is True and res["f2.md"]["width"] == w1, res
-    assert res["other.md"]["open"] is False, res
-    assert all(p.evaluate("() => document.getElementById('sidebar').hidden") == (n == "other.md")
-               for n, p in ((Postil.active(p)["path"].split("\\")[-1], p) for p in wins.values())), "侧栏显示和记住的不一致"
-    # 收尾：关掉第二个窗口，只留一个
+        if is_ws(p.evaluate("() => window.__postil.mgr.workspace")):
+            res["ws"] = (sidebar_st(p), p.evaluate("() => document.getElementById('sidebar').hidden"))
+        else:
+            Postil.wait_loaded(p, "f2.md")
+            res["doc"] = (sidebar_st(p), p.evaluate("() => document.getElementById('sidebar').hidden"))
+    assert res["doc"][0]["open"] is False and res["doc"][1] is True, res
+    assert res["ws"][0]["open"] is True and res["ws"][0]["width"] == w1 and res["ws"][1] is False, res
+    # 收尾：关掉文件夹窗口，只留一个
     for p in wins.values():
-        if Postil.active(p)["path"].endswith("other.md"):
+        if is_ws(p.evaluate("() => window.__postil.mgr.workspace")):
             p.evaluate("() => window.__TAURI__.core.invoke('close_window', { merged: false })")
     app.windows(1, timeout=10)
-    return f"窗口一宽 {w1}px 打开，窗口二收起"
+    return f"文档窗口收起，文件夹窗口宽 {w1}px 打开"
 
 
 @case("进程空闲时：日志里没有前端错误")
@@ -657,10 +802,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default=str(ROOT / "host" / "target" / "release" / "postil.exe"))
     ap.add_argument("--work", default=None)
+    ap.add_argument("--native-clipboard", action="store_true",
+                    help="复制图片时写进 Windows 剪贴板并读回核对；会覆盖当前用户的剪贴板，只在独立的测试用户会话里用")
     args = ap.parse_args()
     work = Path(args.work) if args.work else Path(tempfile.mkdtemp(prefix="postil-e2e-f2-"))
-    global WORK
+    global WORK, NATIVE_CLIP
     WORK = work
+    NATIVE_CLIP = args.native_clipboard
     data = work / "data"
     shutil.rmtree(data, ignore_errors=True)
     doc = prepare_docs()
