@@ -1,0 +1,546 @@
+"""F2 阅读视图端到端测试：渲染能力、目录、页内查找、看大图、双击跳源码、增量渲染、图表懒渲染、大文档、链接。
+
+用法：
+  python -X utf8 tests/e2e/test_f2.py [--exe host/target/release/postil.exe] [--work <临时目录>]
+
+和 test_f1.py 一样：不注入全局输入（页面内操作走 CDP），窗口不抢前台，进程按 PID 结束。
+测试文档在 --work 目录下现生成，不进 tests/samples。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from driver import SAMPLES, ROOT, Postil, wait_for  # noqa: E402
+
+RESULTS: list[tuple[str, bool, str]] = []
+METRICS: dict[str, object] = {}
+WORK = Path(tempfile.gettempdir())
+LINES: dict[str, int] = {}
+
+
+def case(name):
+    def deco(fn):
+        def run(*a, **kw):
+            t0 = time.perf_counter()
+            try:
+                note = fn(*a, **kw) or ""
+                RESULTS.append((name, True, note))
+                print(f"  ✔ {name} ({time.perf_counter() - t0:.1f}s) {note}")
+            except Exception as e:  # noqa: BLE001
+                RESULTS.append((name, False, f"{type(e).__name__}: {e}"))
+                print(f"  ✘ {name}: {type(e).__name__}: {e}")
+                traceback.print_exc(limit=3)
+        return run
+    return deco
+
+
+# ---------------------------------------------------------------------------
+# 测试文档
+def filler(tag: str, n: int) -> list[str]:
+    out = []
+    for i in range(1, n + 1):
+        out += [f"{tag} 的第 {i} 段：这是用来撑开篇幅的正文，Postil reading view filler text {i}。", ""]
+    return out
+
+
+def build_f2_doc() -> str:
+    """返回文本，同时把关心的源码行号（从 0 开始）记到 LINES"""
+    L: list[str] = []
+
+    def mark(key):
+        LINES[key] = len(L)
+
+    L += ["---", "title: F2 阅读视图测试", "author: Postil", "---", ""]
+    mark("h1")
+    L += ["# F2 阅读视图测试", ""]
+    mark("link_top")
+    L += ["[跳到查找一节](#4-查找) · [危险链接](ms-msdt:/id%20PCWDiagnostic) · [另一份文档](other.md) · [官网](https://example.com)", ""]
+    L += ["## 1 概述", ""]
+    mark("para_multi")
+    L += ["这一段有三行源码，", "第二行接着写，", "第三行结束。脚注在这里[^1]。", ""]
+    L += ["> [!TIP]", "> 这是 GitHub 提示卡片。", ""]
+    L += ["- [ ] 待办任务", "- [x] 完成的任务", "", "~~删除线~~ 和自动链接 https://example.com/auto", ""]
+    L += ["| 列一 | 列二 |", "|---|---|", "| 甲 | 乙 |", "| 丙 | 丁 |", ""]
+    L += ["行内公式 $a^2 + b^2 = c^2$。", "", "![标志](assets/logo.png)", ""]
+    L += filler("概述", 12)
+    L += ["## 2 代码", ""]
+    mark("fence")
+    L += ["```python", "def first():", "    return 1", "def third_line():", "    return 3", "```", ""]
+    L += filler("代码", 12)
+    mark("h2_1")
+    L += ["### 2.1 子节", ""]
+    L += filler("子节", 14)
+    L += ["## 3 图表", ""]
+    mark("mermaid")
+    L += ["```mermaid", "flowchart LR", "    A[开始] --> B[读]", "    B --> C[批]", "```", ""]
+    mark("para_dbl")
+    L += ["双击这一段跳到源码。", ""]
+    L += filler("图表", 14)
+    L += ["## 4 查找", ""]
+    mark("find_para")
+    L += ["关键词 Cobalt 出现在这里，小写 cobalt，大写 COBALT。", "", "版本号 1.2.3 和 4.5.6；**加粗**文字跨越行内元素。", ""]
+    L += filler("查找", 14)
+    L += ["## 5 末节", ""]
+    mark("tail_para")
+    L += ["末节的段落，增量渲染测试会改写这一段。", ""]
+    L += filler("末节", 6)
+    L += ["[^1]: 脚注的内容。", ""]
+    return "\n".join(L)
+
+
+def write_doc(name: str, text: str) -> str:
+    p = WORK / "docs" / name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    # 固定写 LF：Windows 上默认会转成 CRLF，测试里按行切分就对不上了
+    p.write_text(text, encoding="utf-8", newline="\n")
+    return str(p)
+
+
+def prepare_docs():
+    d = WORK / "docs"
+    (d / "assets").mkdir(parents=True, exist_ok=True)
+    shutil.copy(SAMPLES / "assets" / "logo.png", d / "assets" / "logo.png")
+    shutil.copy(SAMPLES / "other.md", d / "other.md")
+    return write_doc("f2.md", build_f2_doc())
+
+
+def active_view(page, expr: str):
+    return page.evaluate(f"() => {{ const v = window.__postil.mgr.active().view; return {expr}; }}")
+
+
+def activate(page, path: str):
+    page.evaluate("(p) => window.__postil.mgr.activatePath(p)", path)
+    return Postil.wait_loaded(page, Path(path).name)
+
+
+def read_top(page) -> float:
+    return page.evaluate("() => document.querySelector('.doc.active .pane-read').scrollTop")
+
+
+def in_view(page, selector: str, pane: str = ".pane-read") -> bool:
+    return page.evaluate("""([sel, pane]) => {
+      const e = document.querySelector('.doc.active ' + sel), p = document.querySelector('.doc.active ' + pane);
+      if (!e || !p) return false;
+      const r = e.getBoundingClientRect(), q = p.getBoundingClientRect();
+      return r.top >= q.top - 2 && r.top < q.bottom - 10;
+    }""", [selector, pane])
+
+
+# ---------------------------------------------------------------------------
+@case("渲染能力：GFM、脚注、front matter、提示卡片、代码行号与复制、KaTeX、Mermaid、本地图片")
+def t_render(app: Postil, doc: str):
+    app.launch(doc)
+    page = next(iter(app.windows(1, timeout=20).values()))
+    Postil.wait_loaded(page, "f2.md")
+    q = lambda sel: page.evaluate("(s) => document.querySelectorAll('.doc.active .content ' + s).length", sel)  # noqa: E731
+    checks = {
+        "front matter": "details.front-matter", "提示卡片": "blockquote.callout-tip", "任务列表": ".contains-task-list input[type=checkbox]",
+        "删除线": "s", "自动链接": "a[href='https://example.com/auto']", "表格": ".table-wrap table", "脚注": ".footnotes li",
+        "代码行号": ".code-block .ln", "复制按钮": ".code-copy", "KaTeX": ".katex", "关键词高亮": ".hljs-keyword",
+    }
+    missing = [k for k, s in checks.items() if not q(s)]
+    assert not missing, missing
+    # 图在文档中段：打开时不画（懒渲染），滚过去才画
+    assert q(".mermaid-block svg") == 0
+    page.evaluate("(l) => window.__postil.mgr.active().view.scrollToLine(l)", LINES["mermaid"])
+    wait_for(lambda: q(".mermaid-block svg") >= 1, what="Mermaid")
+    page.evaluate("() => window.__postil.mgr.active().view.scrollToLine(0)")
+    w = wait_for(lambda: page.evaluate("() => { const i = document.querySelector('.doc.active .content img'); return i && i.complete && i.naturalWidth; }"), what="本地图片")
+    assert w == 128, w
+    # 所有块都带源码行号，多行段落带结束行
+    para = page.evaluate("(l) => { const e = document.querySelector(`.doc.active .content p[data-line='${l}']`); return e && e.getAttribute('data-line-end'); }", LINES["para_multi"])
+    assert para == str(LINES["para_multi"] + 3), para
+    return f"{len(checks)} 项 + Mermaid + 图片"
+
+
+@case("目录：标题层级、点击跳转、滚动时高亮当前章节、折叠、Ctrl+B 开关侧栏并记住")
+def t_toc(app: Postil, doc: str):
+    page = next(iter(app.windows(1).values()))
+    page.evaluate("() => window.__postil.toggleSidebar(true)")
+    st = page.evaluate("() => window.__postil.sidebar()")
+    texts = [i["text"] for i in st["items"]]
+    assert texts == ["F2 阅读视图测试", "1 概述", "2 代码", "2.1 子节", "3 图表", "4 查找", "5 末节"], texts
+    assert [i["depth"] for i in st["items"]] == [0, 1, 1, 2, 1, 1, 1], st["items"]
+    # 点击“4 查找”：标题滚到视口顶部，目录高亮它
+    page.click(".toc-item:has-text('4 查找')")
+    wait_for(lambda: in_view(page, "[id='4-查找']"), what="标题进入视口")
+    wait_for(lambda: page.evaluate("() => window.__postil.sidebar().currentText") == "4 查找", what="高亮 4 查找")
+    # 用户自己滚动：高亮跟着走（CDP 滚轮事件只发给页面）
+    page.evaluate("(l) => window.__postil.mgr.active().view.scrollToLine(l + 3)", LINES["h2_1"])
+    box = page.query_selector(".doc.active .pane-read").bounding_box()
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    page.mouse.wheel(0, 1)
+    wait_for(lambda: page.evaluate("() => window.__postil.sidebar().currentText") == "2.1 子节", what="高亮 2.1 子节")
+    # 折叠“2 代码”：子节隐藏，当前章节落在被折叠的父项上
+    page.click(".toc-item:has-text('2 代码') .toc-tw")
+    st = page.evaluate("() => window.__postil.sidebar()")
+    assert st["shown"] == 6 and st["currentText"] == "2 代码", st
+    page.click(".toc-item:has-text('2 代码') .toc-tw")
+    assert page.evaluate("() => window.__postil.sidebar().shown") == 7
+    # 源码模式下按行号高亮
+    page.evaluate("() => window.__postil.setMode('source')")
+    page.evaluate("(l) => window.__postil.mgr.active().view.scrollToLine(l)", LINES["find_para"])
+    page.evaluate("() => window.__postil.mgr.active().view.src.dispatchEvent(new Event('scroll'))")
+    wait_for(lambda: page.evaluate("() => window.__postil.sidebar().currentText") == "4 查找", what="源码模式高亮")
+    page.evaluate("() => window.__postil.setMode('read')")
+    # Ctrl+B 收起 / 显示，状态写进 localStorage
+    page.keyboard.press("Control+B")
+    assert page.evaluate("() => document.getElementById('sidebar').hidden") is True
+    saved = json.loads(page.evaluate("() => localStorage.getItem('postil.sidebar')"))
+    assert saved["open"] is False, saved
+    page.keyboard.press("Control+B")
+    assert page.evaluate("() => document.getElementById('sidebar').hidden") is False
+    return f"{len(texts)} 个标题"
+
+
+@case("页内查找：Ctrl+F、区分大小写、正则、跨行内元素、F3 / Shift+F3、Esc 清除高亮")
+def t_find(app: Postil, doc: str):
+    page = next(iter(app.windows(1).values()))
+    activate(page, doc)
+    page.evaluate("() => window.__postil.mgr.active().view.scrollToLine(0)")
+    page.keyboard.press("Control+F")
+    assert page.evaluate("() => document.activeElement.id") == "find-input"
+    page.keyboard.type("cobalt")
+    st = wait_for(lambda: (lambda s: s if s["count"] == 3 else None)(page.evaluate("() => window.__postil.find()")), what="3 处匹配")
+    assert st["label"] == "1/3" and st["current"] == "Cobalt", st
+    wait_for(lambda: in_view(page, f"p[data-line='{LINES['find_para']}']"), what="匹配滚进视口")
+    assert page.evaluate("() => CSS.highlights.get('postil-find').size") == 3
+    page.keyboard.press("Enter")
+    assert page.evaluate("() => window.__postil.find().current") == "cobalt"
+    page.keyboard.press("F3")
+    assert page.evaluate("() => window.__postil.find().current") == "COBALT"
+    page.keyboard.press("Shift+F3")
+    assert page.evaluate("() => window.__postil.find().index") == 1
+    page.keyboard.press("Alt+C")
+    st = wait_for(lambda: (lambda s: s if s["count"] == 1 and s["caseSensitive"] else None)(page.evaluate("() => window.__postil.find()")), what="区分大小写")
+    page.keyboard.press("Alt+C")
+    # 正则
+    page.click("#find-regex")
+    page.fill("#find-input", r"\d+\.\d+\.\d+")
+    st = wait_for(lambda: (lambda s: s if s["count"] == 2 else None)(page.evaluate("() => window.__postil.find()")), what="正则匹配版本号")
+    page.fill("#find-input", "(")
+    wait_for(lambda: page.evaluate("() => window.__postil.find().label") == "正则有误", what="正则错误提示")
+    page.click("#find-regex")
+    # 跨越行内元素（**加粗**文字）
+    page.fill("#find-input", "加粗文字")
+    wait_for(lambda: page.evaluate("() => window.__postil.find().count") == 1, what="跨元素匹配")
+    page.fill("#find-input", "不存在的词语")
+    wait_for(lambda: page.evaluate("() => window.__postil.find().label") == "无结果", what="无结果")
+    # 源码模式查源码（含 Markdown 标记）
+    page.evaluate("() => window.__postil.setMode('source')")
+    page.fill("#find-input", "**加粗**")
+    wait_for(lambda: page.evaluate("() => window.__postil.find().count") == 1, what="源码模式查找")
+    page.evaluate("() => window.__postil.setMode('read')")
+    wait_for(lambda: page.evaluate("() => window.__postil.find().count") == 0, what="回到阅读模式重新查")
+    page.keyboard.press("Escape")
+    assert page.evaluate("() => document.getElementById('findbar').hidden") is True
+    assert page.evaluate("() => CSS.highlights.size") == 0
+    # 关着时按 F3：沿用上次的词
+    page.evaluate("() => { document.getElementById('find-input').value = 'cobalt'; document.querySelector('.doc.active .pane-read').focus(); }")
+    page.keyboard.press("F3")
+    wait_for(lambda: page.evaluate("() => window.__postil.find().count") == 3, what="F3 重新打开查找")
+    page.keyboard.press("Escape")
+
+
+@case("看大图：点击图片打开，滚轮缩放、拖动、Esc 关闭；Mermaid 图同样可以看大图")
+def t_lightbox(app: Postil, doc: str):
+    page = next(iter(app.windows(1).values()))
+    page.evaluate("() => window.__postil.mgr.active().view.scrollToLine(0)")
+    page.click(".doc.active .content img")
+    st = wait_for(lambda: page.evaluate("() => window.__postil.lightbox()"), what="灯箱打开")
+    assert st["w"] == 128 and not st["vector"] and abs(st["s"] - 1) < 1e-6, st
+    page.mouse.move(400, 300)
+    page.mouse.wheel(0, -400)
+    s1 = page.evaluate("() => window.__postil.lightbox().s")
+    assert s1 > 1.5, s1
+    x0 = page.evaluate("() => window.__postil.lightbox().x")
+    page.mouse.move(400, 300)
+    page.mouse.down()
+    page.mouse.move(460, 320, steps=4)
+    page.mouse.up()
+    x1 = page.evaluate("() => window.__postil.lightbox().x")
+    assert abs(x1 - x0 - 60) < 2, (x0, x1)
+    assert page.evaluate("() => window.__postil.lightbox() !== null"), "拖动后不应关闭"
+    page.keyboard.press("Escape")
+    assert page.evaluate("() => window.__postil.lightbox()") is None
+    # Mermaid：矢量图，适应窗口
+    page.evaluate("(l) => window.__postil.mgr.active().view.scrollToLine(l)", LINES["mermaid"])
+    wait_for(lambda: page.evaluate("() => !!document.querySelector('.doc.active .mermaid-block svg')"), what="Mermaid")
+    page.click(".doc.active .mermaid-block")
+    st = wait_for(lambda: page.evaluate("() => window.__postil.lightbox()"), what="图表灯箱")
+    assert st["vector"] and st["w"] > 50, st
+    # 点击空白处关闭
+    page.mouse.click(3, 3)
+    wait_for(lambda: page.evaluate("() => window.__postil.lightbox()") is None, what="点空白关闭")
+    return f"图片放大到 {s1 * 100:.0f}%"
+
+
+@case("双击跳源码：段落、多行段落按位置、代码块按行；分屏时留在分屏")
+def t_dblclick(app: Postil, doc: str):
+    page = next(iter(app.windows(1).values()))
+    v = lambda e: active_view(page, e)  # noqa: E731
+    page.evaluate("() => window.__postil.setMode('read')")
+    page.evaluate("(l) => window.__postil.mgr.active().view.scrollToLine(l - 2)", LINES["para_dbl"])
+    page.dblclick(f".doc.active .content p[data-line='{LINES['para_dbl']}']")
+    a = wait_for(lambda: (lambda x: x if x["mode"] == "source" else None)(Postil.active(page)), what="切到源码")
+    assert a["srcCursor"] == LINES["para_dbl"], (a["srcCursor"], LINES["para_dbl"])
+    assert in_view(page, ".src-hl", ".pane-source"), "目标行不在视口内"
+    assert v("window.getSelection().toString()") == ""
+    # 源码里标出的就是这一行
+    line_text = v("v.data.text.split('\\n')[v.srcCursor]")
+    assert line_text == "双击这一段跳到源码。", line_text
+    # 多行段落：点第三行的位置
+    page.evaluate("() => window.__postil.setMode('read')")
+    page.evaluate("(l) => window.__postil.mgr.active().view.scrollToLine(l)", LINES["para_multi"])
+    r = page.query_selector(f".doc.active .content p[data-line='{LINES['para_multi']}']").bounding_box()
+    page.mouse.dblclick(r["x"] + 20, r["y"] + r["height"] * 0.9)
+    wait_for(lambda: Postil.active(page)["mode"] == "source", what="切到源码")
+    assert Postil.active(page)["srcCursor"] == LINES["para_multi"] + 2, Postil.active(page)["srcCursor"]
+    # 分屏：代码块第 3 行，留在分屏
+    page.evaluate("() => window.__postil.setMode('split')")
+    page.evaluate("(l) => window.__postil.mgr.active().view.scrollToLine(l)", LINES["fence"])
+    code = page.query_selector(f".doc.active .content .code-block[data-line='{LINES['fence']}'] .code-body code").bounding_box()
+    page.mouse.dblclick(code["x"] + 30, code["y"] + code["height"] * (2.5 / 4))
+    a = wait_for(lambda: (lambda x: x if x["srcCursor"] == LINES["fence"] + 3 else None)(Postil.active(page)), what="代码第 3 行")
+    assert a["mode"] == "split", a
+    assert v("v.data.text.split('\\n')[v.srcCursor]") == "def third_line():"
+    page.evaluate("() => window.__postil.setMode('read')")
+    return f"段落第 {LINES['para_dbl'] + 1} 行，代码块第 {LINES['fence'] + 4} 行"
+
+
+@case("增量渲染：停止变化 300ms 后刷新；没变的节点和画好的图保留，阅读位置不动")
+def t_incremental(app: Postil, doc: str):
+    page = next(iter(app.windows(1).values()))
+    activate(page, doc)
+    page.evaluate("(l) => window.__postil.mgr.active().view.scrollToLine(l)", LINES["mermaid"])
+    wait_for(lambda: page.evaluate("() => !!document.querySelector('.doc.active .mermaid-block svg')"), what="Mermaid")
+    text = active_view(page, "v.data.text")
+    page.evaluate("""(l) => { const v = window.__postil.mgr.active().view;
+      window.__k = { p: v.content.querySelector(`p[data-line='${l}']`), svg: v.content.querySelector('.mermaid-block svg'), top: v.read.scrollTop }; }""", LINES["para_dbl"])
+    changed = text.replace("末节的段落，增量渲染测试会改写这一段。", "末节的段落已经被改写。")
+    # 连续三次修改（间隔 100ms）：最后一次之后 200ms 还没刷新，500ms 时刷新了一次
+    seqs = page.evaluate("""async (t) => { const v = window.__postil.mgr.active().view; const s0 = v.renderSeq;
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      v.setText(t + '\\n'); await sleep(100); v.setText(t + '\\n\\n'); await sleep(100); v.setText(t);
+      await sleep(200); const mid = v.renderSeq; await sleep(300); return [s0, mid, v.renderSeq]; }""", changed)
+    assert seqs[1] == seqs[0] and seqs[2] == seqs[0] + 1, seqs
+    keep = page.evaluate("""(l) => { const v = window.__postil.mgr.active().view;
+      return { p: window.__k.p.isConnected && v.content.querySelector(`p[data-line='${l}']`) === window.__k.p,
+               svg: window.__k.svg.isConnected, dtop: Math.abs(v.read.scrollTop - window.__k.top),
+               text: v.content.textContent.includes('末节的段落已经被改写'), old: v.content.textContent.includes('增量渲染测试会改写') }; }""", LINES["para_dbl"])
+    assert keep == {"p": True, "svg": True, "dtop": keep["dtop"], "text": True, "old": False} and keep["dtop"] < 1, keep
+    # 在前面插入一张新图：原来那张图不重画（按源码哈希配对），新图照常画出来
+    mm = "```mermaid\nflowchart TB\n    X[新图] --> Y[插在前面]\n```\n\n"
+    inserted = changed.replace("## 2 代码\n", mm + "## 2 代码\n")
+    page.evaluate("(t) => window.__postil.mgr.active().view.setText(t)", inserted)
+    wait_for(lambda: page.evaluate("() => document.querySelectorAll('.doc.active .mermaid-block').length") == 2, what="插入新图")
+    assert page.evaluate("() => window.__k.svg.isConnected"), "原来的图被重画了"
+    page.evaluate("() => window.__postil.mgr.active().view.scrollToLine(0)")
+    wait_for(lambda: page.evaluate("() => document.querySelectorAll('.doc.active .mermaid-block svg').length") == 2, what="新图画出来")
+    ms = active_view(page, "v.renderMs")
+    METRICS["增量渲染耗时（ms）"] = round(ms, 1)
+    # 恢复原文
+    page.evaluate("(t) => window.__postil.mgr.active().view.setText(t)", text)
+    time.sleep(0.5)
+    return f"一次增量渲染 {ms:.1f}ms"
+
+
+@case("图表懒渲染：只画视口附近的图，滚到哪画到哪")
+def t_lazy_mermaid(app: Postil, doc: str):
+    page = next(iter(app.windows(1).values()))
+    parts = ["# 很多图表", ""]
+    for i in range(24):
+        parts += [f"## 图 {i}", "", "```mermaid", "flowchart LR", f"    A{i}[第 {i} 张] --> B{i}[结束]", "```", ""] + filler(f"图{i}", 25)
+    p = write_doc("many-diagrams.md", "\n".join(parts))
+    app.send(p)
+    Postil.wait_loaded(page, "many-diagrams.md")
+    page.evaluate("() => window.__postil.mgr.active().view.scrollToLine(0)")
+    wait_for(lambda: page.evaluate("() => document.querySelectorAll('.doc.active .mermaid-block[data-rendered]').length") >= 1, what="第一张图")
+    time.sleep(0.8)
+    n0 = page.evaluate("() => document.querySelectorAll('.doc.active .mermaid-block[data-rendered]').length")
+    assert 1 <= n0 <= 4, n0
+    page.evaluate("() => { const p = document.querySelector('.doc.active .pane-read'); p.scrollTop = p.scrollHeight; }")
+    wait_for(lambda: page.evaluate("() => { const b = document.querySelectorAll('.doc.active .mermaid-block'); return !!b[b.length - 1].querySelector('svg'); }"), what="最后一张图")
+    n1 = page.evaluate("() => document.querySelectorAll('.doc.active .mermaid-block[data-rendered]').length")
+    assert n1 < 12, n1
+    page.evaluate("(p) => { const m = window.__postil.mgr; m.close(m.byPath(p).id, { record: false }); }", p)
+    return f"打开时画了 {n0} 张，滚到底后共 {n1} / 24 张"
+
+
+def big_doc(target_bytes: int, tag: str) -> str:
+    parts = [f"# {tag}", ""]
+    i = 0
+    size = 0
+    while size < target_bytes:
+        i += 1
+        sec = [f"## {i}. 第 {i} 节", ""]
+        for j in range(4):
+            sec += [f"第 {i} 节第 {j} 段：AI 写的 Markdown 在 Postil 里读、批、改、发。The quick brown fox jumps over the lazy dog, section {i} paragraph {j}. "
+                    "这里再写一些中文内容，让中日韩文字和英文单词混在一起，接近真实的报告文档。", ""]
+        sec += [f"- 要点 {i}-1：**加粗** 和 `代码`", f"- 要点 {i}-2：[链接](#{i}-第-{i}-节)", ""]
+        if i % 5 == 0:
+            sec += ["| 项目 | 数值 | 说明 |", "|---|---|---|", f"| 甲 | {i} | 第一行 |", f"| 乙 | {i * 2} | 第二行 |", ""]
+            sec += ["```js", f"function section{i}() {{", f"  return {i} * 2;", "}", "```", ""]
+        chunk = "\n".join(sec) + "\n"
+        parts.append(chunk)
+        size += len(chunk.encode("utf-8"))
+    return "\n".join(parts)
+
+
+@case("大文档（F2-14）：约 4.5MB 的文档渲染、滚动、定位、目录、查找都不卡")
+def t_large(app: Postil, doc: str):
+    page = next(iter(app.windows(1).values()))
+    p = write_doc("large-4.5mb.md", big_doc(int(4.5 * 1024 * 1024), "大文档"))
+    t0 = time.time()
+    app.send(p)
+    a = Postil.wait_loaded(page, "large-4.5mb.md", timeout=60)
+    METRICS["4.5MB 文档：打开到渲染完成（ms）"] = round(a["loadedAt"] - t0 * 1000)
+    METRICS["4.5MB 文档：解析与插入页面（ms）"] = round(a["renderMs"])
+    assert not a["gated"] and a["size"] > 4 * 1024 * 1024, a
+    # 滚动 40 次、每次 3000px：每步（含阅读位置计算、目录高亮）的耗时
+    steps = page.evaluate("""async () => {
+      const v = window.__postil.mgr.active().view, p = v.read, out = [];
+      const frame = () => new Promise((r) => requestAnimationFrame(() => r()));
+      for (let i = 0; i < 40; i++) { const t = performance.now(); p.scrollTop += 3000; v.currentLine(); await frame(); await frame(); out.push(performance.now() - t); }
+      return out; }""")
+    steps.sort()
+    p95 = steps[int(len(steps) * 0.95) - 1]
+    METRICS["4.5MB 文档：滚动一步 P95（ms，含两帧）"] = round(p95, 1)
+    assert p95 < 200, steps
+    cost = page.evaluate("""() => { const v = window.__postil.mgr.active().view; const t = performance.now();
+      for (let i = 0; i < 200; i++) { v.read.scrollTop = i * 997; v.currentLine(); } return (performance.now() - t) / 200; }""")
+    METRICS["4.5MB 文档：一次阅读位置计算（ms）"] = round(cost, 3)
+    assert cost < 5, cost
+    # 定位到中段某一行，读回来的行号一致
+    n = page.evaluate("() => window.__postil.mgr.active().view.data.text.split('\\n').length")
+    page.evaluate("(l) => window.__postil.mgr.active().view.scrollToLine(l)", n // 2)
+    line = Postil.active(page)["line"]
+    assert abs(line - n // 2) < 2, (line, n // 2)
+    toc = page.evaluate("() => window.__postil.sidebar().items.length")
+    assert toc > 1000, toc
+    # 查找：匹配数超过上限时标出“+”
+    t = time.perf_counter()
+    page.keyboard.press("Control+F")
+    page.keyboard.type("Postil")
+    st = wait_for(lambda: (lambda s: s if s["count"] else None)(page.evaluate("() => window.__postil.find()")), timeout=20, what="查找")
+    METRICS["4.5MB 文档：查找（含 120ms 防抖，ms）"] = round((time.perf_counter() - t) * 1000)
+    assert st["label"].endswith("+"), st
+    page.keyboard.press("Escape")
+    page.evaluate("(p) => { const m = window.__postil.mgr; m.close(m.byPath(p).id, { record: false }); }", p)
+    return f"{n} 行，{toc} 个标题，渲染 {a['renderMs']:.0f}ms，滚动 P95 {p95:.0f}ms"
+
+
+@case("超过 5MB：先提示，不直接渲染；“只看源码”切到源码，“仍然渲染”照常渲染")
+def t_gate(app: Postil, doc: str):
+    page = next(iter(app.windows(1).values()))
+    p = write_doc("large-5.5mb.md", big_doc(int(5.5 * 1024 * 1024), "超大文档"))
+    app.send(p)
+    a = Postil.wait_loaded(page, "large-5.5mb.md", timeout=30)
+    assert a["gated"] and a["mode"] == "read", a
+    assert page.evaluate("() => !!document.querySelector('.doc.active .doc-gate') && !document.querySelector('.doc.active .content > h2')")
+    assert "5.5 MB" in page.evaluate("() => document.querySelector('.doc.active .doc-gate').textContent")
+    st = page.evaluate("() => window.__postil.status()")
+    assert st[0] == "UTF-8" and "字" in st[3], st
+    page.click(".doc.active .doc-gate [data-act='source']")
+    wait_for(lambda: Postil.active(page)["mode"] == "source", what="只看源码")
+    assert page.evaluate("() => { const v = window.__postil.mgr.active().view; return v.srcBox.querySelector('.code').textContent.length === v.data.text.length; }")
+    page.evaluate("() => window.__postil.setMode('read')")
+    t0 = time.perf_counter()
+    page.click(".doc.active .doc-gate [data-act='render']")
+    wait_for(lambda: page.evaluate("() => document.querySelectorAll('.doc.active .content > h2').length") > 1000, timeout=60, what="仍然渲染")
+    METRICS["5.5MB 文档：点“仍然渲染”到渲染完成（ms）"] = round((time.perf_counter() - t0) * 1000)
+    # 模式按文件记住，下次打开别停在源码
+    page.evaluate("(p) => { const m = window.__postil.mgr; m.close(m.byPath(p).id, { record: false }); }", p)
+
+
+@case("链接：锚点跳转后 Alt+← / Alt+→ 回退前进；悬停显示去向；危险协议拒绝打开")
+def t_links(app: Postil, doc: str):
+    page = next(iter(app.windows(1).values()))
+    activate(page, doc)
+    page.evaluate("() => window.__postil.setMode('read')")
+    page.evaluate("() => window.__postil.mgr.active().view.scrollToLine(0)")
+    time.sleep(0.3)
+    page.hover(".doc.active a[href='other.md']")
+    tip = wait_for(lambda: page.evaluate("() => { const t = document.getElementById('linktip'); return t.classList.contains('show') && t.textContent; }"), what="链接提示")
+    assert tip.endswith("other.md") and ("\\" in tip or "/" in tip), tip
+    page.mouse.move(5, 300)
+    page.click(".doc.active a[href^='#4-']")
+    wait_for(lambda: in_view(page, "[id='4-查找']"), what="锚点滚动")
+    y_anchor = read_top(page)
+    assert y_anchor > 500, y_anchor
+    page.keyboard.press("Alt+ArrowLeft")
+    wait_for(lambda: read_top(page) < 50, what="后退回到顶部")
+    page.keyboard.press("Alt+ArrowRight")
+    wait_for(lambda: abs(read_top(page) - y_anchor) < 30, what="前进回到锚点")
+    # 危险协议：不弹确认框，直接提示
+    page.evaluate("() => window.__postil.mgr.active().view.scrollToLine(0)")
+    href = page.evaluate("() => document.querySelector('.doc.active a[href^=\"ms-msdt\"]')?.getAttribute('href')")
+    assert href, "ms-msdt 链接被净化掉了，无法测试"
+    page.click(".doc.active a[href^='ms-msdt']")
+    wait_for(lambda: "出于安全考虑" in page.evaluate("() => document.getElementById('toast').textContent"), what="危险协议提示")
+    return f"锚点位于 {y_anchor:.0f}px"
+
+
+@case("切换标签：目录和查找跟随当前标签")
+def t_follow_tab(app: Postil, doc: str):
+    page = next(iter(app.windows(1).values()))
+    other = str(WORK / "docs" / "other.md")
+    app.send(other)
+    Postil.wait_loaded(page, "other.md")
+    st = page.evaluate("() => window.__postil.sidebar()")
+    assert [i["text"] for i in st["items"]] == ["另一份文档"], st["items"]
+    activate(page, doc)
+    assert page.evaluate("() => window.__postil.sidebar().items.length") == 7
+    page.keyboard.press("Control+F")
+    page.keyboard.type("cobalt")
+    wait_for(lambda: page.evaluate("() => window.__postil.find().count") == 3, what="f2.md 里查找")
+    activate(page, other)
+    wait_for(lambda: page.evaluate("() => window.__postil.find().count") == 0, what="切到 other.md 后重新查")
+    page.keyboard.press("Escape")
+
+
+@case("进程空闲时：日志里没有前端错误")
+def t_no_errors(app: Postil, doc: str):
+    log = app.log_text()
+    bad = [l for l in log.splitlines() if "[js-error]" in l or "[error]" in l]
+    assert not bad, bad[:5]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--exe", default=str(ROOT / "host" / "target" / "release" / "postil.exe"))
+    ap.add_argument("--work", default=None)
+    args = ap.parse_args()
+    work = Path(args.work) if args.work else Path(tempfile.mkdtemp(prefix="postil-e2e-f2-"))
+    global WORK
+    WORK = work
+    data = work / "data"
+    shutil.rmtree(data, ignore_errors=True)
+    doc = prepare_docs()
+    app = Postil(Path(args.exe), data)
+    print(f"exe：{app.exe}\n数据目录：{data}")
+    try:
+        t_render(app, doc)
+        if not app.alive():
+            raise SystemExit("应用没有启动")
+        for t in (t_toc, t_find, t_lightbox, t_dblclick, t_incremental, t_lazy_mermaid, t_large, t_gate, t_links, t_follow_tab, t_no_errors):
+            t(app, doc)
+    finally:
+        app.kill()
+    ok = sum(1 for r in RESULTS if r[1])
+    print(f"\n结果：{ok}/{len(RESULTS)} 通过")
+    print("指标：" + json.dumps(METRICS, ensure_ascii=False))
+    (work / "result.json").write_text(json.dumps({"results": RESULTS, "metrics": METRICS}, ensure_ascii=False, indent=1), encoding="utf-8")
+    sys.exit(0 if ok == len(RESULTS) else 1)
+
+
+if __name__ == "__main__":
+    main()
