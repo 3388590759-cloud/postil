@@ -5,7 +5,7 @@ import { el, esc, dirname, debounce, toast, visibleText, linkTip } from './util.
 import { renderDocument, toLocalPath, splitHash, slugify } from './render.js';
 import { renderMermaidBlocks } from './mermaid.js';
 import { LineMap, flash } from './linemap.js';
-import { openLightbox } from './lightbox.js';
+import { openLightbox, closeLightboxOf } from './lightbox.js';
 
 const { morphdom } = window.PostilV;
 
@@ -21,7 +21,8 @@ export const REFRESH_MS = 300;
 
 const CJK_RE = /[㐀-鿿豈-﫿\u{20000}-\u{2fa1f}]/gu;
 const WORD_RE = /[A-Za-z0-9À-ɏ]+(?:['’.\-][A-Za-z0-9À-ɏ]+)*/g;
-const STATS_SKIP = '.katex-mathml, .mermaid-src, .ln, .code-head, .front-matter, .ct-en';
+// 提示卡片的英文标题只在卡片标题里隐藏（主题 .callout-title .ct-en），正文里同名的元素照常统计
+const STATS_SKIP = '.katex-mathml, .mermaid-src, .ln, .code-head, .front-matter, .callout-title .ct-en';
 /** 锚点跳转后闪一下的块：标题、段落、列表项（脚注）、表格行等 */
 const FLASH_BLOCK = 'h1, h2, h3, h4, h5, h6, p, li, tr, dt, dd, blockquote, pre, .code-block, .mermaid-block, .math-block, figure';
 const ABS_LOCAL = /^([a-zA-Z]:[\\/]|\\\\|\/\/)/;
@@ -46,6 +47,13 @@ function keepNode(from, to) {
 }
 
 const nodeKey = (n) => (n.getAttribute && (n.getAttribute('data-key') || n.id)) || undefined;
+
+/** 展开包住 el 的所有折叠 details；返回是否展开了 */
+function openDetails(el) {
+  let n = 0;
+  for (let d = el.closest('details:not([open])'); d; d = d.parentElement && d.parentElement.closest('details:not([open])')) { d.open = true; n++; }
+  return n > 0;
+}
 
 export class DocView {
   /**
@@ -201,17 +209,22 @@ export class DocView {
       this.tab.jump = null;
       flashIt = true;
     }
-    // 跨文档链接 a.md#节：定位到锚点所在的块，后面图表绘制完成后的重新定位也按这一行
+    // 跨文档链接 a.md#节：定位到锚点所在的块，后面图表绘制完成后的重新定位也按这一行。
+    // 和已打开的文档点锚点一样：先展开外层折叠块，到位后闪一下
+    let anchorEl = null;
     if (this.tab.anchor) {
-      const a = this.findAnchor(this.tab.anchor);
+      anchorEl = this.findAnchor(this.tab.anchor);
       this.tab.anchor = null;
-      const ln = a && Number(a.closest('[data-line]')?.getAttribute('data-line'));
+      // 先展开折叠块，行号定位才量得到位置
+      if (anchorEl && openDetails(anchorEl)) this.map.invalidate();
+      const ln = anchorEl && Number(anchorEl.closest('[data-line]')?.getAttribute('data-line'));
       if (Number.isFinite(ln)) this.tab.line = ln;
     }
     this.targetLine = this.tab.line || 0;
     this.userTouched = false;
     if (this.visible()) this.scrollToLine(this.targetLine);
     if (flashIt) setTimeout(() => this.map.flashLine(this.targetLine), 60);
+    if (anchorEl && this.visible()) setTimeout(() => this.flashAnchor(anchorEl), 60);
   }
 
   /** 增量渲染：新内容和页面逐节点比对（morphdom），只改变化的部分 */
@@ -330,13 +343,23 @@ export class DocView {
     const b = line + 1 < starts.length ? starts[line + 1] - 1 : tn.length;
     if (b <= a) return fallback;
     const c = Math.max(0, Math.min(col, b - a));
+    // 直接量插入点（折叠的 Range）：字符矩形的左边只在从左到右的文字里是“字符前”，
+    // 希伯来文、阿拉伯文等从右向左的文字正好相反
     const r = document.createRange();
+    r.setStart(tn, a + c);
+    r.collapse(true);
+    let rect = r.getClientRects()[0];
     let x;
-    if (c < b - a) { r.setStart(tn, a + c); r.setEnd(tn, a + c + 1); }
-    else { r.setStart(tn, b - 1); r.setEnd(tn, b); }
-    const rect = r.getClientRects()[0];
-    if (!rect || !rect.height) return fallback;
-    x = c < b - a ? rect.left : rect.right;
+    if (rect && rect.height) {
+      x = rect.left;
+    } else {
+      // 量不到插入点时按字符矩形估算（只对从左到右的文字准确）
+      if (c < b - a) { r.setStart(tn, a + c); r.setEnd(tn, a + c + 1); }
+      else { r.setStart(tn, b - 1); r.setEnd(tn, b); }
+      rect = r.getClientRects()[0];
+      if (!rect || !rect.height) return fallback;
+      x = c < b - a ? rect.left : rect.right;
+    }
     const pr = this.src.getBoundingClientRect();
     return { top: rect.top - pr.top + this.src.scrollTop, h: rect.height, x: x - pr.left + this.src.scrollLeft };
   }
@@ -440,9 +463,15 @@ export class DocView {
     return Math.max(0, line + off);
   }
 
-  /** 图片或图表在源码里的行：图表取代码第一行，图片按它在段落里的纵向位置估算 */
+  /**
+   * 图片或图表在源码里的行：图表取代码第一行；图片取渲染时记下的源码行（render.js 的 imgLines），
+   * 没有记下的按它在所在块里的纵向位置估算
+   */
   lineOfFigure(fig) {
     if (!this.data || this.gated) return null;
+    // 分行写的并排图片、HTML 块里的图片各自定位
+    const own = fig.getAttribute('data-src-line');
+    if (own != null && this.content.contains(fig)) return Number(own);
     const blk = fig.matches('[data-line]') ? fig : fig.closest('[data-line]');
     if (!blk || !this.content.contains(blk)) return null;
     if (blk.classList.contains('mermaid-block')) {
@@ -473,7 +502,7 @@ export class DocView {
   /** 跳到页面里的某个元素（目录、锚点、查找）：折叠的 details 先展开；分屏时源码一起跳 */
   goToElement(target, { smooth = true, offset = 12 } = {}) {
     this.touch();
-    for (let d = target.closest('details:not([open])'); d; d = d.parentElement && d.parentElement.closest('details:not([open])')) d.open = true;
+    openDetails(target);
     const behavior = smooth ? 'smooth' : 'instant';
     if (this.tab.mode !== 'source') this.read.scrollTo({ top: Math.max(0, this.map.top(target) - offset), behavior });
     if (this.tab.mode !== 'read') {
@@ -505,6 +534,9 @@ export class DocView {
 
   /** 切换标签时：隐藏前记住像素位置，显示后原样恢复 */
   beforeHide() {
+    // 切走标签：还没弹出的大图不再弹出，已经打开的一起关闭
+    clearTimeout(this.lbTimer);
+    closeLightboxOf(this);
     if (this.data) this.tab.line = this.currentLine();
     this.saved = { read: this.read.scrollTop, src: this.src.scrollTop };
     linkTip(null);
@@ -601,7 +633,7 @@ export class DocView {
       if (zoomable.matches('.mermaid-block') && !zoomable.querySelector('.mermaid-svg svg')) return;
       this.lbTimer = setTimeout(() => {
         const line = this.lineOfFigure(zoomable);
-        openLightbox(zoomable, line == null ? {} : { onSource: () => this.revealSource(line) });
+        openLightbox(zoomable, line == null ? { owner: this } : { owner: this, onSource: () => this.revealSource(line) });
       }, 220);
     }
   }
@@ -676,7 +708,11 @@ export class DocView {
       return;
     }
     this.goToElement(target);
-    // 跳到哪里闪一下，免得找不到（脚注、表格里的锚点尤其需要）
+    this.flashAnchor(target);
+  }
+
+  /** 锚点跳到的块闪一下，免得找不到（脚注、表格里的锚点尤其需要） */
+  flashAnchor(target) {
     const blk = target.closest(FLASH_BLOCK) || target;
     if (this.tab.mode !== 'source' && this.content.contains(blk)) flash(blk);
   }
@@ -685,6 +721,7 @@ export class DocView {
     this.saveLine.cancel();
     this.refreshSoon.cancel();
     clearTimeout(this.lbTimer);
+    closeLightboxOf(this);
     this.io.disconnect();
     this.map.dispose();
     this.el.remove();

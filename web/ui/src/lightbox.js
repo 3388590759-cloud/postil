@@ -11,7 +11,13 @@ let st = null;
 let lastFocus = null;
 /** 打开时的原始元素和“定位源码”的回调 */
 let origin = null, onSource = null;
+/** 打开大图的文档视图：它被切走或关闭时，大图一起关闭 */
+let owner = null;
 let lastCopy = null;
+/** 复制序号：只有最后发起的那次复制可以写剪贴板、出提示 */
+let copySeq = 0;
+/** 剪贴板出口：默认系统剪贴板；测试换成内存出口，不碰测试机用户的剪贴板 */
+let clip = null;
 
 function build() {
   if (box) return;
@@ -131,6 +137,7 @@ function zoomBy(f) {
 /**
  * 打开：img 元素或 .mermaid-block
  * @param opts.onSource 点“定位源码”时调用（灯箱先关闭）；不传则不显示这个按钮
+ * @param opts.owner    打开大图的文档视图，见 closeLightboxOf
  */
 export function openLightbox(src, opts = {}) {
   build();
@@ -161,6 +168,7 @@ export function openLightbox(src, opts = {}) {
   item.style.height = h + 'px';
   st = { x: 0, y: 0, s: 1, w, h, vector };
   origin = src;
+  owner = opts.owner || null;
   onSource = typeof opts.onSource === 'function' ? opts.onSource : null;
   srcBtn.hidden = !onSource;
   copyBtn.textContent = '复制图片';
@@ -176,9 +184,18 @@ export function closeLightbox() {
   item.replaceChildren();
   st = null;
   origin = null;
+  owner = null;
   onSource = null;
   if (lastFocus && lastFocus.focus) lastFocus.focus({ preventScroll: true });
 }
+
+/** 文档视图被切走或关闭时调用：大图是它打开的就一起关闭，“定位源码”不会改到看不见的文档 */
+export function closeLightboxOf(view) {
+  if (view && view === owner) closeLightbox();
+}
+
+/** 换剪贴板出口（测试用）；传 null 恢复系统剪贴板 */
+export function useClipboard(impl) { clip = impl || null; }
 
 export const lightboxOpen = () => !!box && !box.hidden;
 
@@ -242,12 +259,20 @@ async function toPng(src) {
   return { blob, w: cw, h: ch };
 }
 
-/** 把当前看的图复制为 PNG；成功返回 { w, h, bytes }，失败返回 null（已提示原因） */
+/**
+ * 把当前看的图复制为 PNG；成功返回 { w, h, bytes }，失败返回 null（已提示原因）。
+ * 连续复制时只有最后一次生效：较早的那次被取代后不写剪贴板、不出提示，也返回 null
+ */
 export async function copyImage(src = origin) {
   if (!src) return null;
+  const seq = ++copySeq;
+  const stale = () => seq !== copySeq;
   try {
     const { blob, w, h } = await toPng(src);
-    await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+    // 生成 PNG 期间又发起了新的复制：这次作废。剪贴板按调用顺序写入，旧的不会再盖掉新的
+    if (stale()) return null;
+    await (clip || navigator.clipboard).write([new ClipboardItem({ 'image/png': blob })]);
+    if (stale()) return null;
     lastCopy = { w, h, bytes: blob.size, at: Date.now() };
     if (copyBtn && src === origin) {
       copyBtn.textContent = '已复制';
@@ -256,6 +281,7 @@ export async function copyImage(src = origin) {
     toast(`已复制图片（${w} × ${h}）`);
     return lastCopy;
   } catch (e) {
+    if (stale()) return null;
     const msg = e && e.name === 'SecurityError'
       ? '这张图片来自网络，对方不允许读取，无法复制为图片'
       : '复制图片失败：' + ((e && e.message) || e);

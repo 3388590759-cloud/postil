@@ -145,6 +145,34 @@ function lineAttrs(state) {
   }
 }
 
+// 图片单独记源码行（data-src-line，看大图的“定位源码”用）。块级的 data-line 只到段落：
+// 分行写的并排图片、HTML 块里的 <img>（HTML 块原样输出，块上的 data-line 不会出现在页面里）靠它区分。
+// 不用 data-line：行号映射、目录、双击都按 [data-line] 取块，图片带上会改变阅读位置的换算。
+// 必须排在提示卡片规则（会删掉开头的 [!NOTE] 和换行）和中文换行规则（会把软换行改成空文字）前面
+function markHtmlImgs(html, line) {
+  return html.replace(/<img\b|\n/gi, (m) => {
+    if (m === '\n') { line++; return m; }
+    return `${m} data-src-line="${line}"`;
+  });
+}
+
+function imgLines(state) {
+  for (const t of state.tokens) {
+    if (!t.map) continue;
+    if (t.type === 'html_block') { t.content = markHtmlImgs(t.content, t.map[0]); continue; }
+    if (t.type !== 'inline' || !t.children) continue;
+    let ln = t.map[0];
+    for (const c of t.children) {
+      if (c.type === 'softbreak' || c.type === 'hardbreak') ln++;
+      else if (c.type === 'image') c.attrSet('data-src-line', String(ln));
+      else if (c.type === 'html_inline') {
+        c.content = markHtmlImgs(c.content, ln);
+        ln += (c.content.match(/\n/g) || []).length;
+      }
+    }
+  }
+}
+
 // 超过这个长度的代码块不做语法高亮（整篇几 MB 的 JSON、日志也是一个代码块，高亮会卡住页面）
 const HIGHLIGHT_MAX = 300000;
 
@@ -200,6 +228,7 @@ function createMd() {
   md.use(anchor, { slugify, tabIndex: false });
   md.use(taskLists, { label: true });
   md.use(footnote);
+  md.core.ruler.push('postil_img_lines', imgLines);
   md.core.ruler.push('postil_callout', calloutRule);
   md.core.ruler.push('postil_cjk_break', cjkSoftBreak);
   md.core.ruler.push('postil_lines', lineAttrs);

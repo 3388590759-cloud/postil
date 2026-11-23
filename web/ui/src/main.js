@@ -6,7 +6,7 @@ import { appearance } from './docview.js';
 import { showMenu, closeMenu } from './menu.js';
 import { Sidebar } from './sidebar.js';
 import { FindBar } from './find.js';
-import { lightboxKey, lightboxOpen, lightboxState, closeLightbox, copyImage } from './lightbox.js';
+import { lightboxKey, lightboxOpen, lightboxState, closeLightbox, copyImage, useClipboard } from './lightbox.js';
 import { VERSION } from './version.js';
 
 const MODE_NAMES = { read: '阅读', source: '源码', split: '分屏' };
@@ -297,6 +297,8 @@ async function boot() {
     mgr.add(init.tabs, { activeIndex: init.active ?? init.tabs.length - 1, activate: true });
   } else {
     mgr.showStart();
+    // 没有标签的窗口（只有工作区或全空）也上报一次，把启动时实际采用的侧栏设置记进本窗口的会话
+    mgr.changed(true);
   }
   readyResolve();
   // 首屏渲染好再显示窗口，避免白屏闪烁；最多等 1.5 秒
@@ -335,6 +337,7 @@ window.__postil = {
   lightbox: () => lightboxState(),
   closeLightbox,
   copyImage,
+  useClipboard,
   status: () => Array.from(document.querySelectorAll('#statusbar .sb-item')).map((x) => x.textContent).filter(Boolean),
   detach: (id, x, y) => mgr.detach(mgr.tabs.find((t) => t.id === id), [x, y]),
   move: (id, to) => mgr.move(id, to),
