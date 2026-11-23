@@ -1,4 +1,5 @@
-"""F2 阅读视图端到端测试：渲染能力、目录、页内查找、看大图、双击跳源码、增量渲染、图表懒渲染、大文档、链接。
+"""F2 阅读视图端到端测试：渲染能力、目录、页内查找、看大图、双击跳源码、增量渲染、图表懒渲染、大文档、链接，
+以及侧栏按窗口记住（F9-04）、窄窗口时侧栏浮层。
 
 用法：
   python -X utf8 tests/e2e/test_f2.py [--exe host/target/release/postil.exe] [--work <临时目录>]
@@ -11,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -161,14 +163,14 @@ def t_render(app: Postil, doc: str):
     return f"{len(checks)} 项 + Mermaid + 图片"
 
 
-@case("目录：标题层级、点击跳转、滚动时高亮当前章节、折叠、Ctrl+B 开关侧栏并记住")
+@case("目录：标题层级（开头唯一的一级标题不进目录）、点击跳转、滚动时高亮当前章节、折叠、Ctrl+B 开关侧栏并记住")
 def t_toc(app: Postil, doc: str):
     page = next(iter(app.windows(1).values()))
     page.evaluate("() => window.__postil.toggleSidebar(true)")
     st = page.evaluate("() => window.__postil.sidebar()")
     texts = [i["text"] for i in st["items"]]
-    assert texts == ["F2 阅读视图测试", "1 概述", "2 代码", "2.1 子节", "3 图表", "4 查找", "5 末节"], texts
-    assert [i["depth"] for i in st["items"]] == [0, 1, 1, 2, 1, 1, 1], st["items"]
+    assert texts == ["1 概述", "2 代码", "2.1 子节", "3 图表", "4 查找", "5 末节"], texts
+    assert [i["depth"] for i in st["items"]] == [0, 0, 1, 0, 0, 0], st["items"]
     # 点击“4 查找”：标题滚到视口顶部，目录高亮它
     page.click(".toc-item:has-text('4 查找')")
     wait_for(lambda: in_view(page, "[id='4-查找']"), what="标题进入视口")
@@ -182,9 +184,9 @@ def t_toc(app: Postil, doc: str):
     # 折叠“2 代码”：子节隐藏，当前章节落在被折叠的父项上
     page.click(".toc-item:has-text('2 代码') .toc-tw")
     st = page.evaluate("() => window.__postil.sidebar()")
-    assert st["shown"] == 6 and st["currentText"] == "2 代码", st
+    assert st["shown"] == 5 and st["currentText"] == "2 代码", st
     page.click(".toc-item:has-text('2 代码') .toc-tw")
-    assert page.evaluate("() => window.__postil.sidebar().shown") == 7
+    assert page.evaluate("() => window.__postil.sidebar().shown") == 6
     # 源码模式下按行号高亮
     page.evaluate("() => window.__postil.setMode('source')")
     page.evaluate("(l) => window.__postil.mgr.active().view.scrollToLine(l)", LINES["find_para"])
@@ -196,8 +198,13 @@ def t_toc(app: Postil, doc: str):
     assert page.evaluate("() => document.getElementById('sidebar').hidden") is True
     saved = json.loads(page.evaluate("() => localStorage.getItem('postil.sidebar')"))
     assert saved["open"] is False, saved
+    # 同时上报给 Rust，按窗口记进会话（F9-04）
+    label = page.evaluate("() => window.__postil.label")
+    side = lambda: next(w["side"] for w in app.debug_state(page)["windows"] if w["label"] == label)  # noqa: E731
+    wait_for(lambda: (side() or {}).get("open") is False, what="Rust 收到侧栏状态")
     page.keyboard.press("Control+B")
     assert page.evaluate("() => document.getElementById('sidebar').hidden") is False
+    wait_for(lambda: (side() or {}).get("open") is True, what="Rust 收到侧栏状态")
     return f"{len(texts)} 个标题"
 
 
@@ -234,6 +241,9 @@ def t_find(app: Postil, doc: str):
     wait_for(lambda: page.evaluate("() => window.__postil.find().count") == 1, what="跨元素匹配")
     page.fill("#find-input", "不存在的词语")
     wait_for(lambda: page.evaluate("() => window.__postil.find().label") == "无结果", what="无结果")
+    # 提示卡片的英文标题（TIP）在主题里是隐藏的，不能算匹配
+    page.fill("#find-input", "TIP")
+    wait_for(lambda: page.evaluate("() => window.__postil.find().label") == "无结果", what="隐藏的卡片标题不算匹配")
     # 源码模式查源码（含 Markdown 标记）
     page.evaluate("() => window.__postil.setMode('source')")
     page.fill("#find-input", "**加粗**")
@@ -250,7 +260,7 @@ def t_find(app: Postil, doc: str):
     page.keyboard.press("Escape")
 
 
-@case("看大图：点击图片打开，滚轮缩放、拖动、Esc 关闭；Mermaid 图同样可以看大图")
+@case("看大图：点击图片打开，滚轮缩放、拖动、复制图片、Esc 关闭；Mermaid 图同样可以看大图，并能定位源码")
 def t_lightbox(app: Postil, doc: str):
     page = next(iter(app.windows(1).values()))
     page.evaluate("() => window.__postil.mgr.active().view.scrollToLine(0)")
@@ -269,6 +279,18 @@ def t_lightbox(app: Postil, doc: str):
     x1 = page.evaluate("() => window.__postil.lightbox().x")
     assert abs(x1 - x0 - 60) < 2, (x0, x1)
     assert page.evaluate("() => window.__postil.lightbox() !== null"), "拖动后不应关闭"
+    # 复制图片：写进系统剪贴板的是原始尺寸的 PNG。窗口不在前台，用 CDP 让页面认为自己有焦点
+    cdp = page.context.new_cdp_session(page)
+    cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
+    t0 = time.time() * 1000
+    page.click(".lightbox .lb-btn:has-text('复制图片')")
+    cp = wait_for(lambda: (lambda c: c if c and c["at"] >= t0 else None)(page.evaluate("() => window.__postil.lightbox().lastCopy")), what="复制图片")
+    assert cp["w"] == 128 and cp["h"] == 128 and cp["bytes"] > 100, cp
+    wait_for(lambda: "已复制图片" in page.evaluate("() => document.getElementById('toast').textContent"), what="复制提示")
+    clip = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command",
+                           "Add-Type -AssemblyName System.Windows.Forms; $i = [System.Windows.Forms.Clipboard]::GetImage(); if ($i) { $i.Width } else { 0 }"],
+                          capture_output=True, text=True, timeout=30)
+    assert clip.stdout.strip() == "128", ("剪贴板里的图片", clip.stdout, clip.stderr)
     page.keyboard.press("Escape")
     assert page.evaluate("() => window.__postil.lightbox()") is None
     # Mermaid：矢量图，适应窗口
@@ -276,14 +298,28 @@ def t_lightbox(app: Postil, doc: str):
     wait_for(lambda: page.evaluate("() => !!document.querySelector('.doc.active .mermaid-block svg')"), what="Mermaid")
     page.click(".doc.active .mermaid-block")
     st = wait_for(lambda: page.evaluate("() => window.__postil.lightbox()"), what="图表灯箱")
-    assert st["vector"] and st["w"] > 50, st
+    assert st["vector"] and st["w"] > 50 and st["source"], st
+    # 矢量图按 2 倍分辨率复制
+    t0 = time.time() * 1000
+    page.keyboard.press("Control+C")
+    cp = wait_for(lambda: (lambda c: c if c and c["at"] >= t0 else None)(page.evaluate("() => window.__postil.lightbox().lastCopy")), what="复制图表")
+    assert abs(cp["w"] - st["w"] * 2) <= 1, (cp, st["w"])
     # 点击空白处关闭
     page.mouse.click(3, 3)
     wait_for(lambda: page.evaluate("() => window.__postil.lightbox()") is None, what="点空白关闭")
-    return f"图片放大到 {s1 * 100:.0f}%"
+    # 定位源码：关闭灯箱，切到源码，光标在图表代码的第一行
+    page.click(".doc.active .mermaid-block")
+    wait_for(lambda: page.evaluate("() => window.__postil.lightbox()"), what="图表灯箱")
+    page.click(".lightbox .lb-btn:has-text('定位源码')")
+    a = wait_for(lambda: (lambda x: x if x["mode"] == "source" else None)(Postil.active(page)), what="定位源码")
+    assert page.evaluate("() => window.__postil.lightbox()") is None
+    assert a["srcCursor"] == LINES["mermaid"] + 1, (a["srcCursor"], LINES["mermaid"])
+    cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": False})
+    page.evaluate("() => window.__postil.setMode('read')")
+    return f"图片放大到 {s1 * 100:.0f}%，图表复制为 {cp['w']}×{cp['h']}"
 
 
-@case("双击跳源码：段落、多行段落按位置、代码块按行；分屏时留在分屏")
+@case("双击跳源码：段落、多行段落按位置、代码块按行，光标放在行首；分屏时留在分屏；源码里单击移动光标")
 def t_dblclick(app: Postil, doc: str):
     page = next(iter(app.windows(1).values()))
     v = lambda e: active_view(page, e)  # noqa: E731
@@ -293,6 +329,11 @@ def t_dblclick(app: Postil, doc: str):
     a = wait_for(lambda: (lambda x: x if x["mode"] == "source" else None)(Postil.active(page)), what="切到源码")
     assert a["srcCursor"] == LINES["para_dbl"], (a["srcCursor"], LINES["para_dbl"])
     assert in_view(page, ".src-hl", ".pane-source"), "目标行不在视口内"
+    # 光标在这一行的行首
+    caret = a["srcCaret"]
+    hl_top = page.evaluate("() => parseFloat(document.querySelector('.doc.active .src-hl').style.top)")
+    assert caret and a["srcCol"] == 0 and abs(caret["top"] - hl_top) < 1, (caret, hl_top)
+    assert page.evaluate("() => document.querySelector('.doc.active .src-caret').classList.contains('blink')")
     assert v("window.getSelection().toString()") == ""
     # 源码里标出的就是这一行
     line_text = v("v.data.text.split('\\n')[v.srcCursor]")
@@ -312,6 +353,14 @@ def t_dblclick(app: Postil, doc: str):
     a = wait_for(lambda: (lambda x: x if x["srcCursor"] == LINES["fence"] + 3 else None)(Postil.active(page)), what="代码第 3 行")
     assert a["mode"] == "split", a
     assert v("v.data.text.split('\\n')[v.srcCursor]") == "def third_line():"
+    # 在源码里单击 “def first():” 的第 5 个字符：光标移过去
+    ln = LINES["fence"] + 1
+    pt = page.evaluate("""(l) => { const v = window.__postil.mgr.active().view; const tn = v.srcBox.querySelector('.code').firstChild;
+      const a = v.lineStarts()[l] + 4; const r = document.createRange(); r.setStart(tn, a); r.setEnd(tn, a + 1);
+      const b = r.getBoundingClientRect(); return { x: b.left + 1, y: b.top + b.height / 2 }; }""", ln)
+    page.mouse.click(pt["x"], pt["y"])
+    a = wait_for(lambda: (lambda x: x if x["srcCursor"] == ln else None)(Postil.active(page)), what="单击移动光标")
+    assert a["srcCol"] == 4 and abs(a["srcCaret"]["left"] - (pt["x"] - 1 - page.evaluate("() => document.querySelector('.doc.active .pane-source').getBoundingClientRect().left"))) < 2, a
     page.evaluate("() => window.__postil.setMode('read')")
     return f"段落第 {LINES['para_dbl'] + 1} 行，代码块第 {LINES['fence'] + 4} 行"
 
@@ -473,6 +522,7 @@ def t_links(app: Postil, doc: str):
     assert tip.endswith("other.md") and ("\\" in tip or "/" in tip), tip
     page.mouse.move(5, 300)
     page.click(".doc.active a[href^='#4-']")
+    wait_for(lambda: page.evaluate("() => document.querySelector(\".doc.active [id='4-查找']\").classList.contains('postil-flash')"), what="锚点目标闪一下")
     wait_for(lambda: in_view(page, "[id='4-查找']"), what="锚点滚动")
     y_anchor = read_top(page)
     assert y_anchor > 500, y_anchor
@@ -498,13 +548,102 @@ def t_follow_tab(app: Postil, doc: str):
     st = page.evaluate("() => window.__postil.sidebar()")
     assert [i["text"] for i in st["items"]] == ["另一份文档"], st["items"]
     activate(page, doc)
-    assert page.evaluate("() => window.__postil.sidebar().items.length") == 7
+    assert page.evaluate("() => window.__postil.sidebar().items.length") == 6
     page.keyboard.press("Control+F")
     page.keyboard.type("cobalt")
     wait_for(lambda: page.evaluate("() => window.__postil.find().count") == 3, what="f2.md 里查找")
     activate(page, other)
     wait_for(lambda: page.evaluate("() => window.__postil.find().count") == 0, what="切到 other.md 后重新查")
     page.keyboard.press("Escape")
+
+
+def sidebar_st(page):
+    return page.evaluate("() => window.__postil.sidebar()")
+
+
+@case("窄窗口：侧栏浮在正文上面，不挤正文；点目录项、Esc、点别处收起；不改变记住的开关")
+def t_sidebar_float(app: Postil, doc: str):
+    page = next(iter(app.windows(1).values()))
+    activate(page, doc)
+    page.evaluate("() => { window.__postil.setMode('read'); window.__postil.toggleSidebar(true); document.querySelector('.doc.active .pane-read').focus(); }")
+    cdp = page.context.new_cdp_session(page)
+    cdp.send("Emulation.setDeviceMetricsOverride", {"width": 700, "height": 640, "deviceScaleFactor": 0, "mobile": False})
+    try:
+        st = wait_for(lambda: (lambda s: s if s["floating"] else None)(sidebar_st(page)), what="切到浮层")
+        assert st["visible"] is False and st["open"] is True, st
+        w0 = page.evaluate("() => document.getElementById('views').clientWidth")
+        page.keyboard.press("Control+B")
+        st = sidebar_st(page)
+        assert st["visible"] is True and st["open"] is True, st
+        assert page.evaluate("() => getComputedStyle(document.getElementById('sidebar')).position") == "absolute"
+        assert page.evaluate("() => document.getElementById('views').clientWidth") == w0, "浮层不应挤占正文"
+        page.click(".toc-item:has-text('3 图表')")
+        wait_for(lambda: not sidebar_st(page)["visible"], what="点目录项后收起")
+        wait_for(lambda: in_view(page, "[id='3-图表']"), what="跳到 3 图表")
+        page.keyboard.press("Control+B")
+        assert sidebar_st(page)["visible"] is True
+        page.keyboard.press("Escape")
+        assert sidebar_st(page)["visible"] is False
+        page.keyboard.press("Control+B")
+        box = page.query_selector(".tabbar-fill").bounding_box()
+        page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        wait_for(lambda: not sidebar_st(page)["visible"], what="点别处收起")
+        assert json.loads(page.evaluate("() => localStorage.getItem('postil.sidebar')"))["open"] is True
+    finally:
+        cdp.send("Emulation.clearDeviceMetricsOverride")
+    st = wait_for(lambda: (lambda s: s if not s["floating"] else None)(sidebar_st(page)), what="恢复停靠")
+    assert st["visible"] is True and st["open"] is True, st
+    return f"正文宽 {w0}px 不变"
+
+
+@case("侧栏按窗口记住（F9-04）：两个窗口各自的开关和宽度，重启后分别恢复；新窗口沿用最近一次的设置")
+def t_sidebar_window(app: Postil, doc: str):
+    page = next(iter(app.windows(1).values()))
+    activate(page, doc)
+    page.evaluate("() => { window.__postil.setMode('read'); window.__postil.toggleSidebar(true); }")
+    # 拖动侧栏右边缘调宽（CDP 鼠标事件只发给页面）
+    g = page.query_selector("#sidebar .side-resizer").bounding_box()
+    w_before = sidebar_st(page)["width"]
+    page.mouse.move(g["x"] + g["width"] / 2, g["y"] + 200)
+    page.mouse.down()
+    page.mouse.move(g["x"] + g["width"] / 2 + 60, g["y"] + 200, steps=5)
+    page.mouse.up()
+    w1 = sidebar_st(page)["width"]
+    assert abs(w1 - w_before - 60) <= 2, (w_before, w1)
+    # 第二个窗口：沿用最近一次的设置（打开、同样宽），然后收起
+    other = str(WORK / "docs" / "other.md")
+    app.send("--new-window", other)
+    wins = app.windows(2, timeout=20)
+    l1 = page.evaluate("() => window.__postil.label")
+    l2 = next(l for l in wins if l != l1)
+    p2 = wins[l2]
+    Postil.wait_loaded(p2, "other.md")
+    st2 = sidebar_st(p2)
+    assert st2["open"] is True and st2["width"] == w1, st2
+    p2.evaluate("() => window.__postil.toggleSidebar(false)")
+    sides = lambda: {w["label"]: w["side"] for w in app.debug_state(page)["windows"]}  # noqa: E731
+    wait_for(lambda: (lambda s: s if (s.get(l1) or {}).get("width") == w1 and (s.get(l2) or {}).get("open") is False else None)(sides()), what="两个窗口的侧栏状态")
+    time.sleep(1.5)  # 等写盘
+    app.kill()
+    sess = app.read_json("session.json")
+    got = sorted((w.get("side") or {}).get("open") for w in sess["windows"])
+    assert got == [False, True], sess["windows"]
+    app.launch()
+    wins = app.windows(2, timeout=20)
+    res = {}
+    for p in wins.values():
+        a = Postil.wait_loaded(p)
+        res[Path(a["path"]).name] = sidebar_st(p)
+    assert res["f2.md"]["open"] is True and res["f2.md"]["width"] == w1, res
+    assert res["other.md"]["open"] is False, res
+    assert all(p.evaluate("() => document.getElementById('sidebar').hidden") == (n == "other.md")
+               for n, p in ((Postil.active(p)["path"].split("\\")[-1], p) for p in wins.values())), "侧栏显示和记住的不一致"
+    # 收尾：关掉第二个窗口，只留一个
+    for p in wins.values():
+        if Postil.active(p)["path"].endswith("other.md"):
+            p.evaluate("() => window.__TAURI__.core.invoke('close_window', { merged: false })")
+    app.windows(1, timeout=10)
+    return f"窗口一宽 {w1}px 打开，窗口二收起"
 
 
 @case("进程空闲时：日志里没有前端错误")
@@ -531,7 +670,8 @@ def main():
         t_render(app, doc)
         if not app.alive():
             raise SystemExit("应用没有启动")
-        for t in (t_toc, t_find, t_lightbox, t_dblclick, t_incremental, t_lazy_mermaid, t_large, t_gate, t_links, t_follow_tab, t_no_errors):
+        for t in (t_toc, t_find, t_lightbox, t_dblclick, t_incremental, t_lazy_mermaid, t_large, t_gate, t_links, t_follow_tab,
+                  t_sidebar_float, t_sidebar_window, t_no_errors):
             t(app, doc)
     finally:
         app.kill()
