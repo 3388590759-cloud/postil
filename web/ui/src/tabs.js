@@ -240,7 +240,8 @@ export class TabManager {
   async confirmCloseWindow() {
     const dirty = this.tabs.filter((t) => t.view && t.view.dirty);
     if (dirty.length === 1) this.activate(dirty[0].id);
-    if (!(await confirmClose(dirty.map((t) => t.view)))) return false;
+    // 全部交进去：选“保存”后，保存期间在其他标签里的新输入也要存完再关
+    if (!(await confirmClose(this.tabs.map((t) => t.view)))) return false;
     this.reportDirty();
     await invoke('close_window', { merged: false, force: true });
     return true;
@@ -484,10 +485,15 @@ export class TabManager {
     if (!t.path) { if (this.tabs.length > 1) this.close(t.id, { record: false }); return { action: 'none' }; }
     const last = this.tabs.length === 1;
     const state = this.serialize(t);
-    // 未保存的内容跟着标签走：先写进备份，接收的窗口按原标签 id 取回（F3-05 的备份机制）
-    if (t.view && t.view.dirty && !last) {
+    // 未保存的内容跟着标签走：先写进备份，接收的窗口按原标签 id 取回（F3-05 的备份机制）。
+    // 窗口里只剩这一个标签时也要写：落在别的窗口上同样会移走。写不成就不移，免得源标签关了、内容没跟过去
+    if (t.view && t.view.dirty) {
       t.view.backupVer = null;
-      await t.view.writeBackup();
+      const err = await t.view.writeBackup();
+      if (err) {
+        toast(`标签没有移动：未保存的修改没能随它带走（${err}）`, { error: true, ms: 6000 });
+        return { action: 'none', error: err };
+      }
       state.draftFrom = t.id;
     }
     let r;

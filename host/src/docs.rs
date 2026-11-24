@@ -1,7 +1,8 @@
 //! 读写文档：编码识别（BOM → UTF-8 → chardetng 猜测）、换行符识别、按扩展名区分文档类型；
 //! 保存时按原编码写出、检查磁盘上的文件是否已被外部修改、原子替换（F3-04、F3-06）
-use encoding_rs::{EncoderResult, Encoding, GB18030, GBK, UTF_16BE, UTF_16LE, UTF_8};
+use encoding_rs::{EncoderResult, Encoding, GB18030, GBK, ISO_2022_JP, UTF_16BE, UTF_16LE, UTF_8};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -266,6 +267,66 @@ pub fn encode(text: &str, encoding: &str, bom: bool) -> Result<(Vec<u8>, String,
     Err(unmappable_msg(text, enc))
 }
 
+/// 非 UTF 编码里同一个字可能有几种合法字节（如 Shift_JIS 的 ED 40 与 FA 5C 都是“纊”），整篇按解码后的文字重新编码
+/// 会改写没编辑过的地方：文字和原来某一行完全相同的行直接用原来的字节，其余的行按 encoding 编码。
+/// bytes 是 encode 整篇编码的结果（已确认没有写不出的字符），orig 是编辑所基于的磁盘原文
+fn keep_lines(bytes: Vec<u8>, text: &str, encoding: &str, orig: &[u8]) -> Vec<u8> {
+    let Some(enc) = encoding_of(encoding) else { return bytes };
+    // UTF 系列一字一码；ISO-2022-JP 有切换状态，不能逐行解码
+    if enc == UTF_8 || enc == UTF_16LE || enc == UTF_16BE || enc == ISO_2022_JP {
+        return bytes;
+    }
+    // 原文没有一字多码：整篇编码的结果在没改的地方已经和原来一样
+    let (decoded, _) = enc.decode_without_bom_handling(orig);
+    if enc.encode(&decoded).0.as_ref() == orig {
+        return bytes;
+    }
+    let mut pool: HashMap<String, VecDeque<&[u8]>> = HashMap::new();
+    for line in split_lines(orig) {
+        let (s, bad) = enc.decode_without_bom_handling(line);
+        if !bad {
+            pool.entry(s.into_owned()).or_default().push_back(line);
+        }
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    for line in split_lines(text.as_bytes()) {
+        // UTF-8 只在 \n、\r 处切开，一定落在字符边界上
+        let s = std::str::from_utf8(line).unwrap_or_default();
+        match pool.get_mut(s).and_then(|q| q.pop_front()) {
+            Some(b) => out.extend_from_slice(b),
+            None => out.extend_from_slice(&enc.encode(s).0),
+        }
+    }
+    out
+}
+
+/// 按 \n 和单独的 \r 切行，行尾留在行内。ASCII 兼容的编码里 0x0A、0x0D 不会出现在多字节字符中间
+fn split_lines(b: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < b.len() {
+        let end = match b[i] {
+            b'\n' => Some(i + 1),
+            b'\r' if b.get(i + 1) == Some(&b'\n') => Some(i + 2),
+            b'\r' => Some(i + 1),
+            _ => None,
+        };
+        match end {
+            Some(e) => {
+                out.push(&b[start..e]);
+                start = e;
+                i = e;
+            }
+            None => i += 1,
+        }
+    }
+    if start < b.len() {
+        out.push(&b[start..]);
+    }
+    out
+}
+
 /// 列出写不出的字符（最多 5 个，去重）和第一个所在的行
 fn unmappable_msg(text: &str, enc: &'static Encoding) -> String {
     let mut encoder = enc.new_encoder();
@@ -330,41 +391,87 @@ pub struct SaveRes {
 pub fn save_doc(req: &SaveReq) -> Result<SaveRes, String> {
     let p = Path::new(&req.path);
     let refused = |status| SaveRes { status, hash: String::new(), mtime: 0, size: 0, encoding: req.encoding.clone(), bom: req.bom };
-    if !req.force {
-        if let Some(expect) = &req.expect {
-            match read_retry(p) {
-                Ok(b) if hash_bytes(&b) != *expect => return Ok(refused("modified")),
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(refused("deleted")),
-                Err(e) => return Err(io_msg(&e)),
-            }
+    // 用户确认覆盖时不再核对
+    let expect = if req.force { None } else { req.expect.as_deref() };
+    // 写之前先核对一次：已经不一致就不必写临时文件。读到的原文留给 keep_lines 保留没改的行
+    let mut orig = None;
+    if let Some(expect) = expect {
+        match read_retry(p) {
+            Ok(b) if hash_bytes(&b) != expect => return Ok(refused("modified")),
+            Ok(b) => orig = Some(b),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(refused("deleted")),
+            Err(e) => return Err(io_msg(&e)),
         }
     }
-    let (bytes, encoding, bom) = encode(&req.text, &req.encoding, req.bom)?;
-    write_doc_file(p, &bytes)?;
+    let (mut bytes, encoding, bom) = encode(&req.text, &req.encoding, req.bom)?;
+    if let Some(o) = &orig {
+        bytes = keep_lines(bytes, &req.text, &encoding, o);
+    }
+    // 等待占用、重试替换期间文件可能被别的程序改写或删除：每次替换前都再核对
+    match write_checked(p, &bytes, &|| check(p, expect)) {
+        Ok(()) => {}
+        Err(Fail::Refused(s)) => return Ok(refused(s)),
+        Err(Fail::Io(m)) => return Err(m),
+    }
     let mtime = fs::metadata(p).map(|m| mtime_of(&m)).unwrap_or(0);
     Ok(SaveRes { status: "saved", hash: hash_bytes(&bytes), mtime, size: bytes.len() as u64, encoding, bom })
 }
 
 pub const READONLY_MSG: &str = "文件是只读的，不能覆盖。可以用“另存为”保存到别处";
 
+/// 替换前的核对结果
+enum Check {
+    /// 磁盘上还是编辑所基于的版本（或不需要核对）：可以替换
+    Go,
+    /// 文件被独占、读不到：这一轮先不替换，和替换失败一样稍等重试
+    Busy,
+    /// 已被修改（modified）或删除（deleted）：不能写
+    Refuse(&'static str),
+}
+
+enum Fail {
+    Refused(&'static str),
+    Io(String),
+}
+
+/// 磁盘上的文件是否仍是编辑所基于的版本；expect 为 None（新文件、另存为、确认覆盖）时不核对
+fn check(p: &Path, expect: Option<&str>) -> Check {
+    let Some(expect) = expect else { return Check::Go };
+    match fs::read(p) {
+        Ok(b) if hash_bytes(&b) == expect => Check::Go,
+        Ok(_) => Check::Refuse("modified"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Check::Refuse("deleted"),
+        Err(_) => Check::Busy,
+    }
+}
+
+/// 不核对、直接写（单元测试用）
+#[cfg(test)]
+fn write_doc_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    write_checked(path, data, &|| Check::Go).map_err(|f| match f {
+        Fail::Io(m) => m,
+        Fail::Refused(s) => s.to_string(),
+    })
+}
+
 /// 写文档：同一文件夹里写临时文件 → 刷盘 → 替换原文件（§6.2）。失败时原文件保持不变。
-/// Windows 上用 ReplaceFileW 替换，保留原文件的创建时间、属性和访问权限；符号链接写到它指向的文件
-pub fn write_doc_file(path: &Path, data: &[u8]) -> Result<(), String> {
+/// Windows 上用 ReplaceFileW 替换，保留原文件的创建时间、属性和访问权限；符号链接写到它指向的文件。
+/// 每次替换（包括重试）之前调用 check，拒绝时删掉临时文件，原文件不动
+fn write_checked(path: &Path, data: &[u8], check: &dyn Fn() -> Check) -> Result<(), Fail> {
     let target = match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => fs::canonicalize(path).map_err(|e| io_msg(&e))?,
+        Ok(m) if m.file_type().is_symlink() => fs::canonicalize(path).map_err(|e| Fail::Io(io_msg(&e)))?,
         _ => path.to_path_buf(),
     };
     let exists = match fs::metadata(&target) {
-        Ok(m) if m.is_dir() => return Err("这是一个文件夹".into()),
-        Ok(m) if m.permissions().readonly() => return Err(READONLY_MSG.into()),
+        Ok(m) if m.is_dir() => return Err(Fail::Io("这是一个文件夹".into())),
+        Ok(m) if m.permissions().readonly() => return Err(Fail::Io(READONLY_MSG.into())),
         Ok(_) => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        Err(e) => return Err(io_msg(&e)),
+        Err(e) => return Err(Fail::Io(io_msg(&e))),
     };
     let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
     if !dir.is_dir() {
-        return Err("所在的文件夹不存在".into());
+        return Err(Fail::Io("所在的文件夹不存在".into()));
     }
     let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     // 以点开头、带 .postil- 和 .tmp：文件监视（F6）据此忽略
@@ -375,36 +482,70 @@ pub fn write_doc_file(path: &Path, data: &[u8]) -> Result<(), String> {
     });
     if let Err(e) = written {
         let _ = fs::remove_file(&tmp);
-        return Err(save_io_msg(&e));
+        return Err(Fail::Io(save_io_msg(&e)));
     }
-    let r = if exists { replace_file(&target, &tmp) } else { fs::rename(&tmp, &target) };
-    if let Err(e) = r {
-        // 原文件已经不在了（ReplaceFileW 的少数失败情形）就保留临时文件，不丢内容
-        if target.exists() || !exists {
-            let _ = fs::remove_file(&tmp);
-            return Err(save_io_msg(&e));
+    let r = if exists {
+        replace_file(&target, &tmp, check)
+    } else {
+        match check() {
+            Check::Refuse(s) => Err(Fail::Refused(s)),
+            _ => fs::rename(&tmp, &target).map_err(|e| Fail::Io(save_io_msg(&e))),
         }
-        return Err(format!("{}。内容已写到临时文件：{}", save_io_msg(&e), tmp.display()));
+    };
+    match r {
+        Ok(()) => Ok(()),
+        Err(Fail::Refused(s)) => {
+            let _ = fs::remove_file(&tmp);
+            Err(Fail::Refused(s))
+        }
+        Err(Fail::Io(m)) => {
+            // 原文件已经不在了（ReplaceFileW 的少数失败情形）就保留临时文件，不丢内容
+            if target.exists() || !exists {
+                let _ = fs::remove_file(&tmp);
+                return Err(Fail::Io(m));
+            }
+            Err(Fail::Io(format!("{m}。内容已写到临时文件：{}", tmp.display())))
+        }
     }
-    Ok(())
+}
+
+/// 被其他程序占用（杀毒、索引、AI 工具）时的错误码
+fn busy_code(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33) | Some(1175))
 }
 
 #[cfg(windows)]
-fn replace_file(target: &Path, tmp: &Path) -> io::Result<()> {
+fn replace_file(target: &Path, tmp: &Path, check: &dyn Fn() -> Check) -> Result<(), Fail> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, ReplaceFileW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, REPLACEFILE_IGNORE_MERGE_ERRORS};
     let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
     let (a, b) = (wide(target), wide(tmp));
-    let mut last = None;
+    let mut last: Option<io::Error> = None;
+    // 替换前的最后核对：被改写或删除就放弃；读不到（被独占）就按占用稍等
+    let gate = |last: &mut Option<io::Error>| -> Result<bool, Fail> {
+        match check() {
+            Check::Go => Ok(true),
+            Check::Busy => {
+                *last = Some(io::Error::from_raw_os_error(32));
+                std::thread::sleep(Duration::from_millis(30));
+                Ok(false)
+            }
+            Check::Refuse(s) => Err(Fail::Refused(s)),
+        }
+    };
     for _ in 0..10 {
+        if !gate(&mut last)? {
+            continue;
+        }
         let ok = unsafe { ReplaceFileW(a.as_ptr(), b.as_ptr(), std::ptr::null(), REPLACEFILE_IGNORE_MERGE_ERRORS, std::ptr::null(), std::ptr::null()) };
         if ok != 0 {
             return Ok(());
         }
         let e = io::Error::last_os_error();
+        let busy = busy_code(&e);
         last = Some(e);
-        // 被其他程序（杀毒、索引、AI 工具）短暂占用：稍等重试
-        if matches!(last.as_ref().and_then(|e| e.raw_os_error()), Some(5) | Some(32) | Some(33) | Some(1175)) {
+        // 被其他程序短暂占用：稍等重试
+        if busy {
             std::thread::sleep(Duration::from_millis(30));
             continue;
         }
@@ -412,6 +553,9 @@ fn replace_file(target: &Path, tmp: &Path) -> io::Result<()> {
     }
     // ReplaceFileW 不可用（如部分网络盘）时退回普通的替换式改名
     for _ in 0..5 {
+        if !gate(&mut last)? {
+            continue;
+        }
         let ok = unsafe { MoveFileExW(b.as_ptr(), a.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
         if ok != 0 {
             return Ok(());
@@ -419,15 +563,21 @@ fn replace_file(target: &Path, tmp: &Path) -> io::Result<()> {
         last = Some(io::Error::last_os_error());
         std::thread::sleep(Duration::from_millis(30));
     }
-    Err(last.unwrap_or_else(|| io::Error::other("替换文件失败")))
+    let e = last.unwrap_or_else(|| io::Error::other("替换文件失败"));
+    Err(Fail::Io(save_io_msg(&e)))
 }
 
 #[cfg(not(windows))]
-fn replace_file(target: &Path, tmp: &Path) -> io::Result<()> {
+fn replace_file(target: &Path, tmp: &Path, check: &dyn Fn() -> Check) -> Result<(), Fail> {
+    match check() {
+        Check::Refuse(s) => return Err(Fail::Refused(s)),
+        Check::Busy => return Err(Fail::Io(save_io_msg(&io::Error::from_raw_os_error(32)))),
+        Check::Go => {}
+    }
     if let Ok(m) = fs::metadata(target) {
         let _ = fs::set_permissions(tmp, m.permissions());
     }
-    fs::rename(tmp, target)
+    fs::rename(tmp, target).map_err(|e| Fail::Io(save_io_msg(&e)))
 }
 
 #[derive(Debug, Serialize)]
@@ -584,6 +734,64 @@ mod tests {
         // 没有临时文件留下
         assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn save_rechecks_before_replace() {
+        use std::cell::Cell;
+        let d = tmp_dir("recheck");
+        let f = d.join("a.md");
+        fs::write(&f, b"BASE").unwrap();
+        // 等待替换期间被别的程序改写：不写，原文件不动，不留临时文件
+        assert!(matches!(write_checked(&f, b"LOCAL", &|| Check::Refuse("modified")), Err(Fail::Refused("modified"))));
+        assert_eq!(fs::read(&f).unwrap(), b"BASE");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
+        // 先读不到（被独占），之后核对通过：照常写入
+        let n = Cell::new(0);
+        let busy_twice = || {
+            n.set(n.get() + 1);
+            if n.get() <= 2 { Check::Busy } else { Check::Go }
+        };
+        assert!(write_checked(&f, b"LOCAL", &busy_twice).is_ok());
+        assert_eq!(fs::read(&f).unwrap(), b"LOCAL");
+        assert_eq!(n.get(), 3);
+        // check：按指纹判断
+        let h = hash_bytes(b"LOCAL");
+        assert!(matches!(check(&f, Some(&h)), Check::Go));
+        assert!(matches!(check(&f, Some("0-0")), Check::Refuse("modified")));
+        assert!(matches!(check(&d.join("没有.md"), Some(&h)), Check::Refuse("deleted")));
+        assert!(matches!(check(&f, None), Check::Go));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn keep_lines_preserves_untouched_bytes() {
+        // Shift_JIS 的 ED 40 和 FA 5C 都解码为“纊”；只在第三行 A 后面加 B，前两行的原字节不变
+        let orig = b"\xED\x40\xFA\x5C\r\n\xFA\x5C\r\nA\r\n".to_vec();
+        let d = decode(&orig, Some("Shift_JIS"));
+        assert_eq!(d.text, "纊纊\r\n纊\r\nA\r\n");
+        let text = d.text.replace("A\r\n", "AB\r\n");
+        let (b, n, _) = encode(&text, "Shift_JIS", false).unwrap();
+        assert_ne!(&b[..2], b"\xED\x40", "整篇重新编码会改写 ED 40");
+        assert_eq!(keep_lines(b, &text, &n, &orig), b"\xED\x40\xFA\x5C\r\n\xFA\x5C\r\nAB\r\n");
+        // 没有一字多码的原文：直接用整篇编码的结果
+        let (g, _, _) = encoding_rs::GBK.encode("甲\n乙\n");
+        let (b, _, _) = encode("甲\n丙\n", "GBK", false).unwrap();
+        assert_eq!(keep_lines(b.clone(), "甲\n丙\n", "GBK", &g), b);
+        // 经过 save_doc：磁盘上只多一个 B
+        let dir = tmp_dir("sjis");
+        let f = dir.join("s.md");
+        fs::write(&f, &orig).unwrap();
+        let r = save_doc(&SaveReq { path: f.to_string_lossy().into(), text, encoding: "Shift_JIS".into(), bom: false, expect: Some(hash_bytes(&orig)), force: false }).unwrap();
+        assert_eq!(r.status, "saved");
+        assert_eq!(fs::read(&f).unwrap(), b"\xED\x40\xFA\x5C\r\n\xFA\x5C\r\nAB\r\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lines_split_keeps_terminators() {
+        assert_eq!(split_lines(b"a\r\nb\nc\rd"), vec![&b"a\r\n"[..], b"b\n", b"c\r", b"d"]);
+        assert!(split_lines(b"").is_empty());
     }
 
     #[test]

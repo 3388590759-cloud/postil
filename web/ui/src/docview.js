@@ -46,12 +46,13 @@ const fmtTime = (ms) => {
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 };
 
-/** 文件已经不在时，按扩展名推断文档类型（与 Rust 的 docs::kind_of 一致） */
+/** 按扩展名推断文档类型、高亮语言和只读（与 Rust 的 docs::kind_of 一致）：文件已经不在、另存为换了扩展名时用 */
 function kindOfPath(p) {
   const ext = String(p).split('.').pop().toLowerCase();
-  if (['mmd', 'mermaid'].includes(ext)) return { kind: 'mermaid', lang: '' };
+  const readonly = ext === 'mdx';
+  if (['mmd', 'mermaid'].includes(ext)) return { kind: 'mermaid', lang: '', readonly };
   const code = { dot: 'dot', gv: 'dot', csv: 'plaintext', tsv: 'plaintext', json: 'json', yaml: 'yaml', yml: 'yaml', log: 'plaintext', txt: 'plaintext' };
-  return code[ext] ? { kind: 'code', lang: code[ext] } : { kind: 'markdown', lang: '' };
+  return code[ext] ? { kind: 'code', lang: code[ext], readonly } : { kind: 'markdown', lang: '', readonly };
 }
 
 /** 增量渲染时保留没变的节点：画好的 Mermaid 图、展开的 details、表格的横向滚动标记 */
@@ -119,6 +120,8 @@ export class DocView {
     this.saving = null;
     /** 自动保存遇到冲突或错误后暂停，手动保存成功后恢复 */
     this.autoPaused = false;
+    /** 正在询问关闭（保存 / 不保存 / 取消）：期间不自动保存 */
+    this.closing = false;
     this.autoTimer = 0;
     this.editTimer = 0;
     this.backupTimer = 0;
@@ -371,7 +374,8 @@ export class DocView {
       this.editorP = (async () => {
         await this.ensureLoaded();
         await loadEditor();
-        if (this.disposed || !this.data) return null;
+        // 文件打不开：不缓存这次结果，之后按备份重建了文档（文件已被删除时恢复）还能再建编辑器
+        if (this.disposed || !this.data) { this.editorP = null; return null; }
         if (!this.editor) this.createEditor();
         return this.editor;
       })().catch((e) => {
@@ -439,7 +443,8 @@ export class DocView {
   }
 
   updateDirty() {
-    const d = !!(this.editor && this.editor.isDirty()) || !!this.eolOverride;
+    // 文件已被删除、按备份重建的文档（data.hash 为 null）：重新创建之前一直算未保存
+    const d = !!(this.editor && this.editor.isDirty()) || !!this.eolOverride || (!!this.data && this.data.hash == null);
     if (d === this.dirty) return;
     this.dirty = d;
     if (!d) this.dropBackup();
@@ -460,15 +465,25 @@ export class DocView {
     this.autoTimer = setTimeout(() => { if (this.dirty) saveView(this, { auto: true }); }, settings.editor.autoSaveDelay || 1000);
   }
 
+  /** 关闭询问期间暂停自动保存（“不保存”要保留发起关闭时的磁盘内容）；取消后按设置恢复 */
+  holdAutoSave(on) {
+    this.closing = on;
+    clearTimeout(this.autoTimer);
+    if (!on && this.dirty && settings.editor.autoSave === 'afterDelay') this.autoSaveSoon();
+  }
+
   beginSave() { if (this.editor) this.editor.beginSave(); }
   endSave(ok) { if (this.editor) this.editor.endSave(ok); }
 
-  /** 要写进文件的全文：没改动的地方保留原来的换行符（混合换行的文件新输入的行用出现最多的那种） */
-  outputText() {
+  /**
+   * 要写进文件的全文：没改动的地方保留原来的换行符（混合换行的文件新输入的行用出现最多的那种）。
+   * live：保存进行中时也取当前内容（备份用），否则取保存开始那一刻的
+   */
+  outputText(live = false) {
     const d = this.data;
     if (!this.editor) return d.text;
     const eol = d.eol === 'Mixed' ? dominantEol(d.text) : d.eol;
-    return this.editor.rawText(d.text, eol, this.eolOverride);
+    return this.editor.rawText(d.text, eol, this.eolOverride, live);
   }
 
   /** 保存成功（save.js 调用）：写出的内容成为新的基准 */
@@ -493,6 +508,13 @@ export class DocView {
     if (renamed) {
       this.tab.path = path;
       d.path = path;
+      // 换了扩展名：类型、高亮语言、只读按新文件重新确定，和重新打开这个文件一致
+      Object.assign(d, kindOfPath(path));
+      this.el.dataset.kind = d.kind;
+      if (this.editor) {
+        this.editor.setLanguage(d.kind, d.lang);
+        this.editor.setReadOnly(d.readonly);
+      }
       this.hooks.renamed && this.hooks.renamed(this);
       // 相对路径的图片、链接按新位置解析
       this.update();
@@ -508,6 +530,8 @@ export class DocView {
     this.eolOverride = eol === this.data.eol ? null : eol;
     this.updateDirty();
     if (this.dirty) this.scheduleBackup();
+    // 只转换换行符也算编辑：“停顿后自动保存”照常触发
+    if (this.dirty && settings.editor.autoSave === 'afterDelay') this.autoSaveSoon();
     this.hooks.status(this);
   }
 
@@ -527,20 +551,44 @@ export class DocView {
     this.backupTimer = setTimeout(() => { this.backupTimer = 0; this.writeBackup(); }, BACKUP_MS);
   }
 
-  /** 把未保存的内容写进数据目录的备份；内容没变就不重复写 */
+  /**
+   * 把未保存的内容写进数据目录的备份；内容没变就不重复写。
+   * 返回写不成的原因，成功或不需要写时返回 null（标签拖到别的窗口前据此决定能不能移交）
+   */
   async writeBackup() {
-    if (!this.dirty || !this.editor || !this.data) return;
+    if (!this.dirty || !this.editor || !this.data) return null;
+    // 恢复提示还没处理：备份文件里是上次异常退出留下的内容，不能被新的输入覆盖
+    if (this.pendingBackup) return '这个标签有待处理的恢复提示，请先选择“恢复”或“丢弃”';
     const ver = `${this.editor.version}:${this.eolOverride || ''}`;
-    if (ver === this.backupVer) return;
+    if (ver === this.backupVer) return null;
     this.backupVer = ver;
     try {
-      await invoke('backup_write', { backup: { id: this.tab.id, path: this.tab.path, text: this.editor.text(), eol: this.eolOverride, base: this.baseHash } });
+      await invoke('backup_write', { backup: this.backupData() });
       this.hasBackup = true;
     } catch (e) {
       this.backupVer = null;
-      log('error', `写备份失败：${e}`);
+      // 备份文件写不进去时 Rust 的消息已带“写备份失败：”
+      const msg = String(e);
+      log('error', msg.startsWith('写备份失败') ? msg : `写备份失败：${msg}`);
+      return msg;
     }
     if (!this.dirty) this.dropBackup();
+    return null;
+  }
+
+  /**
+   * 备份的内容。除了全文，还记下编辑器相对上次保存版本的改动（文件没变时按它重放，没改过的地方连同换行符原样保留），
+   * 以及源文件的编码、BOM、换行符和按原换行符还原的全文（源文件被删除后按它重建）
+   */
+  backupData() {
+    const d = this.data;
+    const text = this.editor.text();
+    const raw = this.outputText(true);
+    return {
+      id: this.tab.id, path: this.tab.path, text, eol: this.eolOverride, base: this.baseHash,
+      changes: this.editor.changes ? this.editor.changes.toJSON() : null,
+      file: { encoding: d.encoding, bom: d.bom, eol: d.eol, raw: raw === text ? undefined : raw },
+    };
   }
 
   dropBackup() {
@@ -574,16 +622,21 @@ export class DocView {
   /** 把备份的内容放进编辑器（可以撤销），记为未保存 */
   async applyBackup(b) {
     if (!this.data) {
-      // 文件已经不在：按备份新建一份内存里的文档，保存时提示重新创建或另存为
-      const { kind, lang } = kindOfPath(this.tab.path);
-      this.data = { path: this.tab.path, text: '', encoding: 'UTF-8', bom: false, lossy: false, eol: b.eol || 'CRLF', size: 0, mtime: 0, kind, lang, readonly: false, hash: null };
+      // 文件已经不在：按备份新建一份内存里的文档，保存时提示重新创建或另存为。
+      // 原文（含各处的换行符）、编码、BOM 按备份里记下的源文件信息；V0.3.0 的备份没有这些，按原来的方式从空文档开始
+      const f = b.file;
+      this.data = {
+        path: this.tab.path, text: f ? (f.raw ?? b.text) : '', encoding: (f && f.encoding) || 'UTF-8', bom: !!(f && f.bom),
+        lossy: false, eol: (f && f.eol) || b.eol || 'CRLF', size: 0, mtime: 0, ...kindOfPath(this.tab.path), hash: null,
+      };
       this.error = null;
       this.baseHash = b.base || 'missing';
       this.content.replaceChildren();
     }
     const ed = await this.ensureEditor();
     if (!ed || this.disposed) return;
-    ed.replaceText(b.text);
+    // 磁盘上还是备份所基于的版本：重放记下的改动，没改过的地方连同换行符原样保留；否则整段换成备份的内容
+    if (!(b.changes && b.base === this.data.hash && ed.restoreChanges(b.changes, b.text))) ed.replaceText(b.text);
     if (b.eol && b.eol !== this.data.eol) this.eolOverride = b.eol;
     // 磁盘上的文件在那之后又被改过：保存时按冲突处理，不会悄悄覆盖
     if (b.base && b.base !== this.data.hash) this.baseHash = b.base;
@@ -612,7 +665,9 @@ export class DocView {
       await this.applyBackup(b);
       toast('已恢复未保存的修改');
     } else {
-      invoke('backup_remove', { id: b.id }).catch(() => {});
+      // 等旧备份删掉再补写：提示期间的输入没进备份（删除晚到会删掉刚写的新备份）
+      await invoke('backup_remove', { id: b.id }).catch(() => {});
+      if (this.dirty && !this.disposed) { this.backupVer = null; this.writeBackup(); }
     }
   }
 
@@ -777,6 +832,8 @@ export class DocView {
     if (mode !== 'source' && this.stale) this.update();
     this.scrollToLine(line);
     if (mode !== 'read' && !this.editor) this.ensureEditor();
+    // 切到源码后直接可以打字：焦点交给这个标签的编辑器，首次切换等它建好
+    if (mode === 'source') this.ensureEditor().then((ed) => { if (ed && this.tab.mode === 'source' && this.visible()) ed.focus(); });
     this.sync.driver = null;
     this.sync.cursorMoved();
     this.hooks.changed(this, true);

@@ -12,7 +12,21 @@ const web = path.join(root, 'web');
 const nm = path.join(web, 'node_modules');
 const out = path.join(web, 'ui', 'vendor');
 
-if (!fs.existsSync(nm)) {
+/** 依赖目录不存在，或某个直接依赖没装、版本和锁文件对不上（例如从旧版本的构建目录升级，旧 node_modules 里没有新增的 CodeMirror） */
+function depsStale() {
+  if (!fs.existsSync(nm)) return true;
+  const pkg = JSON.parse(fs.readFileSync(path.join(web, 'package.json'), 'utf8'));
+  const lock = JSON.parse(fs.readFileSync(path.join(web, 'package-lock.json'), 'utf8')).packages || {};
+  return Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).some((n) => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(nm, n, 'package.json'), 'utf8')).version !== lock[`node_modules/${n}`]?.version;
+    } catch {
+      return true;
+    }
+  });
+}
+
+if (depsStale()) {
   console.log('安装依赖：npm ci');
   execSync('npm ci --no-audit --no-fund', { cwd: web, stdio: 'inherit' });
 }

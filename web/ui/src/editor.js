@@ -231,11 +231,12 @@ export class SourceEditor {
   /**
    * 要写进文件的全文。没改动的地方逐字取 baseRaw（上次保存或打开时文件里的原文），每一处原来的换行符都保留；
    * 改动的地方换行用 eol。override：用户转换过换行符时整篇按它输出。
-   * 保存进行中时按保存开始那一刻的文档输出
+   * 保存进行中时按保存开始那一刻的文档输出；live 为 true 时（备份）取当前的
    */
-  rawText(baseRaw, eol, override) {
-    const doc = this.pending ? this.pending.doc : this.doc;
-    const changes = this.pending ? this.pending.changes : this.changes;
+  rawText(baseRaw, eol, override, live = false) {
+    const snap = this.pending && !live;
+    const doc = snap ? this.pending.doc : this.doc;
+    const changes = snap ? this.pending.changes : this.changes;
     const sep = eolString(eol);
     if (override) return doc.sliceString(0, doc.length, eolString(override));
     if (!changes) return doc.sliceString(0, doc.length, sep);
@@ -279,6 +280,21 @@ export class SourceEditor {
       annotations: history ? [] : [CM.Transaction.addToHistory.of(false)],
       userEvent: 'input.replace',
     });
+    return true;
+  }
+
+  /**
+   * 崩溃恢复、标签换窗口：重放备份里记下的改动（ChangeSet 的 JSON，相对上次保存的版本），
+   * 改动记录照旧，保存时没改过的地方连同换行符原样保留。结果必须等于 text，对不上返回 false（调用方改为整段替换）
+   */
+  restoreChanges(json, text) {
+    let cs;
+    try { cs = CM.ChangeSet.fromJSON(json); } catch { return false; }
+    if (cs.length !== this.base.length) return false;
+    if (cs.apply(this.base).toString() !== String(text).replace(/\r\n?/g, '\n')) return false;
+    // 恢复前又输入过：先回到上次保存的版本（可以撤销）
+    if (this.isDirty()) this.replaceText(this.base.toString());
+    this.view.dispatch({ changes: cs, userEvent: 'input.replace' });
     return true;
   }
 
@@ -388,6 +404,13 @@ export class SourceEditor {
     this.view.dispatch({ effects: this.roC.reconfigure(CM.EditorState.readOnly.of(!!on)) });
   }
 
+  /** 另存为换了扩展名：按新的文档类型和语言高亮 */
+  setLanguage(kind, lang) {
+    if (this.cfg.kind === kind && this.cfg.lang === lang) return;
+    Object.assign(this.cfg, { kind, lang });
+    this.view.dispatch({ effects: this.langC.reconfigure(languageFor(kind, lang)) });
+  }
+
   setZoom(z) {
     if (this.cfg.zoom === z) return;
     this.cfg.zoom = z;
@@ -460,9 +483,14 @@ export class SourceEditor {
 
   replaceOne() { return !this.cfg.readOnly && CM.replaceNext(this.view); }
 
+  /** 全部替换，返回实际替换的处数（不受查找计数上限 FIND_LIMIT 限制） */
   replaceAll() {
     if (this.cfg.readOnly) return 0;
-    const n = this.matchInfo().count;
+    const s = this.view.state;
+    const q = CM.getSearchQuery(s);
+    if (!q.search || !q.valid) return 0;
+    let n = 0;
+    for (const cur = q.getCursor(s); !cur.next().done;) n++;
     CM.replaceAll(this.view);
     return n;
   }

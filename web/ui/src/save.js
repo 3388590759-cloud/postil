@@ -47,7 +47,8 @@ async function doSave(v, opts) {
     if (!auto) toast('没有需要保存的修改', { ms: 1500 });
     return true;
   }
-  if (auto && (v.autoPaused || d.lossy)) return false;
+  // 正在询问关闭：等用户选，选“不保存”时磁盘必须还是发起关闭时的样子
+  if (auto && (v.autoPaused || v.closing || d.lossy)) return false;
   if (d.lossy && !force) {
     const r = await choose({
       title: '保存会改掉无法解码的字节',
@@ -138,11 +139,20 @@ async function failed(v, msg, opts) {
 
 /**
  * 关闭标签或窗口前：有未保存的修改就询问保存、不保存或取消。返回 true 表示可以关闭
- * @param views 要关闭的文档视图
+ * @param views 要关闭的文档视图（可以包括没有修改的，这里自己筛）
  */
 export async function confirmClose(views) {
   const dirty = views.filter((v) => v && v.dirty);
   if (!dirty.length) return true;
+  // 询问期间停掉自动保存：定时器到点写了盘，再选“不保存”就晚了
+  for (const v of dirty) v.holdAutoSave(true);
+  const ok = await askAndSave(views, dirty);
+  // 取消或保存失败：标签留着，自动保存照常
+  if (!ok) for (const v of dirty) v.holdAutoSave(false);
+  return ok;
+}
+
+async function askAndSave(views, dirty) {
   const names = dirty.map((v) => `“${basename(v.tab.path)}”`).join('、');
   const one = dirty.length === 1;
   const r = await choose({
@@ -157,8 +167,12 @@ export async function confirmClose(views) {
     for (const v of dirty) v.discard();
     return true;
   }
-  for (const v of dirty) {
-    if (!(await saveView(v))) return false;
+  // 保存期间编辑器仍可输入：存完再查一遍，没有未保存的修改了才关。连续几轮都有新输入就不关，留给用户
+  let left = dirty;
+  for (let round = 0; left.length; round++) {
+    if (round === 5) return false;
+    for (const v of left) if (!(await saveView(v))) return false;
+    left = views.filter((v) => v && v.dirty);
   }
   return true;
 }

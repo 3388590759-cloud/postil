@@ -22,6 +22,14 @@ pub struct Backup {
     /// 这些修改所基于的磁盘版本的指纹（docs::hash_bytes）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    /// 编辑器相对 base 版本的改动（CodeMirror ChangeSet 的 JSON）：文件没变时按它重放，没改过的地方连同换行符原样保留。
+    /// 由页面定义，这里原样存取
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<serde_json::Value>,
+    /// 源文件的编码、BOM、换行符，以及按原换行符还原的全文（与 text 相同时省略）：源文件被删除后按它重建。
+    /// 由页面定义，这里原样存取
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<serde_json::Value>,
     #[serde(default)]
     pub at: u64,
 }
@@ -93,7 +101,24 @@ mod tests {
     use super::*;
 
     fn bk(id: &str, path: &str, text: &str) -> Backup {
-        Backup { id: id.into(), path: path.into(), text: text.into(), eol: None, base: Some("3-x".into()), at: 0 }
+        Backup { id: id.into(), path: path.into(), text: text.into(), eol: None, base: Some("3-x".into()), changes: None, file: None, at: 0 }
+    }
+
+    #[test]
+    fn extra_fields_round_trip() {
+        let d = std::env::temp_dir().join(format!("postil-backup-extra-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let mut b = bk("t1", r"C:\docs\a.md", "甲\n乙");
+        b.changes = Some(serde_json::json!([[0, "甲"], 2]));
+        b.file = Some(serde_json::json!({ "encoding": "UTF-16 LE", "bom": true, "eol": "Mixed", "raw": "甲\r\n乙" }));
+        write(&d, &b).unwrap();
+        let r = read(&d, "t1").unwrap();
+        assert_eq!((r.changes, r.file), (b.changes, b.file));
+        // V0.3.0 写的备份没有这两个字段
+        fs::write(d.join("t2.json"), r#"{"id":"t2","path":"C:\\a.md","text":"x","at":1}"#).unwrap();
+        let old = read(&d, "t2").unwrap();
+        assert!(old.changes.is_none() && old.file.is_none());
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
