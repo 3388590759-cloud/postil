@@ -25,6 +25,8 @@ from driver import ROOT, Postil, wait_for  # noqa: E402
 
 RESULTS: list[tuple[str, bool, str]] = []
 METRICS: dict[str, object] = {}
+# 测试故意制造的错误（例如让备份目录建不出来）在日志里留下的记录：最后检查日志时不算前端错误
+EXPECTED_LOG: list[str] = []
 WORK = Path(tempfile.gettempdir())
 
 
@@ -160,6 +162,36 @@ def backups() -> list[str]:
     return sorted(p.name for p in d.glob("*.json")) if d.exists() else []
 
 
+class Held:
+    """另一个程序开着文件：能读能写，但不共享删除权限（Python 的 open 就是这种共享方式），Postil 暂时替换不了它"""
+
+    def __init__(self, path: str):
+        self.path = path
+
+    def __enter__(self):
+        self.f = open(self.path, "r+b")  # noqa: SIM115
+        return self.f
+
+    def __exit__(self, *_):
+        self.f.close()
+
+
+def tmp_files(path: str) -> list[Path]:
+    """Postil 保存时写在同一文件夹里的临时文件（.名字.postil-*.tmp）"""
+    p = Path(path)
+    return list(p.parent.glob(f".{p.name}.postil-*.tmp"))
+
+
+def wait_tmp(path: str):
+    """等 Postil 写出临时文件、进入等待替换（替换重试一共约 450ms，要在这期间动手）"""
+    return wait_for(lambda: tmp_files(path), timeout=6, interval=0.005, what="Postil 写出临时文件、等待替换")
+
+
+def edit_now(page, s: str, at: int = 0):
+    """直接在编辑器里插入文字（与输入一样触发未保存、备份、自动保存），不依赖焦点在哪"""
+    ev(page, "ed.view.dispatch({ changes: { from: a[1], insert: a[0] }, userEvent: 'input.type' })", [s, at])
+
+
 DATA = Path(tempfile.gettempdir())
 
 
@@ -193,6 +225,20 @@ def t_editor(app: Postil):
     METRICS["第一次切到源码到编辑器就绪（ms）"] = round((time.perf_counter() - t0) * 1000)
     assert Postil.active(page)["mode"] == "source" and ed["lines"] == MD_EDIT.count("\n") + 1, ed
     assert ed["text"] == MD_EDIT and not ed["dirty"] and not ed["readOnly"] and ed["wrap"], ed
+    # Ctrl+E 切到源码后直接打字就进编辑器（首次加载编辑器、再次切换各一次）
+    for i in range(2):
+        wait_for(lambda: page.evaluate("() => window.__postil.editor().focus"), what=f"切到源码后编辑器拿到焦点（第 {i + 1} 次）")
+        page.keyboard.type("KEY")
+        wait_for(lambda: text(page).startswith("KEY"), what="直接打字进编辑器")
+        undo_all(page)
+        page.keyboard.press("Control+e")
+        wait_for(lambda: Postil.active(page)["mode"] == "read", what="回到阅读")
+        if i == 0:
+            page.evaluate("() => document.activeElement && document.activeElement.blur()")
+            page.keyboard.press("Control+e")
+            wait_for(lambda: Postil.active(page)["mode"] == "source", what="再次切到源码")
+    page.keyboard.press("Control+e")
+    wait_for(lambda: Postil.active(page)["mode"] == "source", what="切到源码")
     # Markdown 高亮：标题加粗；代码块按语言高亮（Python 的 def、JSON 的属性名各自成段）
     wait_for(lambda: page.evaluate("""() => { const s = [...document.querySelectorAll('.doc.active .cm-line span')].find((x) => x.textContent.includes('编辑器标题'));
       return s && Number(getComputedStyle(s).fontWeight) >= 700; }"""), what="标题高亮")
@@ -339,6 +385,19 @@ def t_keep_format(app: Postil):
     wait_clean(page)
     assert Path(p).read_bytes() == b"one\rtwo!\rthree\r", Path(p).read_bytes()
     close_doc(page, p)
+    # Shift_JIS 一字多码：ED 40 和 FA 5C 都是“纊”。只在下一行 A 后面加 B，磁盘上只多一个字节 42
+    raw = b"\xED\x40\xFA\x5C\r\nA\r\n"
+    p = write_bytes("sjis.md", raw)
+    open_doc(app, page, p, "source")
+    page.evaluate("() => window.__postil.redecode('Shift_JIS')")
+    wait_for(lambda: Postil.active(page)["encoding"] == "Shift_JIS" and text(page) == "纊纊\nA\n", what="按 Shift_JIS 重新解码")
+    assert not Postil.active(page)["lossy"]
+    put(page, 1, 1)
+    page.keyboard.type("B")
+    save_key(page)
+    wait_clean(page)
+    assert Path(p).read_bytes() == b"\xED\x40\xFA\x5C\r\nAB\r\n", Path(p).read_bytes()
+    close_doc(page, p)
 
 
 @case("保存前检查外部修改：取消不写、覆盖写入、另存为两份都保留；文件被删除时可以重新创建")
@@ -392,6 +451,33 @@ def t_conflict(app: Postil):
     wait_clean(page)
     assert Path(p).read_text(encoding="utf-8") == "# 冲突\n\n再改!?AI 改过的原文。\n"
     close_doc(page, p)
+    # 等待替换期间被别的程序写入：Postil 已写出临时文件、文件被占用替换不了，这时对方写入再释放。
+    # 不覆盖：手动保存出冲突对话框，自动保存暂停，磁盘是对方的版本，编辑器里是自己的
+    for auto in (False, True):
+        q = write_text(f"hold-{'auto' if auto else 'manual'}.md", "BASE\n")
+        open_doc(app, page, q, "source")
+        if auto:
+            page.evaluate("() => window.__postil.setSettings({ editor: { autoSave: 'afterDelay', autoSaveDelay: 300 } })")
+        with Held(q) as f:
+            edit_now(page, "LOCAL_")
+            if not auto:
+                page.evaluate("() => { window.__postil.mgr.active().view.save(); }")
+            wait_tmp(q)
+            f.seek(0)
+            f.truncate()
+            f.write(b"EXTERNAL\n")
+            f.flush()
+        if auto:
+            wait_for(lambda: ev(page, "v.autoPaused"), what="自动保存暂停")
+            page.evaluate("() => window.__postil.setSettings({ editor: { autoSave: 'off', autoSaveDelay: 1000 } })")
+            no_dialog(page)
+        else:
+            dialog(page, "文件已被其他程序修改")
+            answer(page, "cancel")
+        assert Path(q).read_bytes() == b"EXTERNAL\n", (auto, Path(q).read_bytes())
+        assert text(page) == "LOCAL_BASE\n" and dirty(page), text(page)
+        wait_for(lambda: not tmp_files(q), what="删掉临时文件")
+        close_doc(page, q)
 
 
 @case("写不出的字符：转换为 Big5 时提示并可改用 UTF-8；GBK 文件里输入表情按兼容的 GB18030 保存，原有字节不变")
@@ -521,6 +607,84 @@ def t_close_prompt(app: Postil):
     assert Path(p).read_text(encoding="utf-8") == "# 关闭\n\n原文存\n"
     wait_for(lambda: f"{tid2}.json" not in backups(), what="备份清掉")
 
+    def second_window(path: str):
+        """用命令行在新窗口打开 path，切到源码，返回新窗口的页面和窗口标签"""
+        app.send("--new-window", path)
+        pg = next(pg for lb, pg in app.windows(2).items() if lb != MAIN["label"])
+        Postil.wait_loaded(pg, Path(path).name)
+        pg.evaluate("() => window.__postil.setMode('source')")
+        wait_editor(pg)
+        return pg, pg.evaluate("() => window.__postil.label")
+
+    def rust_dirty(label: str):
+        wait_for(lambda: any(w["label"] == label and w.get("dirty") for w in app.debug_state(page)["windows"]), what="Rust 知道窗口有未保存的修改")
+
+    # 选“保存”后文件被占用、保存卡在等待替换，这期间继续输入：新输入也存完再关。关标签、关窗口各一次
+    q = write_text("close-hold.md", "BASE\n")
+    open_doc(app, page, q, "source")
+    edit_now(page, "FIRST_")
+    with Held(q):
+        page.keyboard.press("Control+w")
+        dialog(page, "保存修改吗")
+        answer(page, "save")
+        wait_tmp(q)
+        edit_now(page, "SECOND_")
+    wait_for(lambda: page.evaluate("(p) => !window.__postil.mgr.byPath(p)", q), what="保存完再关闭标签")
+    assert Path(q).read_text(encoding="utf-8") == "SECOND_FIRST_BASE\n", Path(q).read_text(encoding="utf-8")
+    p2, label2 = second_window(q)
+    edit_now(p2, "W1_")
+    rust_dirty(label2)
+    with Held(q):
+        close_window(p2)
+        dialog(p2, "保存修改吗")
+        answer(p2, "save")
+        wait_tmp(q)
+        edit_now(p2, "W2_")
+    app.windows(1)
+    assert Path(q).read_text(encoding="utf-8") == "W2_W1_SECOND_FIRST_BASE\n", Path(q).read_text(encoding="utf-8")
+
+    # 询问停留的时间超过自动保存的延时：询问期间不写盘，“不保存”保留发起关闭时的内容；“取消”后自动保存照常
+    page.evaluate("() => window.__postil.setSettings({ editor: { autoSave: 'afterDelay', autoSaveDelay: 900 } })")
+    try:
+        r = write_text("close-auto.md", "BASE\n")
+        open_doc(app, page, r, "source")
+        edit_now(page, "DRAFT_")
+        page.keyboard.press("Control+w")
+        dialog(page, "保存修改吗")
+        time.sleep(1.2)
+        assert Path(r).read_text(encoding="utf-8") == "BASE\n", "关闭标签的询问期间自动保存写了盘"
+        answer(page, "cancel")
+        wait_for(lambda: Path(r).read_text(encoding="utf-8") == "DRAFT_BASE\n", timeout=4, what="取消后自动保存恢复")
+        wait_clean(page)
+        edit_now(page, "MORE_")
+        page.keyboard.press("Control+w")
+        dialog(page, "保存修改吗")
+        time.sleep(1.2)
+        answer(page, "discard")
+        wait_for(lambda: page.evaluate("(p) => !window.__postil.mgr.byPath(p)", r), what="不保存并关闭")
+        assert Path(r).read_text(encoding="utf-8") == "DRAFT_BASE\n", Path(r).read_text(encoding="utf-8")
+        # 关窗口
+        p2, label2 = second_window(r)
+        edit_now(p2, "WIN_")
+        rust_dirty(label2)
+        close_window(p2)
+        dialog(p2, "保存修改吗")
+        time.sleep(1.2)
+        assert Path(r).read_text(encoding="utf-8") == "DRAFT_BASE\n", "关闭窗口的询问期间自动保存写了盘"
+        answer(p2, "cancel")
+        wait_for(lambda: Path(r).read_text(encoding="utf-8") == "WIN_DRAFT_BASE\n", timeout=4, what="取消后自动保存恢复（窗口）")
+        wait_clean(p2)
+        edit_now(p2, "X_")
+        rust_dirty(label2)
+        close_window(p2)
+        dialog(p2, "保存修改吗")
+        time.sleep(1.2)
+        answer(p2, "discard")
+        app.windows(1)
+        assert Path(r).read_text(encoding="utf-8") == "WIN_DRAFT_BASE\n", Path(r).read_text(encoding="utf-8")
+    finally:
+        page.evaluate("() => window.__postil.setSettings({ editor: { autoSave: 'off', autoSaveDelay: 1000 } })")
+
 
 @case("崩溃恢复：有未保存修改时每 10 秒备份；强制结束后重新打开提示恢复，恢复后可以保存；丢弃则删除备份；设置重启后保留")
 def t_crash(app: Postil):
@@ -566,6 +730,79 @@ def t_crash(app: Postil):
     assert not dirty(page) and Path(p).read_text(encoding="utf-8") == "# 崩溃\n\n原文崩溃前的修改\n"
     page.evaluate("() => window.__postil.setSettings({ editor: { wordWrap: true } })")
     close_doc(page, p)
+
+    def restart(name: str):
+        """强制结束再启动，切到 name 的标签，等恢复提示出现"""
+        time.sleep(0.8)
+        app.kill()
+        app.launch()
+        pg = main_page_after_restart(app)
+        wait_for(lambda: pg.evaluate("(n) => !!window.__postil.mgr.tabs.find((t) => t.path && t.path.endsWith(n))", name), what=f"恢复标签 {name}")
+        pg.evaluate("(n) => { const m = window.__postil.mgr; m.activate(m.tabs.find((t) => t.path && t.path.endsWith(n)).id); }", name)
+        wait_for(lambda: pg.evaluate("() => { const b = document.querySelector('.doc.active .doc-banner'); return b && !b.hidden; }"), what="恢复提示")
+        return pg
+
+    def backup_of(tid: str) -> dict:
+        return json.loads((DATA / "backups" / f"{tid}.json").read_text(encoding="utf-8"))
+
+    # 恢复提示还没处理时继续输入：备份仍是上次异常退出留下的草稿，再次异常退出后还能恢复它；
+    # 这时标签拖不走（会把旧草稿当成当前内容带过去）；选“丢弃”后补写当前内容的备份
+    q = write_text("crash2.md", "BASE\n")
+    open_doc(app, page, q, "source")
+    tid = Postil.active(page)["id"]
+    edit_now(page, "FirstDraft_")
+    ev(page, "v.writeBackup()")
+    wait_for(lambda: f"{tid}.json" in backups(), what="写备份")
+    page = restart("crash2.md")
+    wait_editor(page)
+    edit_now(page, "Other_")
+    err = ev(page, "(v.backupVer = null, v.writeBackup())")
+    assert err and "恢复提示" in err, err
+    time.sleep(0.3)
+    assert backup_of(tid)["text"] == "FirstDraft_BASE\n", backup_of(tid)
+    r = page.evaluate("() => { const m = window.__postil.mgr; return m.detach(m.active(), null, true); }")
+    assert r["action"] == "none" and r.get("error"), r
+    assert len(app.windows()) == 1 and text(page) == "Other_BASE\n"
+    page = restart("crash2.md")
+    assert backup_of(tid)["text"] == "FirstDraft_BASE\n", backup_of(tid)
+    wait_editor(page)
+    edit_now(page, "Again_")
+    page.click(".doc.active .doc-banner [data-act='drop']")
+    wait_for(lambda: f"{tid}.json" in backups() and backup_of(tid)["text"] == "Again_BASE\n", what="丢弃后补写当前内容")
+    close_doc(page, q)
+    wait_for(lambda: f"{tid}.json" not in backups(), what="关闭后删除备份")
+
+    # UTF-16 LE BOM、混合 CRLF / LF / CR，只改第一行和最后一行：恢复后保存，其余换行和编码逐字节不变；
+    # 源文件已被删除时“重新创建并保存”也一样
+    raw = "line1\r\nline2\nline3\rline4\r\nline5"
+    want = b"\xff\xfe" + ("X" + raw + "Y").encode("utf-16-le")
+    for deleted in (False, True):
+        name = f"crash-mixed-{'gone' if deleted else 'kept'}.md"
+        m = write_bytes(name, b"\xff\xfe" + raw.encode("utf-16-le"))
+        open_doc(app, page, m, "source")
+        tid = Postil.active(page)["id"]
+        assert Postil.active(page)["eol"] == "Mixed"
+        edit_now(page, "X")
+        ev(page, "ed.view.dispatch({ changes: { from: ed.doc.length, insert: 'Y' }, userEvent: 'input.type' })")
+        ev(page, "v.writeBackup()")
+        wait_for(lambda: f"{tid}.json" in backups(), what="写备份")
+        time.sleep(0.8)
+        app.kill()
+        if deleted:
+            Path(m).unlink()
+        app.launch()
+        page = main_page_after_restart(app)
+        page.evaluate("(n) => { const m = window.__postil.mgr; m.activate(m.tabs.find((t) => t.path && t.path.endsWith(n)).id); }", name)
+        wait_for(lambda: page.evaluate("() => { const b = document.querySelector('.doc.active .doc-banner'); return b && !b.hidden; }"), what="恢复提示")
+        page.click(".doc.active .doc-banner [data-act='restore']")
+        wait_for(lambda: dirty(page) and text(page) == "Xline1\nline2\nline3\nline4\nline5Y", what="恢复内容")
+        page.evaluate("() => { window.__postil.save(); }")
+        if deleted:
+            dialog(page, "文件已被删除或移走")
+            answer(page, "overwrite")
+        wait_clean(page)
+        assert Path(m).read_bytes() == want, (deleted, Path(m).read_bytes())
+        close_doc(page, m)
     return f"输入后 {took:.1f}s 写出备份"
 
 
@@ -714,6 +951,19 @@ def t_replace(app: Postil):
     assert st["target"] == "doc" and page.evaluate("() => document.getElementById('find-expand').hidden"), st
     page.keyboard.press("Escape")
     close_doc(page, p)
+    # 超过查找计数上限（10000）的全部替换：提示实际替换的处数
+    big = write_text("replace-big.md", "a" * 10001 + "\n")
+    open_doc(app, page, big, "source")
+    put(page, 0, 0)
+    page.keyboard.press("Control+h")
+    wait_for(lambda: page.evaluate("() => window.__postil.find().open"), what="查找栏")
+    page.fill("#find-input", "a")
+    page.fill("#replace-input", "b")
+    page.click("#replace-all")
+    wait_for(lambda: text(page) == "b" * 10001 + "\n", what="全部替换 10001 处")
+    wait_for(lambda: "已替换 10001 处" in page.evaluate("() => document.getElementById('toast').textContent"), what="提示实际处数")
+    page.keyboard.press("Escape")
+    close_doc(page, big)
 
 
 @case("自动保存：停顿后保存、窗口失去焦点时保存；磁盘上的文件被外部修改时暂停，不覆盖")
@@ -749,8 +999,20 @@ def t_autosave(app: Postil):
     assert dirty(page), "失去焦点前不保存"
     page.evaluate("() => window.dispatchEvent(new Event('blur'))")
     wait_for(lambda: Path(p).read_text(encoding="utf-8") == "# 自动保存一二三\n", what="失去焦点时保存")
-    page.evaluate("() => window.__postil.setSettings({ editor: { autoSave: 'off', autoSaveDelay: 1000 } })")
     close_doc(page, p)
+    # 只转换换行符：停顿后同样自动保存；转换后磁盘上的文件马上被外部修改，则暂停，两份都在
+    page.evaluate("() => window.__postil.setSettings({ editor: { autoSave: 'afterDelay', autoSaveDelay: 600 } })")
+    e = write_bytes("auto-eol.md", b"a\r\nb\r\n")
+    open_doc(app, page, e, "source")
+    page.evaluate("() => window.__postil.mgr.active().view.setEol('LF')")
+    wait_for(lambda: Path(e).read_bytes() == b"a\nb\n", timeout=3, what="只转换换行符后自动保存")
+    wait_clean(page)
+    page.evaluate("() => window.__postil.mgr.active().view.setEol('CRLF')")
+    Path(e).write_bytes(b"external\n")
+    wait_for(lambda: page.evaluate("() => window.__postil.mgr.active().view.autoPaused"), what="自动保存暂停")
+    assert Path(e).read_bytes() == b"external\n" and dirty(page) and Postil.active(page)["eolOverride"] == "CRLF"
+    page.evaluate("() => window.__postil.setSettings({ editor: { autoSave: 'off', autoSaveDelay: 1000 } })")
+    close_doc(page, e)
     return f"停顿后 {took:.1f}s 写入"
 
 
@@ -771,6 +1033,35 @@ def t_readonly(app: Postil):
     assert Path(p).stat().st_mtime_ns == mt
     no_dialog(page, 0)
     close_doc(page, p)
+    # 另存为换了扩展名：类型、高亮、只读按新文件重新确定，和重新打开这个文件一致
+    def save_as(target: Path):
+        target.unlink(missing_ok=True)
+        page.evaluate("(p) => window.__postil.save({ as: true, path: p })", str(target))
+        wait_for(lambda: Postil.active(page)["path"] == str(target) and not dirty(page), what=f"另存为 {target.name}")
+    md = write_text("saveas-kind.md", '{"key": [1, 2]}\n')
+    open_doc(app, page, md, "source")
+    save_as(docs() / "saveas-kind.mdx")
+    assert page.evaluate("() => window.__postil.editor().readOnly") and "只读" in page.evaluate("() => window.__postil.status()")
+    put(page, 0, 0)
+    page.keyboard.type("zzz")
+    mt = (docs() / "saveas-kind.mdx").stat().st_mtime_ns
+    save_key(page)
+    time.sleep(0.5)
+    assert text(page) == '{"key": [1, 2]}\n' and (docs() / "saveas-kind.mdx").stat().st_mtime_ns == mt
+    # .mdx → .md：可以编辑、保存
+    save_as(docs() / "saveas-kind2.md")
+    assert not page.evaluate("() => window.__postil.editor().readOnly") and "只读" not in page.evaluate("() => window.__postil.status()")
+    edit_now(page, " ", len('{"key": [1, 2]}'))
+    save_key(page)
+    wait_clean(page)
+    assert (docs() / "saveas-kind2.md").read_text(encoding="utf-8") == '{"key": [1, 2]} \n'
+    # .md → .json：预览成 JSON 代码块，编辑器按 JSON 高亮
+    save_as(docs() / "saveas-kind.json")
+    a = Postil.active(page)
+    assert a["kind"] == "code" and not page.evaluate("() => window.__postil.editor().readOnly"), a
+    wait_for(lambda: page.evaluate("() => !!document.querySelector('.doc.active .content .code-block')"), what="预览成代码块")
+    wait_for(lambda: page.evaluate("() => [...document.querySelectorAll('.doc.active .cm-line span')].some((x) => x.textContent === '\"key\"')"), what="JSON 高亮")
+    close_doc(page, str(docs() / "saveas-kind.json"))
 
 
 @case("跨窗口：带着未保存修改把标签拖到新窗口，修改跟着走；别的窗口保存了同一文件，这里没有修改的标签自动更新")
@@ -811,6 +1102,79 @@ def t_windows(app: Postil):
     time.sleep(0.6)
     assert text(page) == "# 移动甲\n\n原文带走的修改\n" and dirty(page), text(page)
     close_window(p2)
+    app.windows(1)
+
+    def new_window_page(before: set[str]):
+        return wait_for(lambda: next((pg for lb, pg in app.windows().items() if lb not in before), None), what="新窗口")
+
+    # 窗口里唯一的未保存标签拖进另一个窗口：草稿跟过去，原窗口关闭
+    q = write_text("only.md", "BASE\n")
+    app.send("--new-window", q)
+    p3 = new_window_page({MAIN["label"]})
+    Postil.wait_loaded(p3, "only.md")
+    p3.evaluate("() => window.__postil.setMode('source')")
+    wait_editor(p3)
+    edit_now(p3, "DRAFT_")
+    wait_for(lambda: dirty(p3), what="未保存")
+    tid = Postil.active(p3)["id"]
+    st = app.debug_state(page)
+    mb = next(w for w in st["windows"] if w["label"] == MAIN["label"])["bounds"]
+    others = [w["bounds"] for w in st["windows"] if w["label"] != MAIN["label"] and w["bounds"]]
+    inside = lambda r, x, y: r["x"] <= x < r["x"] + r["w"] and r["y"] <= y < r["y"] + r["h"]  # noqa: E731
+    pt = next((x, y) for y in range(mb["y"] + 60, mb["y"] + mb["h"], 12) for x in range(mb["x"] + 16, mb["x"] + mb["w"], 24)
+              if not any(inside(o, x, y) for o in others))
+    r = p3.evaluate("([id, x, y]) => window.__postil.detach(id, x, y)", [tid, *pt])
+    assert r["action"] == "moved" and r["target"] == MAIN["label"], (r, pt, mb)
+    app.windows(1)
+    draft = lambda: page.evaluate("(p) => { const t = window.__postil.mgr.byPath(p); return t && t.view && t.view.dirty ? t.view.text() : null; }", q)  # noqa: E731
+    wait_for(lambda: draft() == "DRAFT_BASE\n", what="目标窗口接上草稿")
+    wait_for(lambda: f"{tid}.json" not in backups(), what="原标签的备份转给新标签")
+    close_doc(page, q)
+
+    # 备份写不进去：不移动，原标签留着、能继续编辑，并提示原因；恢复后再移动，草稿完整跟过去
+    q = write_text("nobackup.md", "BASE\n")
+    open_doc(app, page, q, "source")
+    edit_now(page, "DRAFT_")
+    bd, aside = DATA / "backups", DATA / "backups-aside"
+    if bd.exists():
+        bd.rename(aside)
+    bd.write_text("占位：让备份目录建不出来", encoding="utf-8")
+    EXPECTED_LOG.append("写备份失败")
+    try:
+        r = page.evaluate("() => { const m = window.__postil.mgr; return m.detach(m.active(), null, true); }")
+        assert r["action"] == "none" and r.get("error"), r
+        time.sleep(0.5)
+        assert len(app.windows()) == 1 and page.evaluate("(p) => !!window.__postil.mgr.byPath(p)", q) and dirty(page)
+        assert "没有移动" in page.evaluate("() => document.getElementById('toast').textContent")
+    finally:
+        bd.unlink()
+        if aside.exists():
+            aside.rename(bd)
+    edit_now(page, "MORE_")
+    r = page.evaluate("() => { const m = window.__postil.mgr; return m.detach(m.active(), null, true); }")
+    assert r["action"] == "moved", r
+    p3 = new_window_page({MAIN["label"]})
+    Postil.wait_loaded(p3, "nobackup.md")
+    wait_for(lambda: dirty(p3) and text(p3) == "MORE_DRAFT_BASE\n", what="恢复写入后草稿跟过去")
+    p3.evaluate("() => { const v = window.__postil.mgr.active().view; v.discard(); }")
+    close_window(p3)
+    app.windows(1)
+
+    # UTF-16 LE BOM、混合换行的文件改第一行和最后一行，移到新窗口再保存：没改过的换行和编码原样
+    raw = "line1\r\nline2\nline3\rline4\r\nline5"
+    q = write_bytes("mixed-move.md", b"\xff\xfe" + raw.encode("utf-16-le"))
+    open_doc(app, page, q, "source")
+    edit_now(page, "X")
+    ev(page, "ed.view.dispatch({ changes: { from: ed.doc.length, insert: 'Y' }, userEvent: 'input.type' })")
+    r = page.evaluate("() => { const m = window.__postil.mgr; return m.detach(m.active(), null, true); }")
+    assert r["action"] == "moved", r
+    p3 = new_window_page({MAIN["label"]})
+    Postil.wait_loaded(p3, "mixed-move.md")
+    wait_for(lambda: dirty(p3) and text(p3) == "Xline1\nline2\nline3\nline4\nline5Y", what="新窗口接上草稿")
+    p3.evaluate("() => { window.__postil.save(); }")
+    wait_clean(p3)
+    assert Path(q).read_bytes() == b"\xff\xfe" + ("X" + raw + "Y").encode("utf-16-le"), Path(q).read_bytes()
+    close_window(p3)
     app.windows(1)
     close_doc(page, p)
     close_doc(page, keep)
@@ -903,7 +1267,7 @@ def t_perf(app: Postil):
 @case("进程空闲时：日志里没有前端错误")
 def t_no_errors(app: Postil):
     log = app.log_text()
-    bad = [l for l in log.splitlines() if "[js-error]" in l or "[error]" in l]
+    bad = [l for l in log.splitlines() if ("[js-error]" in l or "[error]" in l) and not any(e in l for e in EXPECTED_LOG)]
     assert not bad, bad[:5]
 
 
