@@ -106,7 +106,7 @@ pub fn hash_bytes(b: &[u8]) -> String {
 }
 
 /// 文件被占用（例如 AI 工具正在写入）时有限次重试：12 次、间隔 50ms（F6-01）
-fn read_retry(p: &Path) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_retry(p: &Path) -> std::io::Result<Vec<u8>> {
     let mut last = None;
     for _ in 0..12 {
         match fs::read(p) {

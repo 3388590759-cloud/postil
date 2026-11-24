@@ -12,6 +12,9 @@ import { settings, applySettings, onSettings, setSettings } from './settings.js'
 import { loadEditor } from './editor.js';
 import { saveView, ENCODE_TARGETS } from './save.js';
 import { VERSION } from './version.js';
+import { ui as cmtUi, onComments, authorName } from './comments.js';
+import { clearPaint, setStatus, onStatus, WIDE_MIN } from './rail.js';
+import { Composer, elementAt } from './composer.js';
 
 const MODE_NAMES = { read: '阅读', source: '源码', split: '分屏' };
 let init = null;
@@ -35,7 +38,13 @@ darkMq.addEventListener('change', () => {
 const mgr = new TabManager({
   tabsEl: $('#tabs'),
   viewsEl: $('#views'),
-  onActive: (t) => { updateChrome(t); sidebar.setView(t && t.view); find.retarget(); },
+  onActive: (t) => {
+    updateChrome(t);
+    sidebar.setView(t && t.view);
+    find.retarget();
+    composer.retarget();
+    if (!(t && t.view)) clearPaint();
+  },
   onCommand: (name) => runCommand(name),
   onRendered: () => { sidebar.refresh(); find.retarget(); },
   onCursor: (v) => updatePos(v),
@@ -45,8 +54,90 @@ const mgr = new TabManager({
 const sidebar = new Sidebar($('#sidebar'), {
   onLayout: () => updateChrome(mgr.active()),
   onChange: () => mgr.changed(true),
+  getView: () => activeView(),
+  compose: (v, how, rect) => compose(v, how, rect),
 });
 const find = new FindBar(() => activeView());
+
+// ---------- 批注（F4） ----------
+const composer = new Composer({ getView: () => activeView(), reveal: (v) => { if (v === activeView()) sidebar.showPanel('comments'); } });
+
+/** 新建批注：how = { document } | { block } | { range } | { element } */
+function compose(v, how, rect = null, kind = 'comment') {
+  if (!v || !v.data) return;
+  const t = composer.targetFor(v, how);
+  if (t) composer.open(v, t, kind, rect);
+}
+
+mgr.hooks.compose = (v, how, rect) => compose(v, how, rect);
+mgr.hooks.railToggle = (on) => setRail(on);
+mgr.hooks.showComments = (v) => { if (v === activeView()) sidebar.showPanel('comments'); };
+
+/** 打开、收起右侧批注栏（按窗口记住） */
+function setRail(on) {
+  sidebar.setRail(on);
+  for (const t of mgr.tabs) if (t.view) t.view.cmts.rail.update();
+  updateChrome(mgr.active());
+  const v = activeView();
+  if (!on || !v || !v.data) return;
+  if (v.tab.mode === 'source') toast('源码模式不显示批注栏，批注在左侧栏的批注列表里');
+  else if (!v.cmts.list.length) toast('这份文档还没有批注。选中文字后点“批注”，或按 Ctrl+Alt+M', { ms: 3500 });
+  else if (!v.cmts.rail.on) {
+    toast(window.innerWidth < WIDE_MIN ? `窗口宽度小于 ${WIDE_MIN}px，批注收在左侧栏的批注列表里` : '这里太窄放不下批注栏，批注在左侧栏的批注列表里', { ms: 3500 });
+    sidebar.showPanel('comments');
+  }
+}
+
+/** 批注的显示范围变了（待处理 / 已解决 / 全部）：所有标签的批注栏和列表一起重画 */
+onStatus(() => {
+  for (const t of mgr.tabs) if (t.view && t.view.data) t.view.cmts.relocate();
+  sidebar.commentsChanged();
+});
+
+onComments((v) => {
+  if (v !== activeView()) return;
+  updateCmtCount(v);
+  sidebar.commentsChanged();
+});
+
+function updateCmtCount(v) {
+  const b = $('#sb-cmt');
+  const n = v && v.data ? v.cmts.counts() : null;
+  b.textContent = n && n.open ? `${fmtInt(n.open)} 条批注` : '';
+  b.title = n && n.lost ? `待处理的批注，其中 ${n.lost} 条失去定位：点击打开批注列表` : '待处理的批注：点击打开批注列表';
+  sidebar.setBadge(n ? n.open : 0);
+  $('#cmt-btn').classList.toggle('on', cmtUi.railOpen);
+  $('#cmt-btn').classList.toggle('has', !!(n && n.open));
+}
+
+const pathKey = (p) => String(p).replace(/\//g, '\\').toLowerCase();
+
+/** 别的窗口、AI 或其他程序改了批注文件：对应的标签重新读取 */
+function commentsChanged({ paths }) {
+  const keys = new Set((paths || []).map(pathKey));
+  for (const t of mgr.tabs) if (t.view && t.view.data && keys.has(pathKey(t.path))) t.view.cmts.load();
+}
+
+async function authorDialog() {
+  const r = await ask({
+    title: '批注的作者名', message: '新建的批注和回复都署这个名字。留空则用系统用户名' + (cmtUi.user ? `（${cmtUi.user}）` : '') + '。',
+    input: { value: (settings.comments && settings.comments.author) || '', placeholder: cmtUi.user || '', validate: (s) => (s.trim().length > 40 ? '最多 40 个字' : '') },
+    buttons: [{ id: 'ok', label: '确定', primary: true }, { id: 'cancel', label: '取消' }], cancel: 'cancel',
+  });
+  if (r.id !== 'ok') return;
+  try {
+    await setSettings({ comments: { author: r.value.trim() } });
+    toast(`作者名：${authorName()}`, { ms: 1600 });
+  } catch (e) { toast(String(e), { error: true }); }
+}
+
+/** Ctrl+Alt+M：新建批注 */
+function newComment() {
+  const v = activeView();
+  if (!v || !v.data) return;
+  if (v.gated) { toast('大文档还没有渲染，不能添加批注'); return; }
+  composer.shortcut(v);
+}
 
 onSettings(() => {
   for (const t of mgr.tabs) if (t.view) t.view.applySettings();
@@ -82,6 +173,8 @@ function updateChrome(t) {
   const s = view && view.stats;
   $('#sb-words').textContent = !s ? '' : s.lines != null ? `${fmtInt(s.lines)} 行` : `${fmtInt(s.chars)} 字 · 约 ${s.minutes} 分钟`;
   $('#sb-zoom').textContent = d ? Math.round((tab.zoom || 1) * 100) + '%' : '';
+  $('#cmt-btn').disabled = !d;
+  updateCmtCount(view);
   updatePos(view);
 }
 
@@ -205,6 +298,11 @@ function runCommand(name) {
     case 'saveAs': return save({ as: true });
     case 'sidebar': return sidebar.toggle();
     case 'wordWrap': return setSettings({ editor: { wordWrap: !settings.editor.wordWrap } }).catch((e) => toast(String(e), { error: true }));
+    case 'newComment': return newComment();
+    case 'docComment': { const v = activeView(); return v ? compose(v, { document: true }) : null; }
+    case 'rail': return setRail(!cmtUi.railOpen);
+    case 'commentList': return sidebar.showPanel('comments');
+    case 'author': return authorDialog();
     default: return null;
   }
 }
@@ -220,6 +318,7 @@ function mainMenu() {
   const doc = !!(v && v.data);
   const src = doc && v.tab.mode !== 'read';
   const auto = settings.editor.autoSave;
+  const n = doc ? v.cmts.counts() : null;
   showMenu([
     { label: '打开文件…', kbd: 'Ctrl+O', action: () => runCommand('open') },
     { label: '打开文件夹…', kbd: 'Ctrl+Shift+O', action: () => runCommand('openFolder') },
@@ -234,6 +333,16 @@ function mainMenu() {
     { label: '替换…', kbd: 'Ctrl+H', disabled: !src || v.data.readonly, action: () => { if (v.tab.mode === 'split') v.editor && v.editor.focus(); runCommand('replace'); } },
     { label: '转到行…', kbd: 'Ctrl+G', disabled: !doc, action: () => runCommand('gotoLine') },
     { label: sidebar.shown() ? '收起侧栏' : '显示侧栏', kbd: 'Ctrl+B', action: () => runCommand('sidebar') },
+    { sep: true },
+    { title: '批注' },
+    { label: '新建批注', kbd: 'Ctrl+Alt+M', disabled: !doc, action: () => runCommand('newComment') },
+    { label: '添加全文意见…', disabled: !doc, action: () => runCommand('docComment') },
+    { label: '批注栏', checked: cmtUi.railOpen, action: () => runCommand('rail') },
+    { label: '批注列表', action: () => runCommand('commentList') },
+    { label: '显示已解决的批注', checked: cmtUi.status !== 'open', action: () => setStatus(cmtUi.status === 'open' ? 'all' : 'open') },
+    { label: `全部解决${n && n.open ? `（${n.open}）` : ''}`, disabled: !n || !n.open, action: () => v.cmts.resolveAll() },
+    { label: `删除所有已解决的批注${n && n.resolved ? `（${n.resolved}）` : ''}`, disabled: !n || !n.resolved, action: () => v.cmts.deleteResolved() },
+    { label: '作者名…', note: authorName(), action: () => runCommand('author') },
     { sep: true },
     { title: '编辑器' },
     { label: '自动换行', checked: settings.editor.wordWrap, action: () => runCommand('wordWrap') },
@@ -325,15 +434,32 @@ window.addEventListener('keydown', (e) => {
   }
   const v = activeView();
   const stop = () => { e.preventDefault(); e.stopPropagation(); closeMenu(); };
+  // 批注的输入框（新建、回复）自己处理 Esc 和 Ctrl+Enter
+  const inCmt = e.target.closest && e.target.closest('.cmt-composer, .cmt-editor');
+  if (inCmt && (e.key === 'Escape' || (e.key === 'Enter' && ctrl))) return;
+  if (e.key === 'Escape' && composer.isOpen()) { stop(); composer.close(); return; }
   if (e.key === 'F3' && !ctrl) { stop(); find.step(e.shiftKey ? -1 : 1, { editor: sourceContext(v) }); return; }
   if (e.altKey && !ctrl && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
     stop();
     if (v) { if (e.key === 'ArrowLeft') v.goBack(); else v.goForward(); }
     return;
   }
+  // Alt+↓ / Alt+↑：下一条 / 上一条批注（源码编辑器里留给“移动行”）
+  if (e.altKey && !ctrl && !e.shiftKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && v && v.data && !sourceContext(v) && !(e.target.closest && e.target.closest('input, textarea'))) {
+    stop();
+    v.cmts.step(e.key === 'ArrowDown' ? 1 : -1);
+    return;
+  }
   if (e.key === 'Escape' && find.isOpen()) { stop(); find.close(); return; }
   if (e.key === 'Escape' && sidebar.closeFloat()) { stop(); return; }
   if (!ctrl) return;
+  if (code === 'KeyM' && e.altKey && !e.shiftKey) { stop(); runCommand('newComment'); return; }
+  // Ctrl+Z：焦点不在编辑器和输入框里时撤销批注操作（解决、删除、应用修改建议）
+  if (code === 'KeyZ' && !e.shiftKey && !e.altKey && v && v.cmts.canUndo() && !sourceContext(v) && !(e.target.closest && e.target.closest('input, textarea, .cm-editor'))) {
+    stop();
+    v.cmts.undo();
+    return;
+  }
   const shift = e.shiftKey;
   let handled = true;
   if (code === 'KeyS') runCommand(shift ? 'saveAs' : 'save');
@@ -426,15 +552,39 @@ window.addEventListener('contextmenu', (e) => {
   const sel = String(window.getSelection() || '');
   const items = [];
   if (sel) items.push({ label: '复制', kbd: 'Ctrl+C', action: () => navigator.clipboard.writeText(sel) });
-  const blk = v && v.data && !v.gated && v.content.contains(e.target) && e.target.closest('[data-line]');
+  const inDoc = v && v.data && !v.gated && v.content.contains(e.target);
+  const blk = inDoc && e.target.closest('[data-line]');
   if (blk) {
     const line = v.lineAt(blk, e.clientY);
     items.push({ label: `在源码中查看（第 ${line + 1} 行）`, note: '双击', action: () => v.revealSource(line) });
   }
-  if (v && v.data) items.push({ label: '查找…', kbd: 'Ctrl+F', action: () => runCommand('find') });
+  if (inDoc) {
+    const at = { left: e.clientX, right: e.clientX, top: e.clientY, bottom: e.clientY, width: 1, height: 1 };
+    const range = composer.selectionIn(v);
+    const x = elementAt(v, e.target);
+    const top = topBlockOf(v, e.target);
+    items.push({ sep: true });
+    if (range) {
+      const r = range.cloneRange();
+      items.push({ label: '批注选中的文字', kbd: 'Ctrl+Alt+M', action: () => compose(v, { range: r }) });
+      items.push({ label: '建议修改…', action: () => compose(v, { range: r }, null, 'suggestion') });
+      items.push({ label: '提问…', action: () => compose(v, { range: r }, null, 'question') });
+    }
+    if (x) items.push({ label: x.kind === 'cell' ? '批注这个单元格' : x.kind === 'node' ? '批注这个节点' : '批注这条连线', action: () => compose(v, { element: x }, at) });
+    if (top) items.push({ label: '批注这一块', action: () => compose(v, { block: top }) });
+    items.push({ label: '添加全文意见…', action: () => compose(v, { document: true }, at) });
+  }
+  if (v && v.data) items.push({ sep: true }, { label: '查找…', kbd: 'Ctrl+F', action: () => runCommand('find') });
   if (!items.length) return;
   showMenu(items, { x: e.clientX, y: e.clientY });
 });
+
+/** 右键所在的顶层块（可以整块批注的） */
+function topBlockOf(v, target) {
+  let b = target;
+  while (b && b.parentElement !== v.content) b = b.parentElement;
+  return b && b.matches('[data-line]') && !b.matches('hr') ? b : null;
+}
 
 // ---------- 界面按钮 ----------
 $('#tab-new').addEventListener('click', () => runCommand('newTab'));
@@ -446,6 +596,10 @@ $('#sb-zoom').addEventListener('click', () => zoomBy(0));
 $('#sb-enc').addEventListener('click', encodingMenu);
 $('#sb-eol').addEventListener('click', eolMenu);
 $('#sb-pos').addEventListener('click', () => runCommand('gotoLine'));
+$('#sb-cmt').addEventListener('click', () => runCommand('commentList'));
+$('#cmt-btn').addEventListener('click', () => runCommand('rail'));
+// 回到窗口时重新读一下当前文档的批注（网盘同步、监视漏掉的变化）
+window.addEventListener('focus', () => { const v = activeView(); if (v && v.data) v.cmts.load(); });
 
 // ---------- 来自 Rust 的事件 ----------
 function dropOverlay(state) {
@@ -473,8 +627,10 @@ async function boot() {
     on('postil://close-request', async () => { await ready; mgr.confirmCloseWindow(); }),
     on('postil://settings', (p) => applySettings(p)),
     on('postil://doc-saved', async (p) => { await ready; docSaved(p); }),
+    on('postil://comments', async (p) => { await ready; commentsChanged(p); }),
   ]);
   init = await invoke('init_window');
+  cmtUi.user = init.user || '';
   applySettings(init.settings);
   mgr.workspace = init.workspace || null;
   sidebar.restore(init.side);
@@ -550,6 +706,15 @@ window.__postil = {
   run: (name) => runCommand(name),
   setMode,
   zoomBy,
+  /** 当前标签的批注 */
+  comments: () => { const v = activeView(); return v ? v.cmts.state() : null; },
+  cm: () => { const v = activeView(); return v ? v.cmts : null; },
+  composer,
+  composerState: () => composer.state(),
+  compose: (how, kind) => compose(activeView(), how, null, kind),
+  setCommentStatus: (s) => setStatus(s),
+  setRail,
+  commentUi: () => ({ ...cmtUi }),
 };
 
 boot().catch((e) => {

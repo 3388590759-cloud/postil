@@ -1,8 +1,11 @@
-// 左侧栏（F2-03 目录）：跟随当前标签显示文档大纲，滚动时高亮当前章节，可以按章节折叠，侧栏本身可以收起。
-// 开关和宽度按窗口记住（F9-04，存在会话里）；新窗口沿用最近一次的设置。
+// 左侧栏：顶部切换两个面板——目录（F2-03：跟随当前标签显示文档大纲，滚动时高亮当前章节，可以按章节折叠）
+// 和批注（F4-05：当前文档的批注列表，见 commentlist.js），侧栏本身可以收起。
+// 开关、宽度和当前面板按窗口记住（F9-04，存在会话里）；新窗口沿用最近一次的设置。
 // 窗口很窄时侧栏浮在正文上面，点目录项或点别处就收起，不挤占正文。
-// F9 会在顶部加入文件夹树、批注列表、最近文件等面板
+// F9 会再加入文件夹树、最近文件两个面板
 import { el, textWalker } from './util.js';
+import { CommentList } from './commentlist.js';
+import { ui } from './comments.js';
 
 const KEY = 'postil.sidebar';
 const MIN_W = 160, MAX_W = 520, DEF_W = 248;
@@ -31,8 +34,16 @@ function headingText(h) {
   return parts.join('').replace(/\s+/g, ' ').trim();
 }
 
+const PANELS = ['toc', 'comments'];
+
 export class Sidebar {
-  constructor(root, { onLayout, onChange } = {}) {
+  /**
+   * @param o.onLayout  侧栏显示、宽度变了
+   * @param o.onChange  开关、宽度、面板被用户改变（上报给 Rust，按窗口保存）
+   * @param o.getView   () => 当前标签的 DocView（批注面板用）
+   * @param o.compose   (view, how, rect) => 新建批注
+   */
+  constructor(root, { onLayout, onChange, getView, compose } = {}) {
     this.el = root;
     this.onLayout = onLayout || (() => {});
     /** 开关或宽度被用户改变（上报给 Rust，按窗口保存） */
@@ -41,11 +52,23 @@ export class Sidebar {
     /** 停靠时是否打开（按窗口记住）；浮层模式下的打开是临时的，见 floatOpen */
     this.open = typeof p.open === 'boolean' ? p.open : true;
     this.width = clampW(p.width);
+    this.panel = PANELS.includes(p.panel) ? p.panel : 'toc';
+    /** 右侧批注栏是否打开（也按窗口记住，和侧栏一起存） */
+    ui.railOpen = p.rail !== false;
     this.floating = window.innerWidth < FLOAT_BELOW;
     this.floatOpen = false;
 
     const head = el('div', 'side-head');
-    head.append(el('span', 'side-title', { text: '目录' }), el('span', 'side-fill'));
+    const tabs = el('div', 'side-tabs', { role: 'tablist', 'aria-label': '侧栏面板' });
+    this.tabBtns = {};
+    for (const [panel, label] of [['toc', '目录'], ['comments', '批注']]) {
+      const b = el('button', 'side-tab', { type: 'button', role: 'tab', 'data-panel': panel });
+      b.append(el('span', '', { text: label }), el('span', 'side-badge'));
+      b.addEventListener('click', () => this.setPanel(panel, true));
+      tabs.append(b);
+      this.tabBtns[panel] = b;
+    }
+    head.append(tabs, el('span', 'side-fill'));
     for (const [act, title] of [['expand', '全部展开'], ['collapse', '全部折叠'], ['close', '收起侧栏 (Ctrl+B)']]) {
       const b = el('button', 'icon-btn', { type: 'button', title, 'aria-label': title, 'data-act': act });
       b.innerHTML = ICON[act];
@@ -54,9 +77,12 @@ export class Sidebar {
     }
     this.toc = el('div', 'toc', { role: 'tree', 'aria-label': '文档目录' });
     this.toc.addEventListener('click', (e) => this.onClick(e));
+    this.cbox = el('div', 'cmt-panel', { role: 'tabpanel', 'aria-label': '批注' });
+    this.clist = new CommentList(this.cbox, { getView: getView || (() => this.view), compose: compose || (() => {}) });
     const grip = el('div', 'side-resizer', { title: '拖动调整宽度' });
     grip.addEventListener('pointerdown', (e) => this.resize(e));
-    this.el.append(head, this.toc, grip);
+    this.el.append(head, this.toc, this.cbox, grip);
+    this.applyPanel();
 
     this.view = null;
     /** [{ el, level, depth, text, line, key, parent, kids }] */
@@ -90,13 +116,58 @@ export class Sidebar {
   }
 
   /** 本窗口的侧栏状态，随会话保存（F9-04） */
-  prefs() { return { open: this.open, width: this.width }; }
+  prefs() { return { open: this.open, width: this.width, panel: this.panel, rail: ui.railOpen }; }
+
+  /** 打开、收起右侧批注栏（用户操作，记住） */
+  setRail(on) {
+    if (ui.railOpen === on) return;
+    ui.railOpen = on;
+    this.save();
+  }
+
+  // ---------- 面板 ----------
+  applyPanel() {
+    this.toc.hidden = this.panel !== 'toc';
+    this.cbox.hidden = this.panel !== 'comments';
+    for (const [p, b] of Object.entries(this.tabBtns)) {
+      b.classList.toggle('on', p === this.panel);
+      b.setAttribute('aria-selected', p === this.panel ? 'true' : 'false');
+    }
+    for (const b of this.el.querySelectorAll('.side-head [data-act="expand"], .side-head [data-act="collapse"]')) b.hidden = this.panel !== 'toc';
+  }
+
+  /** 切换面板；user：用户点的（记住） */
+  setPanel(panel, user = false) {
+    if (!PANELS.includes(panel)) return;
+    if (panel !== this.panel) {
+      this.panel = panel;
+      this.applyPanel();
+      this.seq = -1;
+      this.refresh();
+      if (user) this.save();
+    }
+  }
+
+  /** 打开侧栏并切到某个面板（点状态栏的批注数、批注栏收起时点了正文里的批注） */
+  showPanel(panel) {
+    this.setPanel(panel, true);
+    if (!this.shown()) this.toggle(true);
+    else this.refresh();
+  }
+
+  /** 批注面板标签上的数字 */
+  setBadge(n) {
+    const b = this.tabBtns.comments.querySelector('.side-badge');
+    b.textContent = n ? String(n) : '';
+  }
 
   /** 窗口启动时恢复会话里记住的状态（不覆盖“最近一次的设置”） */
   restore(side) {
     if (!side) return;
     if (typeof side.open === 'boolean') this.open = side.open;
     if (side.width) this.width = clampW(side.width);
+    if (PANELS.includes(side.panel)) { this.panel = side.panel; this.applyPanel(); }
+    if (typeof side.rail === 'boolean') ui.railOpen = side.rail;
     this.apply();
     this.refresh();
     this.onLayout();
@@ -210,6 +281,7 @@ export class Sidebar {
   /** 文档内容变化（首次渲染、增量渲染）或切换了标签、模式之后调用 */
   refresh() {
     if (!this.shown()) return;
+    if (this.panel === 'comments') { this.clist.render(); return; }
     const v = this.view;
     const seq = v ? v.renderSeq : -1;
     if (seq !== this.seq || !v) {
@@ -322,6 +394,11 @@ export class Sidebar {
     if (this.floating) this.closeFloat();
   }
 
+  /** 批注变了（当前标签的）：批注面板开着就重画 */
+  commentsChanged() {
+    if (this.shown() && this.panel === 'comments') this.clist.render();
+  }
+
   // ---------- 当前章节 ----------
   schedule() {
     if (this.raf || !this.shown()) return;
@@ -360,7 +437,7 @@ export class Sidebar {
   }
 
   updateCurrent() {
-    if (!this.shown()) return;
+    if (!this.shown() || this.panel !== 'toc') return;
     this.setCurrent(this.currentIndex());
   }
 
@@ -383,7 +460,8 @@ export class Sidebar {
   /** 测试与诊断 */
   state() {
     return {
-      open: this.open, width: this.width, floating: this.floating, visible: this.shown(),
+      open: this.open, width: this.width, floating: this.floating, visible: this.shown(), panel: this.panel,
+      comments: this.panel === 'comments' ? this.clist.state() : null,
       items: this.items.map((it) => ({ text: it.text, level: it.level, depth: it.depth, line: it.line, kids: it.kids })),
       shown: this.rows.size, current: this.cur, currentText: this.items[this.cur]?.text ?? null,
     };

@@ -1,0 +1,445 @@
+// 新建批注（F4-01、F4-03、F4-07）：
+// - 划选浮动工具栏：阅读视图里选中文字后 150ms 浮出“批注、提问、建议修改、复制”；离开选区、Esc、点空白处消失
+// - 块级元素悬停时左侧出现 💬 按钮：批注整段、整个表格、整张图、整个代码块
+// - Ctrl+Alt+M：对当前选区或光标所在的块新建批注（源码模式按编辑器光标所在的行）
+// - 新建批注的输入框浮在批注对象旁边：类型（批注 / 建议修改 / 提问）、优先级、意见；修改建议另填替换文字。
+//   Ctrl+Enter 提交，Esc 取消
+import { el, toast } from './util.js';
+import { drafts } from './rail.js';
+import { topBlock, blockLines, mermaidId } from './anchor.js';
+import { autosize } from './cards.js';
+
+const SHOW_DELAY = 150;
+/** 可以整块批注的顶层块（分隔线、大文档提示不行） */
+const NO_BLOCK = 'hr, .doc-gate, .doc-error';
+const TOOLS = [
+  { kind: 'comment', label: '批注', kbd: 'Ctrl+Alt+M' },
+  { kind: 'question', label: '提问' },
+  { kind: 'suggestion', label: '建议修改' },
+  { kind: 'copy', label: '复制' },
+];
+const PLACEHOLDER = {
+  comment: '写下意见…',
+  question: '想问什么？AI 会在回复里回答',
+  suggestion: '说明理由（可以不写）',
+};
+
+/** 源码行（从 0 开始）所在的顶层块 */
+export function blockForLine(v, line) {
+  let best = null;
+  for (const b of v.content.children) {
+    const l = blockLines(b);
+    if (!l || b.matches(NO_BLOCK)) continue;
+    if (l.line <= line) best = b;
+    if (l.line <= line && line < l.end) return b;
+    if (l.line > line) break;
+  }
+  return best;
+}
+
+/** 表格单元格、Mermaid 节点或连线：右键和 Ctrl+Alt+M 用 */
+export function elementAt(v, target) {
+  if (!target || !v.content.contains(target)) return null;
+  const cell = target.closest('td, th');
+  if (cell && cell.closest('table') && v.content.contains(cell)) return { kind: 'cell', el: cell };
+  const blk = target.closest('.mermaid-block');
+  if (!blk) return null;
+  const node = target.closest('g.node');
+  const nid = node && blk.contains(node) ? mermaidId(node) : null;
+  if (nid) {
+    return { kind: 'node', el: node, block: blk, element: { type: 'mermaid-node', id: nid, text: node.textContent.replace(/\s+/g, ' ').trim() } };
+  }
+  const lab = target.closest('.edgeLabel [data-id], [data-edge][data-id]');
+  if (lab && blk.contains(lab)) {
+    const id = lab.getAttribute('data-id');
+    const path = blk.querySelector(`[data-edge][data-id="${CSS.escape(id)}"]`) || lab;
+    const label = blk.querySelector(`.edgeLabel [data-id="${CSS.escape(id)}"]`);
+    return { kind: 'edge', el: path, block: blk, element: { type: 'mermaid-edge', id, text: label ? label.textContent.replace(/\s+/g, ' ').trim() : '' } };
+  }
+  return null;
+}
+
+export class Composer {
+  /**
+   * @param getView  () => 当前标签的 DocView
+   * @param reveal   (view) => 批注栏收起时，打开左侧栏的批注列表
+   */
+  constructor({ getView, reveal }) {
+    this.getView = getView;
+    this.reveal = reveal || (() => {});
+    this.tools = el('div', 'cmt-tools', { role: 'toolbar', 'aria-label': '批注选中的文字' });
+    for (const t of TOOLS) {
+      this.tools.append(el('button', 'cmt-tool', { type: 'button', 'data-kind': t.kind, text: t.label, title: t.kbd ? `${t.label} (${t.kbd})` : t.label }));
+    }
+    this.blockBtn = el('button', 'cmt-blockbtn', { type: 'button', title: '批注这一块 (Ctrl+Alt+M)', 'aria-label': '批注这一块' });
+    this.blockBtn.innerHTML = '<svg viewBox="0 0 24 24"><path d="M5 5h14a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 16h-8l-4.5 3.5V16H5a1.5 1.5 0 0 1-1.5-1.5v-8A1.5 1.5 0 0 1 5 5z"/><path d="M12 8v5M9.5 10.5h5"/></svg>';
+    this.box = el('div', 'cmt-composer', { role: 'dialog', 'aria-label': '新建批注' });
+    this.tools.hidden = true;
+    this.blockBtn.hidden = true;
+    this.box.hidden = true;
+    document.body.append(this.tools, this.blockBtn, this.box);
+    /** 正在新建：{ view, target, kind, priority } */
+    this.cur = null;
+    this.selTimer = 0;
+    this.dragging = false;
+    this.hoverBlock = null;
+    this.hoverRaf = 0;
+    /** 最近点过的块（Ctrl+Alt+M 没有选区时用） */
+    this.lastBlock = null;
+
+    // 按下按钮时不要让选区消失
+    this.tools.addEventListener('mousedown', (e) => e.preventDefault());
+    this.tools.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-kind]');
+      if (b) this.fromSelection(b.dataset.kind);
+    });
+    this.blockBtn.addEventListener('mousedown', (e) => e.preventDefault());
+    this.blockBtn.addEventListener('click', () => {
+      const v = this.getView();
+      const blk = this.hoverBlock;
+      this.blockBtn.hidden = true;
+      if (v && blk && blk.isConnected) this.open(v, this.targetFor(v, { block: blk }), 'comment');
+    });
+    document.addEventListener('selectionchange', () => this.onSelection());
+    document.addEventListener('pointerdown', (e) => this.onPointerDown(e), true);
+    document.addEventListener('pointerup', () => { if (this.dragging) { this.dragging = false; this.onSelection(); } }, true);
+    const views = document.getElementById('views');
+    views.addEventListener('mousemove', (e) => this.onMove(e));
+    views.addEventListener('mouseleave', (e) => { if (!this.blockBtn.contains(e.relatedTarget)) this.blockBtn.hidden = true; });
+    views.addEventListener('scroll', () => this.onScroll(), { capture: true, passive: true });
+    window.addEventListener('resize', () => { this.hideTools(); this.place(); });
+    this.box.addEventListener('keydown', (e) => this.onKey(e));
+    this.box.addEventListener('click', (e) => this.onBoxClick(e));
+    this.box.addEventListener('input', (e) => { if (e.target.matches('textarea')) { autosize(e.target); this.err(''); } });
+  }
+
+  isOpen() { return !this.box.hidden; }
+
+  // ---------- 划选浮动工具栏 ----------
+  selectionIn(v) {
+    const sel = window.getSelection();
+    if (!v || !v.data || v.gated || v.tab.mode === 'source' || !sel || sel.isCollapsed || !sel.rangeCount) return null;
+    const r = sel.getRangeAt(0);
+    if (!v.content.contains(r.commonAncestorContainer)) return null;
+    if (!String(sel).trim()) return null;
+    return r;
+  }
+
+  onSelection() {
+    clearTimeout(this.selTimer);
+    this.selTimer = setTimeout(() => {
+      const v = this.getView();
+      const r = this.dragging || this.isOpen() ? null : this.selectionIn(v);
+      if (!r) { this.hideTools(); return; }
+      this.showTools(r);
+    }, SHOW_DELAY);
+  }
+
+  showTools(range) {
+    const rects = range.getClientRects();
+    const rect = rects.length ? rects[0] : range.getBoundingClientRect();
+    if (!rect || (!rect.width && !rect.height)) { this.hideTools(); return; }
+    const t = this.tools;
+    t.hidden = false;
+    const w = t.offsetWidth, h = t.offsetHeight;
+    const views = document.getElementById('views').getBoundingClientRect();
+    let y = rect.top - h - 8;
+    if (y < views.top + 4) {
+      const last = rects.length ? rects[rects.length - 1] : rect;
+      y = last.bottom + 8;
+    }
+    const x = Math.max(views.left + 4, Math.min(rect.left, views.right - w - 8));
+    t.style.left = Math.round(x) + 'px';
+    t.style.top = Math.round(Math.min(y, innerHeight - h - 4)) + 'px';
+  }
+
+  hideTools() {
+    clearTimeout(this.selTimer);
+    this.tools.hidden = true;
+  }
+
+  onPointerDown(e) {
+    if (this.tools.contains(e.target) || this.blockBtn.contains(e.target) || this.box.contains(e.target)) return;
+    const v = this.getView();
+    if (v && v.content.contains(e.target)) {
+      this.dragging = e.button === 0;
+      this.hideTools();
+      const blk = topBlock(v.content, e.target);
+      this.lastBlock = blk && !blk.matches(NO_BLOCK) ? { view: v, el: blk } : null;
+    }
+  }
+
+  onScroll() {
+    this.hideTools();
+    this.blockBtn.hidden = true;
+    if (this.isOpen()) this.place();
+  }
+
+  // ---------- 块级元素的 💬 按钮 ----------
+  onMove(e) {
+    if (this.hoverRaf) return;
+    const x = e.clientX, y = e.clientY, target = e.target;
+    this.hoverRaf = requestAnimationFrame(() => {
+      this.hoverRaf = 0;
+      const v = this.getView();
+      if (!v || !v.data || v.gated || v.tab.mode === 'source' || this.dragging || this.isOpen() || !v.read.contains(target)) {
+        if (!this.blockBtn.contains(target)) this.blockBtn.hidden = true;
+        return;
+      }
+      let blk = topBlock(v.content, target);
+      // 指针在块左边的空白里（往按钮去的路上）：沿用刚才的块
+      if (!blk && this.hoverBlock && this.hoverBlock.isConnected) {
+        const r = this.hoverBlock.getBoundingClientRect();
+        if (y >= r.top && y <= r.bottom && x < r.left) blk = this.hoverBlock;
+      }
+      if (!blk || blk.matches(NO_BLOCK) || !blockLines(blk)) { this.blockBtn.hidden = true; this.hoverBlock = null; return; }
+      this.hoverBlock = blk;
+      const r = blk.getBoundingClientRect();
+      const pr = v.read.getBoundingClientRect();
+      const b = this.blockBtn;
+      b.hidden = false;
+      b.style.left = Math.round(Math.max(pr.left + 2, r.left - 30)) + 'px';
+      b.style.top = Math.round(Math.max(pr.top + 2, Math.min(r.top, pr.bottom - 26))) + 'px';
+    });
+  }
+
+  // ---------- 批注对象 ----------
+  /**
+   * 批注对象 → { scope, anchor, range?, el?, rect }；没有可以批注的内容时返回 null（已提示）
+   * @param how { range } | { block } | { element: elementAt 的结果 } | { document: true }
+   */
+  targetFor(v, how) {
+    const cm = v.cmts;
+    if (how.document) return { scope: 'document', anchor: null };
+    if (how.range) {
+      const r = cm.anchorForRange(how.range);
+      if (!r) { toast('选中的地方没有可以批注的正文文字'); return null; }
+      if (r.error) { toast(r.error, { error: true, ms: 5000 }); return null; }
+      return { scope: 'range', anchor: r.anchor, range: cm.index().range(r.a, r.b) };
+    }
+    if (how.block) return { scope: 'block', anchor: cm.anchorForBlock(how.block), el: how.block };
+    if (how.element) {
+      const x = how.element;
+      if (x.kind === 'cell') return { scope: 'element', anchor: cm.anchorForCell(x.el), el: x.el };
+      return { scope: 'element', anchor: cm.anchorForDiagram(x.block, x.element), el: x.el };
+    }
+    return null;
+  }
+
+  /** 浮动工具栏上的按钮 */
+  fromSelection(kind) {
+    const v = this.getView();
+    const range = this.selectionIn(v);
+    this.hideTools();
+    if (!range) return;
+    if (kind === 'copy') {
+      const text = String(window.getSelection());
+      navigator.clipboard.writeText(text).then(() => toast('已复制', { ms: 1200 }), () => toast('复制失败', { error: true }));
+      return;
+    }
+    const t = this.targetFor(v, { range });
+    if (t) this.open(v, t, kind);
+  }
+
+  /** Ctrl+Alt+M：有选区批注选中的文字，否则批注光标所在（最近点过）的块 */
+  shortcut(v, kind = 'comment') {
+    if (!v || !v.data || v.gated) return;
+    const range = this.selectionIn(v);
+    if (range) { const t = this.targetFor(v, { range }); if (t) this.open(v, t, kind); return; }
+    let blk = null;
+    const src = v.editor && (v.tab.mode === 'source' || (v.tab.mode === 'split' && v.editor.hasFocus()));
+    if (src) blk = blockForLine(v, v.editor.cursor().line);
+    else if (this.lastBlock && this.lastBlock.view === v && this.lastBlock.el.isConnected) blk = this.lastBlock.el;
+    else blk = blockForLine(v, Math.floor(v.currentLine()));
+    if (!blk) { toast('这里没有可以批注的内容'); return; }
+    const t = this.targetFor(v, { block: blk });
+    if (t) this.open(v, t, kind, src ? v.editor.cursorRect() : null);
+  }
+
+  // ---------- 输入框 ----------
+  /**
+   * @param target targetFor 的结果
+   * @param at     输入框要靠近的矩形（不给时按批注对象的位置）
+   */
+  open(v, target, kind = 'comment', at = null) {
+    const cm = v.cmts;
+    if (cm.error) { toast('批注文件格式有误，为免覆盖它，暂时不能添加批注', { error: true, ms: 5000 }); return; }
+    if (cm.readonly) { toast('批注文件是更新版本的 Postil 写的，这个版本只能查看', { error: true, ms: 5000 }); return; }
+    if (!v.tab.path) return;
+    if (target.scope !== 'range' && kind === 'suggestion') kind = 'comment';
+    this.close();
+    this.hideTools();
+    this.blockBtn.hidden = true;
+    window.getSelection()?.removeAllRanges();
+    this.cur = { view: v, target, kind, priority: null, at };
+    drafts.view = v;
+    drafts.range = target.range || null;
+    drafts.el = target.el || null;
+    cm.rail.update();
+    this.render();
+    this.box.hidden = false;
+    this.place();
+    const f = this.box.querySelector(kind === 'suggestion' ? '.cc-replace' : '.cc-body');
+    f.focus();
+    if (kind === 'suggestion') f.select();
+  }
+
+  render() {
+    const c = this.cur;
+    const t = c.target;
+    const box = this.box;
+    const quote = t.scope === 'document' ? '全文意见' : (t.anchor && (t.anchor.element ? labelOf(t.anchor) : t.anchor.quote)) || '';
+    box.replaceChildren();
+    const head = el('div', 'cc-head');
+    const kinds = el('div', 'seg cc-kinds');
+    for (const [k, label] of [['comment', '批注'], ['suggestion', '建议修改'], ['question', '提问']]) {
+      const b = el('button', k === c.kind ? 'on' : '', { type: 'button', 'data-kind': k, text: label });
+      if (k === 'suggestion' && t.scope !== 'range') { b.disabled = true; b.title = '只有选中的文字可以建议修改'; }
+      kinds.append(b);
+    }
+    const prio = el('div', 'cc-prio');
+    for (const [k, label] of [['must', '必改'], ['should', '建议'], ['could', '可选']]) {
+      prio.append(el('button', `cc-p p-${k}${c.priority === k ? ' on' : ''}`, { type: 'button', 'data-prio': k, text: label, title: `优先级：${label}（再点一次取消）` }));
+    }
+    head.append(kinds, prio);
+    box.append(head);
+    box.append(el('div', 'cc-quote' + (t.scope === 'document' ? ' whole' : ''), { text: quote, title: quote }));
+    if (c.kind === 'suggestion') {
+      box.append(el('div', 'cc-label', { text: '改为' }));
+      const rep = el('textarea', 'cc-replace', { rows: '2', spellcheck: 'false', 'aria-label': '替换为' });
+      rep.value = c.replace ?? (t.anchor ? t.anchor.quote : '');
+      box.append(rep);
+    }
+    const body = el('textarea', 'cc-body', { rows: '3', spellcheck: 'false', placeholder: PLACEHOLDER[c.kind], 'aria-label': '意见' });
+    body.value = c.body || '';
+    box.append(body);
+    const foot = el('div', 'cc-foot');
+    foot.append(el('span', 'cc-err'), el('span', 'cmt-hint', { text: 'Ctrl+Enter 提交 · Esc 取消' }),
+      el('button', 'cmt-btn', { type: 'button', 'data-act': 'cancel', text: '取消' }),
+      el('button', 'cmt-btn primary', { type: 'button', 'data-act': 'submit', text: '提交' }));
+    box.append(foot);
+    for (const ta of box.querySelectorAll('textarea')) requestAnimationFrame(() => autosize(ta));
+  }
+
+  /** 输入框放在批注对象下面（放不下就放上面），始终在窗口里 */
+  place() {
+    const c = this.cur;
+    if (!c) return;
+    const t = c.target;
+    let rect = c.at;
+    if (!rect) {
+      if (t.range) { const rs = t.range.getClientRects(); rect = rs.length ? rs[rs.length - 1] : t.range.getBoundingClientRect(); }
+      else if (t.el && t.el.isConnected) rect = t.el.getBoundingClientRect();
+    }
+    const box = this.box;
+    const w = box.offsetWidth, h = box.offsetHeight;
+    const views = document.getElementById('views').getBoundingClientRect();
+    let x, y;
+    if (rect && (rect.width || rect.height) && rect.bottom > views.top && rect.top < views.bottom) {
+      x = rect.left;
+      y = rect.bottom + 8;
+      if (y + h > views.bottom - 4) y = Math.max(views.top + 4, rect.top - h - 8);
+    } else {
+      x = views.left + (views.width - w) / 2;
+      y = views.top + 60;
+    }
+    x = Math.max(views.left + 6, Math.min(x, views.right - w - 10));
+    y = Math.max(views.top + 4, Math.min(y, innerHeight - h - 6));
+    box.style.left = Math.round(x) + 'px';
+    box.style.top = Math.round(y) + 'px';
+  }
+
+  keep() {
+    const c = this.cur;
+    if (!c) return;
+    const body = this.box.querySelector('.cc-body');
+    const rep = this.box.querySelector('.cc-replace');
+    if (body) c.body = body.value;
+    if (rep) c.replace = rep.value;
+  }
+
+  onBoxClick(e) {
+    const c = this.cur;
+    if (!c) return;
+    const k = e.target.closest('[data-kind]');
+    if (k && !k.disabled) { this.keep(); c.kind = k.dataset.kind; this.render(); this.place(); this.box.querySelector(c.kind === 'suggestion' ? '.cc-replace' : '.cc-body').focus(); return; }
+    const p = e.target.closest('[data-prio]');
+    if (p) { this.keep(); c.priority = c.priority === p.dataset.prio ? null : p.dataset.prio; this.render(); this.box.querySelector('.cc-body').focus(); return; }
+    const a = e.target.closest('[data-act]');
+    if (a && a.dataset.act === 'cancel') this.close();
+    else if (a && a.dataset.act === 'submit') this.submit();
+  }
+
+  onKey(e) {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); this.close(); return; }
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); e.stopPropagation(); this.submit(); return; }
+    // 输入框里的按键不交给应用的快捷键（Ctrl+B 等）
+    e.stopPropagation();
+  }
+
+  err(msg) {
+    const e = this.box.querySelector('.cc-err');
+    if (e) e.textContent = msg;
+  }
+
+  async submit() {
+    const c = this.cur;
+    if (!c || this.submitting) return;
+    this.keep();
+    const t = c.target;
+    const body = (c.body || '').trim();
+    const replace = c.kind === 'suggestion' ? (c.replace ?? (t.anchor ? t.anchor.quote : '')) : null;
+    if (c.kind !== 'suggestion' && !body) { this.err('请写下意见'); this.box.querySelector('.cc-body').focus(); return; }
+    if (c.kind === 'suggestion' && t.anchor && replace === t.anchor.quote) { this.err('替换文字和原文一样'); this.box.querySelector('.cc-replace').focus(); return; }
+    const v = c.view;
+    this.submitting = true;
+    let id = null;
+    try {
+      id = await v.cmts.add({ scope: t.scope, kind: c.kind, priority: c.priority, body, anchor: t.anchor, replace });
+    } finally {
+      this.submitting = false;
+    }
+    if (!id) return;
+    this.close();
+    if (!v.cmts.rail.on) this.reveal(v);
+  }
+
+  /** 收起输入框（不提交） */
+  close() {
+    const c = this.cur;
+    this.cur = null;
+    this.box.hidden = true;
+    if (drafts.view) {
+      const v = drafts.view;
+      drafts.view = null;
+      drafts.range = null;
+      drafts.el = null;
+      if (!v.disposed) v.cmts.rail.update();
+    }
+    if (c && !c.view.disposed && this.box.contains(document.activeElement)) (c.view.tab.mode === 'source' && c.view.editor ? c.view.editor : c.view.read).focus({ preventScroll: true });
+  }
+
+  /** 切换了标签：收起属于别的标签的工具栏和输入框 */
+  retarget() {
+    const v = this.getView();
+    this.hideTools();
+    this.blockBtn.hidden = true;
+    if (this.cur && this.cur.view !== v) this.close();
+  }
+
+  state() {
+    return {
+      tools: !this.tools.hidden, blockBtn: !this.blockBtn.hidden, open: this.isOpen(),
+      kind: this.cur ? this.cur.kind : null, scope: this.cur ? this.cur.target.scope : null, priority: this.cur ? this.cur.priority : null,
+      quote: this.cur && this.cur.target.anchor ? this.cur.target.anchor.quote : null, error: this.box.querySelector('.cc-err')?.textContent || '',
+    };
+  }
+}
+
+function labelOf(an) {
+  const e = an.element;
+  if (e.type === 'table-cell') return `${e.row === 0 ? '表头' : `第 ${e.row} 行`}第 ${e.col + 1} 列：${e.text || ''}`;
+  if (e.type === 'mermaid-node') return `节点 ${e.id}：${e.text || ''}`;
+  return `连线 ${e.id}${e.text ? '：' + e.text : ''}`;
+}

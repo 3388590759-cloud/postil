@@ -61,7 +61,7 @@ impl TabState {
     }
 }
 
-/// 侧栏的开关和宽度（F9-04 按窗口记住）
+/// 侧栏的开关、宽度和当前面板（F9-04 按窗口记住），以及右侧批注栏的开关（F4-02）
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SideState {
@@ -69,6 +69,24 @@ pub struct SideState {
     pub open: bool,
     #[serde(default = "side_width")]
     pub width: u32,
+    /// 左侧栏当前的面板
+    #[serde(default)]
+    pub panel: SidePanel,
+    /// 右侧批注栏是否打开（None：沿用最近一次的设置）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rail: Option<bool>,
+}
+
+/// 左侧栏的面板（F9-01）：目录、批注列表；文件夹树、最近文件随 F9 加入。
+/// 不认识的取值（更新版本写的）读成 Other，按目录处理
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SidePanel {
+    #[default]
+    Toc,
+    Comments,
+    #[serde(other)]
+    Other,
 }
 
 pub const SIDE_MIN_W: u32 = 160;
@@ -81,6 +99,9 @@ fn side_width() -> u32 {
 impl SideState {
     pub fn sanitize(&mut self) {
         self.width = self.width.clamp(SIDE_MIN_W, SIDE_MAX_W);
+        if self.panel == SidePanel::Other {
+            self.panel = SidePanel::Toc;
+        }
     }
 }
 
@@ -210,13 +231,16 @@ mod tests {
     #[test]
     fn window_side_state() {
         let mut s: Session = serde_json::from_str(
-            r#"{"windows":[{"tabs":[],"side":{"open":true,"width":9999}},{"tabs":[],"side":{"open":false}},{"tabs":[]}]}"#,
+            r#"{"windows":[{"tabs":[],"side":{"open":true,"width":9999,"panel":"comments","rail":false}},{"tabs":[],"side":{"open":false,"panel":"files"}},{"tabs":[]}]}"#,
         )
         .unwrap();
         s.sanitize();
-        assert_eq!(s.windows[0].side, Some(SideState { open: true, width: SIDE_MAX_W }));
-        assert_eq!(s.windows[1].side, Some(SideState { open: false, width: 248 }));
+        assert_eq!(s.windows[0].side, Some(SideState { open: true, width: SIDE_MAX_W, panel: SidePanel::Comments, rail: Some(false) }));
+        // 不认识的面板（更新版本写的）按目录处理；V0.3 写的会话没有 panel、rail
+        assert_eq!(s.windows[1].side, Some(SideState { open: false, width: 248, panel: SidePanel::Toc, rail: None }));
         assert_eq!(s.windows[2].side, None);
+        let j = serde_json::to_string(&s.windows[0]).unwrap();
+        assert!(j.contains(r#""panel":"comments""#) && j.contains(r#""rail":false"#), "{j}");
         let j = serde_json::to_string(&s.windows[2]).unwrap();
         assert!(!j.contains("side"), "{j}");
     }

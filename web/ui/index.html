@@ -20,6 +20,9 @@
     <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
   </button>
   <div class="tabbar-fill"></div>
+  <button id="cmt-btn" class="icon-btn" type="button" title="批注栏" aria-label="批注栏" disabled>
+    <svg viewBox="0 0 24 24"><path d="M5 5h14a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 16h-8l-4.5 3.5V16H5a1.5 1.5 0 0 1-1.5-1.5v-8A1.5 1.5 0 0 1 5 5z"/><path d="M8 9.5h8M8 12.5h5"/></svg>
+  </button>
   <div id="modes" class="seg" role="group" aria-label="视图模式">
     <button type="button" data-mode="read" title="阅读 (Ctrl+E)">阅读</button>
     <button type="button" data-mode="source" title="源码 (Ctrl+E)">源码</button>
@@ -62,6 +65,7 @@
   <button id="sb-mode" class="sb-item" type="button" title="切换阅读 / 源码 (Ctrl+E)"></button>
   <button id="sb-pos" class="sb-item" type="button" title="光标位置：点击转到行 (Ctrl+G)"></button>
   <span id="sb-words" class="sb-item"></span>
+  <button id="sb-cmt" class="sb-item" type="button" title="待处理的批注：点击打开批注列表"></button>
   <span class="sb-fill"></span>
   <button id="sb-zoom" class="sb-item" type="button" title="缩放：点击恢复 100%"></button>
 </footer>

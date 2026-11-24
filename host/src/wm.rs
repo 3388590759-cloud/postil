@@ -24,6 +24,8 @@ pub const EV_CLOSE_REQ: &str = "postil://close-request";
 pub const EV_SETTINGS: &str = "postil://settings";
 /// 某个窗口保存了文档：其他窗口里没有未保存修改的同一文件重新读取
 pub const EV_DOC_SAVED: &str = "postil://doc-saved";
+/// 批注文件变了（本应用的其他窗口写的，或者其他程序写的）：打开着这些文档的标签重新读取批注（F4）
+pub const EV_COMMENTS: &str = "postil://comments";
 
 const DEFAULT_W: f64 = 1120.0;
 const DEFAULT_H: f64 = 800.0;

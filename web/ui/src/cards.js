@@ -1,0 +1,329 @@
+// 批注卡片（F4-02）：右侧批注栏和左侧栏的批注列表共用。
+// 卡片：类型图标、作者、优先级、时间、原文引用（列表里、原文变了、失去定位时）、正文、修改建议、线程、处理结果、操作。
+// 键盘（F4-08）：卡片获得焦点时 R 回复、E 解决（已解决的重新打开）、Delete 删除、Enter 跳到原文；
+// 输入框里 Ctrl+Enter 提交、Esc 取消
+import { el, toast } from './util.js';
+import { showMenu } from './menu.js';
+import { KINDS, PRIORITIES, authorName } from './comments.js';
+
+export const ICON = {
+  comment: '<svg viewBox="0 0 24 24"><path d="M5 5h14a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 16h-8l-4.5 3.5V16H5a1.5 1.5 0 0 1-1.5-1.5v-8A1.5 1.5 0 0 1 5 5z"/></svg>',
+  suggestion: '<svg viewBox="0 0 24 24"><path d="M4.5 19.5l1-4.2L16.2 4.6l3.2 3.2L8.7 18.5z"/><path d="M14 6.8l3.2 3.2"/></svg>',
+  question: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M9.7 9.6a2.4 2.4 0 1 1 3.3 2.2c-.7.3-1 .8-1 1.5v.3"/><path d="M12 16.6v.2"/></svg>',
+  more: '<svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="18" cy="12" r="1.3"/></svg>',
+};
+
+/** 卡片上的时间：今天只显示时分，今年显示月日时分，更早显示年月日 */
+export function fmtAt(iso) {
+  const d = new Date(iso);
+  if (!iso || Number.isNaN(d.getTime())) return '';
+  const p = (n) => String(n).padStart(2, '0');
+  const now = new Date();
+  const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+  if (d.toDateString() === now.toDateString()) return hm;
+  if (d.getFullYear() === now.getFullYear()) return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${hm}`;
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+const fullAt = (iso) => {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('zh-CN', { hour12: false });
+};
+
+/** 批注对象的说明：文字、整块（段落 / 表格 / 图表…）、单元格、节点、全文 */
+export function targetLabel(c) {
+  const an = c.anchor || {};
+  const e = an.element;
+  if (c.scope === 'document') return '全文意见';
+  if (e && e.type === 'table-cell') return e.row === 0 ? `表头第 ${e.col + 1} 列` : `表格第 ${e.row} 行第 ${e.col + 1} 列`;
+  if (e && e.type === 'mermaid-node') return `图表节点 ${e.id}`;
+  if (e && e.type === 'mermaid-edge') return '图表连线';
+  if (c.scope === 'block') return '整块';
+  return '';
+}
+
+function lineLabel(c) {
+  const an = c.anchor || {};
+  if (!an.line) return '';
+  return an.endLine && an.endLine !== an.line ? `第 ${an.line}–${an.endLine} 行` : `第 ${an.line} 行`;
+}
+
+/** 复制一条批注：给人看、也能直接贴给 AI */
+export function cardText(c) {
+  const an = c.anchor || {};
+  const head = [c.priority ? `[${PRIORITIES[c.priority]}]` : '', KINDS[c.kind] || '评论', lineLabel(c), an.heading ? `（${an.heading}）` : '', targetLabel(c)]
+    .filter(Boolean).join(' ');
+  const out = [head];
+  if (an.quote && c.scope !== 'document') out.push(`原文：${an.quote}`);
+  if (c.kind === 'suggestion' && c.suggestion) out.push(`改为：${c.suggestion.replace}`);
+  (c.thread || []).forEach((m, i) => {
+    if (!m.body && i === 0) return;
+    out.push(`${i ? '  ↳ ' : ''}${(m.author && m.author.name) || ''}：${m.body}`);
+  });
+  if (c.status === 'resolved') out.push(`（已解决${c.resolution && c.resolution.note ? '：' + c.resolution.note : ''}）`);
+  return out.join('\n');
+}
+
+/**
+ * 一张卡片
+ * @param o.variant  rail（批注栏，和正文对齐）| list（侧栏列表，带原文引用）
+ * @param o.active   当前激活：展开全部回复、显示操作按钮（只靠类名 active 切换，激活时不用重画卡片）
+ */
+export function cardEl(cm, c, { variant = 'rail', active = false } = {}) {
+  const r = cm.loc.get(c.id);
+  const lost = c.scope !== 'document' && !r;
+  const changed = !lost && r && r.exact === false && c.status !== 'resolved';
+  const ed = cm.editing && cm.editing.id === c.id ? cm.editing : null;
+  const box = el('div', `cmt-card k-${c.kind || 'comment'}${c.priority ? ' p-' + c.priority : ''}${active ? ' active' : ''}` +
+    `${c.status === 'resolved' ? ' resolved' : ''}${changed ? ' changed' : ''}${lost ? ' lost' : ''} v-${variant}`,
+  { 'data-id': c.id, tabindex: '0', role: 'article', 'aria-label': `${KINDS[c.kind] || '评论'}：${(c.thread && c.thread[0] && c.thread[0].body) || ''}` });
+  const first = (c.thread && c.thread[0]) || { author: { name: '' }, body: '' };
+  const head = el('div', 'cmt-head');
+  const ico = el('span', 'cmt-ico', { title: KINDS[c.kind] || '评论' });
+  ico.innerHTML = ICON[c.kind] || ICON.comment;
+  head.append(ico, el('span', 'cmt-author', { text: (first.author && first.author.name) || '（未知）' }));
+  if (first.author && first.author.kind === 'agent') head.lastChild.classList.add('agent');
+  if (c.priority) head.append(el('span', 'cmt-prio', { text: PRIORITIES[c.priority] || c.priority }));
+  head.append(el('span', 'cmt-time', { text: fmtAt(c.createdAt || first.at), title: fullAt(c.createdAt || first.at) }));
+  const more = el('button', 'cmt-more icon-btn', { type: 'button', 'data-act': 'more', title: '更多', 'aria-label': '更多' });
+  more.innerHTML = ICON.more;
+  head.append(more);
+  box.append(head);
+
+  const tl = targetLabel(c);
+  const an = c.anchor || {};
+  if (variant === 'list' || lost || changed || (tl && c.scope !== 'document')) {
+    const q = el('div', 'cmt-quote');
+    if (tl && c.scope !== 'document') q.append(el('span', 'cmt-target', { text: tl }));
+    if (an.quote && !(an.element && an.element.type === 'mermaid-node' && an.quote === an.element.text && tl)) q.append(el('span', 'cmt-qtext', { text: an.quote }));
+    else if (an.element && an.element.text) q.append(el('span', 'cmt-qtext', { text: an.element.text }));
+    if (q.childNodes.length) box.append(q);
+  }
+  if (ed && ed.mode === 'edit' && ed.mid === first.id) box.append(editor(cm, ed, first.body, '保存'));
+  else if (first.body) box.append(el('div', 'cmt-body', { text: first.body }));
+  if (c.kind === 'suggestion' && c.suggestion) {
+    const s = el('div', 'cmt-sugg');
+    s.append(el('span', 'cmt-sugg-label', { text: '改为' }));
+    const ins = el('span', 'cmt-sugg-text', { text: c.suggestion.replace || '（删除这段文字）' });
+    if (!c.suggestion.replace) ins.classList.add('empty');
+    s.append(ins);
+    if (c.status !== 'resolved' && !lost) s.append(el('button', 'cmt-btn primary', { type: 'button', 'data-act': 'apply', text: '应用', title: '直接修改源码并标为已解决（可以撤销）' }));
+    box.append(s);
+  }
+  const replies = (c.thread || []).slice(1);
+  if (replies.length) {
+    const th = el('div', 'cmt-thread');
+    // 没激活时只显示最后一条回复
+    if (replies.length > 1) th.append(el('div', 'cmt-more-replies', { text: `还有 ${replies.length - 1} 条回复` }));
+    replies.forEach((m, i) => {
+      const mm = el('div', i < replies.length - 1 ? 'cmt-msg older' : 'cmt-msg');
+      const mh = el('div', 'cmt-msg-head');
+      mh.append(el('span', `cmt-author${m.author && m.author.kind === 'agent' ? ' agent' : ''}`, { text: (m.author && m.author.name) || '' }), el('span', 'cmt-time', { text: fmtAt(m.at), title: fullAt(m.at) }));
+      mm.append(mh);
+      if (ed && ed.mode === 'edit' && ed.mid === m.id) mm.append(editor(cm, ed, m.body, '保存'));
+      else mm.append(el('div', 'cmt-body', { text: m.body || '' }));
+      th.append(mm);
+    });
+    box.append(th);
+  }
+  if (c.status === 'resolved') {
+    const res = c.resolution || {};
+    const by = res.by && res.by.name ? res.by.name : '';
+    const line = el('div', 'cmt-resolved');
+    line.append(el('span', 'cmt-badge', { text: '已解决' }), el('span', '', { text: [by, fmtAt(res.at)].filter(Boolean).join(' · ') }));
+    if (res.note) line.append(el('div', 'cmt-note', { text: res.note }));
+    box.append(line);
+  }
+  if (cm.error) {
+    // 批注文件读不出来时不显示卡片，这里不会走到
+  } else if (lost && c.status !== 'resolved' && !cm.v.gated) {
+    const w = el('div', 'cmt-warn');
+    w.append(el('span', '', { text: '失去定位：原文已经找不到了' }));
+    w.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'reanchor', text: '重新指定位置', title: '先在正文里选中新的位置，再点这里' }));
+    box.append(w);
+  } else if (changed) {
+    const w = el('div', 'cmt-warn');
+    w.append(el('span', '', { text: '原文已变化，可能已处理' }));
+    w.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'resolve', text: '解决' }));
+    box.append(w);
+  }
+  const acts = el('div', 'cmt-acts');
+  acts.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'reply', text: '回复', title: '回复 (R)' }));
+  if (c.status === 'resolved') acts.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'reopen', text: '重新打开', title: '重新打开 (E)' }));
+  else acts.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'resolve', text: '解决', title: '解决 (E)' }));
+  acts.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'delete', text: '删除', title: '删除 (Delete)' }));
+  acts.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'copy', text: '复制', title: '复制这条批注' }));
+  box.append(acts);
+  if (ed && ed.mode === 'reply') box.append(editor(cm, ed, '', '回复'));
+  return box;
+}
+
+/** 回复、编辑的输入框；正在输入的内容记在 cm.editing.text，卡片重画后接着显示 */
+function editor(cm, ed, value, label) {
+  const w = el('div', 'cmt-editor');
+  const ta = el('textarea', 'cmt-input', { rows: '2', placeholder: ed.mode === 'reply' ? '回复…（Ctrl+Enter 发送）' : '', 'aria-label': label, spellcheck: 'false' });
+  ta.value = ed.text ?? value ?? '';
+  ta.addEventListener('input', () => { ed.text = ta.value; autosize(ta); });
+  const row = el('div', 'cmt-editor-row');
+  row.append(el('span', 'cmt-hint', { text: 'Ctrl+Enter' }), el('button', 'cmt-btn', { type: 'button', 'data-act': 'cancel', text: '取消' }),
+    el('button', 'cmt-btn primary', { type: 'button', 'data-act': 'send', text: label }));
+  w.append(ta, row);
+  requestAnimationFrame(() => autosize(ta));
+  return w;
+}
+
+export function autosize(ta) {
+  ta.style.height = 'auto';
+  ta.style.height = Math.min(240, ta.scrollHeight + 2) + 'px';
+}
+
+/**
+ * 卡片的点击和键盘操作（事件委托）
+ * @param box    容器
+ * @param getCm  () => 当前的 Comments
+ * @param after  (cm) => 操作后要做的事（例如列表重画）
+ */
+export function bindCards(box, getCm) {
+  // 按下卡片上的按钮时不要清掉正文里的选区（“重新指定位置”要用它）
+  box.addEventListener('mousedown', (e) => { if (e.target.closest('button[data-act="reanchor"]')) e.preventDefault(); });
+  box.addEventListener('click', (e) => {
+    const cm = getCm();
+    const card = e.target.closest('.cmt-card');
+    if (!cm || !card || !box.contains(card)) return;
+    const id = card.dataset.id;
+    const actEl = e.target.closest('[data-act]');
+    if (actEl && card.contains(actEl)) { e.stopPropagation(); act(cm, id, actEl.dataset.act, actEl, card); return; }
+    if (e.target.closest('textarea, a')) return;
+    // 点卡片：激活并跳到原文
+    if (window.getSelection && String(window.getSelection()) && card.contains(window.getSelection().anchorNode)) return;
+    cm.activate(id, { scroll: true });
+  });
+  box.addEventListener('keydown', (e) => {
+    const cm = getCm();
+    const card = e.target.closest('.cmt-card');
+    if (!cm || !card || e.isComposing || e.keyCode === 229) return;
+    const id = card.dataset.id;
+    if (e.target.matches('textarea')) {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); e.stopPropagation(); act(cm, id, 'send', e.target, card); }
+      else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); act(cm, id, 'cancel', e.target, card); }
+      return;
+    }
+    if (e.target !== card || e.ctrlKey || e.metaKey || e.altKey) return;
+    const k = e.key.toLowerCase();
+    let a = null;
+    if (k === 'r') a = 'reply';
+    else if (k === 'e') a = cm.byId(id)?.status === 'resolved' ? 'reopen' : 'resolve';
+    else if (e.key === 'Delete') a = 'delete';
+    else if (e.key === 'Enter') { e.preventDefault(); cm.activate(id, { scroll: true, focus: true }); return; }
+    if (!a) return;
+    e.preventDefault();
+    e.stopPropagation();
+    act(cm, id, a, card, card);
+  });
+}
+
+async function act(cm, id, a, src, card) {
+  const c = cm.byId(id);
+  if (!c) return;
+  switch (a) {
+    case 'reply':
+      cm.editing = { id, mode: 'reply', text: '' };
+      cm.activate(id, { scroll: false });
+      focusEditor(cm, id);
+      return;
+    case 'edit': {
+      const mid = src && src.dataset && src.dataset.mid ? src.dataset.mid : c.thread[0].id;
+      const m = c.thread.find((x) => x.id === mid);
+      cm.editing = { id, mode: 'edit', mid, text: m ? m.body : '' };
+      cm.activate(id, { scroll: false });
+      focusEditor(cm, id);
+      return;
+    }
+    case 'cancel':
+      cm.editing = null;
+      cm.rail.update();
+      cm.activate(id, { scroll: false, focus: true });
+      return;
+    case 'send': {
+      const ed = cm.editing;
+      const text = String((card.querySelector('.cmt-input') || {}).value ?? (ed && ed.text) ?? '').trim();
+      if (!ed || ed.id !== id) return;
+      if (!text) { toast(ed.mode === 'reply' ? '回复不能为空' : '内容不能为空'); return; }
+      const ok = ed.mode === 'reply' ? await cm.reply(id, text) : await cm.edit(id, ed.mid, text);
+      if (ok) { cm.editing = null; cm.activate(id, { scroll: false, focus: true }); }
+      return;
+    }
+    case 'resolve': {
+      // 激活的卡片解决后，焦点交给下一张
+      const next = cm.rail.neighbor(id);
+      if (await cm.resolve(id) && next) cm.activate(next, { scroll: false, focus: true });
+      return;
+    }
+    case 'reopen': await cm.reopen(id); return;
+    case 'delete': {
+      const next = cm.rail.neighbor(id);
+      if (await cm.remove(id) && next) cm.activate(next, { scroll: false, focus: true });
+      return;
+    }
+    case 'copy':
+      navigator.clipboard.writeText(cardText(c)).then(() => toast('已复制批注', { ms: 1400 }), () => toast('复制失败', { error: true }));
+      return;
+    case 'apply': await cm.applySuggestion(id); return;
+    case 'reanchor': return reanchor(cm, c);
+    case 'more': return moreMenu(cm, c, src);
+    default:
+  }
+}
+
+function focusEditor(cm, id) {
+  requestAnimationFrame(() => {
+    const ta = document.querySelector(`.cmt-card[data-id="${CSS.escape(id)}"] .cmt-input`);
+    if (ta && ta.offsetParent) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+    else {
+      // 批注栏收起时卡片在侧栏的列表里
+      const all = document.querySelectorAll(`.cmt-card[data-id="${CSS.escape(id)}"] .cmt-input`);
+      for (const x of all) if (x.offsetParent) { x.focus(); break; }
+    }
+  });
+}
+
+/** 用正文里当前选中的文字作为新的位置（失去定位、或想换个位置） */
+async function reanchor(cm, c) {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount || !cm.v.content.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+    toast('先在正文里选中新的位置，再点“重新指定位置”', { ms: 4000 });
+    return;
+  }
+  const r = cm.anchorForRange(sel.getRangeAt(0));
+  if (!r || r.error) { toast(r && r.error ? r.error : '选中的地方没有正文文字', { error: !!(r && r.error) }); return; }
+  if (await cm.reanchor(c.id, r.anchor, 'range')) {
+    sel.removeAllRanges();
+    toast('已重新指定位置', { ms: 1400 });
+    cm.activate(c.id, { scroll: false });
+  }
+}
+
+function moreMenu(cm, c, btn) {
+  const mine = (m) => m && m.author && m.author.kind !== 'agent' && m.author.name === authorName();
+  const first = c.thread && c.thread[0];
+  const items = [];
+  if (mine(first)) items.push({ label: '编辑', action: () => act(cm, c.id, 'edit', { dataset: { mid: first.id } }) });
+  const last = c.thread && c.thread.length > 1 ? c.thread[c.thread.length - 1] : null;
+  if (mine(last)) items.push({ label: '编辑最后一条回复', action: () => act(cm, c.id, 'edit', { dataset: { mid: last.id } }) });
+  items.push({ label: '复制', action: () => act(cm, c.id, 'copy') });
+  if (c.scope !== 'document') items.push({ label: '重新指定位置（用选中的文字）', action: () => reanchor(cm, c) });
+  items.push({ sep: true }, { title: '类型' });
+  for (const [k, label] of Object.entries(KINDS)) {
+    if (k === 'suggestion' && c.scope !== 'range' && c.kind !== 'suggestion') continue;
+    items.push({
+      label, checked: c.kind === k,
+      action: () => cm.patch(c.id, k === 'suggestion' && !c.suggestion ? { kind: k, suggestion: { replace: (c.anchor && c.anchor.quote) || '' } } : { kind: k }),
+    });
+  }
+  items.push({ sep: true }, { title: '优先级' });
+  for (const [k, label] of Object.entries(PRIORITIES)) items.push({ label, checked: c.priority === k, action: () => cm.patch(c.id, { priority: k }) });
+  items.push({ label: '不设', checked: !c.priority, action: () => cm.patch(c.id, { priority: null }) });
+  const r = btn && btn.getBoundingClientRect ? btn.getBoundingClientRect() : null;
+  showMenu(items, r ? { x: r.right - 180, y: r.bottom + 4 } : { x: innerWidth / 2, y: innerHeight / 3 });
+}
+

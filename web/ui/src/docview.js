@@ -1,6 +1,7 @@
 // 一个标签对应一个文档视图：读取、渲染（含增量渲染）、三种模式、阅读位置、缩放、字数统计、
 // 链接、双击跳源码、图表懒渲染与看大图、大文档保护；
-// 源码编辑（F3）：编辑器按需创建，未保存状态、保存、编码与换行转换、崩溃恢复备份、分屏同步
+// 源码编辑（F3）：编辑器按需创建，未保存状态、保存、编码与换行转换、崩溃恢复备份、分屏同步；
+// 批注（F4）：每个视图一个 Comments（comments.js），批注栏放在阅读视图里
 import { invoke, log } from './ipc.js';
 import { el, esc, dirname, debounce, toast, visibleText, linkTip } from './util.js';
 import { renderDocument, toLocalPath, splitHash, slugify } from './render.js';
@@ -11,6 +12,7 @@ import { SourceEditor, loadEditor, dominantEol } from './editor.js';
 import { SplitSync } from './sync.js';
 import { saveView } from './save.js';
 import { settings } from './settings.js';
+import { Comments } from './comments.js';
 
 const { morphdom } = window.PostilV;
 
@@ -84,7 +86,8 @@ export class DocView {
   /**
    * @param tab   标签状态对象（由 TabManager 持有，这里直接读写 mode / line / zoom / encoding / jump）
    * @param hooks { changed(view, structural), status(view), openDoc(path, anchor), rendered(view),
-   *                dirty(view), renamed(view), cursor(view), edited(view) }
+   *                dirty(view), renamed(view), cursor(view), edited(view),
+   *                compose(view, how, rect), railToggle(on), showComments(view) }
    */
   constructor(tab, hooks) {
     this.tab = tab;
@@ -177,6 +180,7 @@ export class DocView {
     }, 250);
     this.refreshSoon = debounce(() => this.update(), REFRESH_MS);
     this.sync = new SplitSync(this);
+    this.cmts = new Comments(this);
   }
 
   visible() { return this.el.classList.contains('active'); }
@@ -210,6 +214,7 @@ export class DocView {
     }
     // 已经显示过的文档（换编码重新读取）走增量渲染，保留阅读位置和画好的图
     if (had && this.data) this.update(); else this.render();
+    if (this.data) this.cmts.load();
     this.loadMs = performance.now() - t0;
     this.loadedAt = Date.now();
     this.el.dataset.loaded = '1';
@@ -254,6 +259,7 @@ export class DocView {
     this.cancelRefresh();
     this.map.invalidate();
     this.sync.clearCursor();
+    this.cmts.beforeMorph();
     if (this.error) {
       this.el.dataset.kind = 'error';
       this.content.innerHTML = `<div class="doc-error"><h2>无法打开这个文件</h2><p>${esc(this.error)}</p><p class="doc-error-path">${esc(this.tab.path)}</p></div>`;
@@ -309,8 +315,9 @@ export class DocView {
     const t0 = performance.now();
     const box = document.createElement('article');
     box.append(renderDocument(this.text(), { kind: d.kind, lang: d.lang, baseDir: dirname(d.path), fragment: true }));
-    // 光标所在块的高亮类不参与比对，渲染完再加回来
+    // 光标所在块的高亮类、批注的标记不参与比对，渲染完再加回来
     this.sync.clearCursor();
+    this.cmts.beforeMorph();
     morphdom(this.content, box, { childrenOnly: true, getNodeKey: nodeKey, onBeforeElUpdated: keepNode });
     this.stale = false;
     this.renderMs = performance.now() - t0;
@@ -326,6 +333,7 @@ export class DocView {
     this.watchDiagrams();
     this.computeStats();
     this.renderSeq++;
+    this.cmts.rendered();
     this.hooks.rendered && this.hooks.rendered(this);
   }
 
@@ -351,6 +359,7 @@ export class DocView {
       // 图表绘制完成后高度变化：用户还没动过就按行号重新定位一次
       if (!this.userTouched && this.visible() && this.tab.mode !== 'source') this.map.scrollToLine(this.targetLine);
       else this.sync.realign();
+      if (!this.disposed) this.cmts.rail.diagramsDrawn();
     });
   }
 
@@ -490,6 +499,7 @@ export class DocView {
   saved(res, { text, path }) {
     const d = this.data;
     const renamed = path !== this.tab.path;
+    const oldPath = this.tab.path;
     d.text = text;
     d.hash = res.hash;
     d.mtime = res.mtime;
@@ -516,6 +526,8 @@ export class DocView {
         this.editor.setReadOnly(d.readonly);
       }
       this.hooks.renamed && this.hooks.renamed(this);
+      // 批注跟到新文件（新文件已经有批注时不动）
+      this.cmts.renamed(oldPath);
       // 相对路径的图片、链接按新位置解析
       this.update();
     }
@@ -804,6 +816,7 @@ export class DocView {
     if (this.data) this.tab.line = this.currentLine();
     this.hidePos = { read: this.read.scrollTop, src: this.editor && this.tab.mode !== 'read' ? this.editor.topLine() : null };
     linkTip(null);
+    this.cmts.hidden();
   }
 
   afterShow() {
@@ -816,6 +829,8 @@ export class DocView {
       this.scrollToLine(this.tab.line || 0);
     }
     this.sync.cursorMoved();
+    // 后台时窗口宽度可能变了：重新判断批注栏，重画高亮（一个窗口共用一套）
+    this.cmts.shownAgain();
   }
 
   // ---------- 模式与缩放 ----------
@@ -827,6 +842,8 @@ export class DocView {
     this.tab.mode = mode;
     this.applyMode();
     this.map.invalidate();
+    // 源码模式不显示批注栏；阅读、分屏按宽度判断
+    this.cmts.rail.update();
     this.tab.line = line;
     // 只看源码时没刷新的阅读视图，现在要看了
     if (mode !== 'source' && this.stale) this.update();
@@ -896,6 +913,8 @@ export class DocView {
       this.followLink((a.getAttribute('href') || '').trim());
       return;
     }
+    // 点在批注标记上：激活它的卡片（批注栏收起时在左侧栏的批注列表里）；点别处取消激活
+    if (e.detail === 1 && this.onCommentClick(e)) return;
     // 看大图（F2-05）：稍等一下再打开，双击（跳源码）时不打开
     const zoomable = e.target.closest('img, .mermaid-block');
     if (zoomable && this.content.contains(zoomable) && !e.target.closest('.mermaid-error')) {
@@ -909,6 +928,21 @@ export class DocView {
       return;
     }
     this.clickToSource(e);
+  }
+
+  /** 返回 true：点的是图表里有批注的元素，不再打开看大图 */
+  onCommentClick(e) {
+    const cm = this.cmts;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && String(sel)) return false;
+    const hit = cm.hitTest(e);
+    if (hit) {
+      cm.activate(hit, { scroll: false });
+      if (!cm.rail.on) this.hooks.showComments && this.hooks.showComments(this);
+      return !!e.target.closest('.mermaid-block .cmt-el');
+    }
+    if (cm.active) cm.activate(null, { scroll: false });
+    return false;
   }
 
   followLink(href) {
@@ -1000,6 +1034,7 @@ export class DocView {
     closeLightboxOf(this);
     this.io.disconnect();
     this.map.dispose();
+    this.cmts.dispose();
     if (this.editor) this.editor.destroy();
     this.editor = null;
     this.el.remove();

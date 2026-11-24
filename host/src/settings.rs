@@ -12,6 +12,10 @@ pub fn defaults() -> Value {
             "autoSave": "off",
             // afterDelay 的停顿时间（毫秒）
             "autoSaveDelay": 1000
+        },
+        "comments": {
+            // 批注的作者名（F4.1）；空字符串表示用系统用户名
+            "author": ""
         }
     })
 }
@@ -50,6 +54,12 @@ pub fn sanitize(v: &mut Value) {
     }
     let delay = ed.get("autoSaveDelay").and_then(Value::as_u64).unwrap_or(1000).clamp(200, 60_000);
     ed.insert("autoSaveDelay".into(), json!(delay));
+    if !out["comments"].is_object() {
+        out["comments"] = def["comments"].clone();
+    }
+    let cm = out["comments"].as_object_mut().expect("comments 是对象");
+    let author: String = cm.get("author").and_then(Value::as_str).unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(40).collect();
+    cm.insert("author".into(), json!(author));
     *v = out;
 }
 
@@ -78,5 +88,13 @@ mod tests {
         let mut n = Value::Null;
         sanitize(&mut n);
         assert_eq!(n, defaults());
+        // 批注作者名：去掉首尾空白和控制字符，最长 40 个字
+        let mut c = json!({ "comments": { "author": "  林工
+" } });
+        sanitize(&mut c);
+        assert_eq!(c["comments"]["author"], json!("林工"));
+        let mut c = json!({ "comments": 3 });
+        sanitize(&mut c);
+        assert_eq!(c["comments"]["author"], json!(""));
     }
 }

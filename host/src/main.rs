@@ -5,6 +5,7 @@ mod assoc;
 mod backup;
 mod cli;
 mod commands;
+mod comments;
 mod docs;
 mod ipc;
 mod model;
@@ -13,10 +14,11 @@ mod platform;
 mod settings;
 mod store;
 mod util;
+mod watch;
 mod wm;
 
 use std::sync::Arc;
-use tauri::RunEvent;
+use tauri::{Manager, RunEvent};
 
 fn main() {
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -106,12 +108,19 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::reveal_path,
             commands::file_types,
             commands::encodings,
+            commands::comments_load,
+            commands::comments_apply,
+            commands::comments_copy,
             commands::log_js,
             commands::debug_state,
         ])
         .on_window_event(wm::on_window_event)
         .setup(move |app| {
             let handle = app.handle().clone();
+            let h2 = handle.clone();
+            app.manage(watch::Watch::start(move |paths| {
+                wm::broadcast(&h2, wm::EV_COMMENTS, serde_json::json!({ "paths": paths }), None);
+            }));
             ipc::serve(handle.clone(), key.clone());
             if let Err(e) = wm::startup(&handle, req.clone()) {
                 log_err!("启动失败：{e}");

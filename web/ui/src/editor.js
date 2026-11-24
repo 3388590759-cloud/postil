@@ -428,6 +428,22 @@ export class SourceEditor {
     this.view.dispatch(this.view.state.replaceSelection(String(text)), { userEvent, scrollIntoView: true });
   }
 
+  /** 把 from–to（编辑器里的位置，换行为 \n）换成 insert：应用修改建议（F4-04），可以用 Ctrl+Z 撤销 */
+  applyChange(from, to, insert) {
+    if (this.cfg.readOnly) return false;
+    const len = this.view.state.doc.length;
+    from = Math.max(0, Math.min(len, from));
+    to = Math.max(from, Math.min(len, to));
+    this.view.dispatch({ changes: { from, to, insert: String(insert).replace(/\r\n?/g, '\n') }, userEvent: 'input.replace' });
+    return true;
+  }
+
+  /** 光标在屏幕上的位置（新建批注的输入框靠着它）；看不见时返回 null */
+  cursorRect() {
+    const r = this.view.coordsAtPos(this.view.state.selection.main.head);
+    return r ? { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: Math.max(1, r.right - r.left), height: r.bottom - r.top } : null;
+  }
+
   undo() { return CM.undo(this.view); }
   redo() { return CM.redo(this.view); }
   canUndo() { return CM.undoDepth(this.view.state) > 0; }

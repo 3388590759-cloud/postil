@@ -4,7 +4,9 @@ use crate::model::*;
 use crate::wm::{self, core};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use crate::watch::Watch;
 use std::path::Path;
+use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
@@ -25,6 +27,13 @@ pub struct InitData {
     portable: bool,
     windows: usize,
     settings: Value,
+    /// 系统用户名：批注作者名的默认值（F4.1）
+    user: String,
+}
+
+/// 系统用户名（Windows 的 USERNAME，其他平台的 USER）
+fn system_user() -> String {
+    ["USERNAME", "USER"].iter().filter_map(|k| std::env::var(k).ok()).map(|s| s.trim().to_string()).find(|s| !s.is_empty()).unwrap_or_default()
 }
 
 /// 页面启动时调用一次：取回本窗口的初始标签（含就绪前到达的打开请求）
@@ -54,6 +63,7 @@ pub fn init_window<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>) -> R
         portable: c.paths.portable,
         windows: n,
         settings: c.settings.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        user: system_user(),
     };
     drop(st);
     // 就绪前到达的提示：页面先注册监听再调用 init_window，这时发出去一定能收到
@@ -99,8 +109,11 @@ pub fn report_window<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, st
             w.side = Some(s);
         }
     }
+    // 批注文件的监视跟着打开的文档走
+    let docs: Vec<String> = st.windows.iter().flat_map(|w| w.tabs.iter().filter_map(|t| t.path.clone())).collect();
     drop(st);
     c.touch();
+    app.state::<Arc<Watch>>().set_docs(docs);
 }
 
 #[tauri::command]
@@ -428,6 +441,44 @@ fn open_default_apps<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+/// 读取文档的批注（F4.3 旁路文件）
+#[tauri::command]
+pub async fn comments_load(path: String) -> Result<crate::comments::Snapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::comments::load(Path::new(&path))).await.map_err(|e| e.to_string())?
+}
+
+/// 修改文档的批注：加锁、在磁盘上最新的版本上执行操作、原子替换。成功后通知其他窗口
+#[tauri::command]
+pub async fn comments_apply<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, path: String, ops: Vec<crate::comments::Op>) -> Result<crate::comments::Snapshot, String> {
+    let p = path.clone();
+    let s = tauri::async_runtime::spawn_blocking(move || crate::comments::apply(Path::new(&p), &ops)).await.map_err(|e| e.to_string())??;
+    // 第一次写批注时新建了 .postil：开始监视它
+    app.state::<Arc<Watch>>().resync();
+    wm::broadcast(&app, wm::EV_COMMENTS, json!({ "paths": [path] }), Some(window.label()));
+    Ok(s)
+}
+
+/// 另存为之后把批注复制到新文件（新文件已经有批注时不动）；返回复制的条数
+#[tauri::command]
+pub async fn comments_copy<R: Runtime>(app: AppHandle<R>, from: String, to: String) -> Result<usize, String> {
+    let t = to.clone();
+    let n = tauri::async_runtime::spawn_blocking(move || -> Result<usize, String> {
+        let src = crate::comments::load(Path::new(&from))?;
+        if src.comments.is_empty() || !crate::comments::load(Path::new(&t))?.comments.is_empty() {
+            return Ok(0);
+        }
+        let ops: Vec<crate::comments::Op> = src.comments.into_iter().map(|comment| crate::comments::Op::Upsert { comment }).collect();
+        crate::comments::apply(Path::new(&t), &ops).map(|s| s.comments.len())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if n > 0 {
+        app.state::<Arc<Watch>>().resync();
+        wm::broadcast(&app, wm::EV_COMMENTS, json!({ "paths": [to] }), None);
+    }
+    Ok(n)
+}
+
 #[tauri::command]
 pub fn encodings() -> Vec<&'static str> {
     crate::docs::ENCODINGS.iter().map(|(n, _)| *n).collect()
@@ -452,6 +503,7 @@ pub fn debug_state<R: Runtime>(app: AppHandle<R>) -> Value {
         })).collect::<Vec<_>>(),
         "closed": st.closed.len(),
         "files": st.files.len(),
+        "watched": app.state::<Arc<Watch>>().watched(),
     })
 }
 

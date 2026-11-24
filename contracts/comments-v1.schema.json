@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://postil.dev/schema/comments-v1.json",
+  "title": "Postil 批注文件（旁路存储，格式版本 1）",
+  "description": "文档 <目录>/报告.md 的批注保存在 <目录>/.postil/报告.md.comments.json。写入方（Postil、postil mcp、其他工具）应先锁住 <目录>/.postil/.lock（操作系统文件锁），读出最新的文件、按批注 id 合并后原子替换；不认识的字段原样保留。见 PRD §4.3、§8.1。",
+  "type": "object",
+  "required": ["version", "comments"],
+  "properties": {
+    "schema": { "const": "https://postil.dev/schema/comments-v1.json" },
+    "version": { "type": "integer", "const": 1, "description": "格式版本。Postil 遇到比自己新的版本时只读不写" },
+    "file": { "type": "string", "description": "文档的文件名（不含目录），便于人工查看" },
+    "comments": { "type": "array", "items": { "$ref": "#/$defs/comment" } }
+  },
+  "$defs": {
+    "time": {
+      "type": "string",
+      "description": "RFC 3339 时间，带时区，例如 2026-11-20T10:30:00+08:00",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$"
+    },
+    "author": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "description": "人：设置里的作者名（默认是系统用户名）；AI：MCP 客户端名称，如 Claude Code" },
+        "kind": { "enum": ["human", "agent"] }
+      }
+    },
+    "message": {
+      "type": "object",
+      "required": ["id", "author", "body"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "author": { "$ref": "#/$defs/author" },
+        "at": { "$ref": "#/$defs/time" },
+        "body": { "type": "string" },
+        "editedAt": { "$ref": "#/$defs/time" }
+      }
+    },
+    "element": {
+      "description": "图表元素：Mermaid 节点或连线、表格单元格",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "id"],
+          "properties": {
+            "type": { "enum": ["mermaid-node", "mermaid-edge"] },
+            "id": { "type": "string", "description": "Mermaid 源码里的节点 id；连线是 Mermaid 生成的连线 id，形如 L_起点_终点_序号（L_A_B_0）" },
+            "text": { "type": "string", "description": "节点或连线上的文字" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "row", "col"],
+          "properties": {
+            "type": { "const": "table-cell" },
+            "row": { "type": "integer", "minimum": 0, "description": "行号，从 0 开始，表头是第 0 行" },
+            "col": { "type": "integer", "minimum": 0, "description": "列号，从 0 开始" },
+            "text": { "type": "string", "description": "单元格的文字" }
+          }
+        }
+      ]
+    },
+    "anchor": {
+      "type": "object",
+      "description": "定位信息（参考 W3C Web Annotation 的 TextQuoteSelector）。quote、prefix、suffix 是阅读视图里看到的文字（不含 Markdown 标记）；行号从 1 开始，对应源码",
+      "properties": {
+        "quote": { "type": "string", "description": "批注的原文；整块批注是块的开头一段文字" },
+        "prefix": { "type": "string", "description": "原文前面的一小段文字" },
+        "suffix": { "type": "string", "description": "原文后面的一小段文字" },
+        "line": { "type": "integer", "minimum": 1, "description": "原文开始的源码行" },
+        "endLine": { "type": "integer", "minimum": 1, "description": "原文结束的源码行" },
+        "heading": { "type": ["string", "null"], "description": "原文所属的标题" },
+        "blockHash": { "type": ["string", "null"], "description": "原文所在块的指纹（块文字的 FNV-1a 32 位，十六进制）" },
+        "element": { "oneOf": [{ "$ref": "#/$defs/element" }, { "type": "null" }] }
+      }
+    },
+    "comment": {
+      "type": "object",
+      "required": ["id", "thread"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "kind": { "enum": ["comment", "suggestion", "question"], "description": "评论 · 修改建议 · 提问" },
+        "priority": { "enum": ["must", "should", "could", null], "description": "必改 · 建议 · 可选 · 不设" },
+        "status": { "enum": ["open", "resolved"], "description": "待处理 · 已解决" },
+        "scope": { "enum": ["range", "block", "document", "element"], "description": "文字 · 整块 · 全文 · 图表元素" },
+        "anchor": { "oneOf": [{ "$ref": "#/$defs/anchor" }, { "type": "null" }], "description": "全文意见（scope = document）为 null" },
+        "suggestion": {
+          "oneOf": [
+            { "type": "object", "required": ["replace"], "properties": { "replace": { "type": "string", "description": "替换原文的新文字" } } },
+            { "type": "null" }
+          ]
+        },
+        "resolution": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "by": { "$ref": "#/$defs/author" },
+                "at": { "$ref": "#/$defs/time" },
+                "note": { "type": "string", "description": "处理说明" }
+              }
+            },
+            { "type": "null" }
+          ]
+        },
+        "thread": { "type": "array", "items": { "$ref": "#/$defs/message" }, "description": "第一条是批注本身，之后是回复（AI 的处理说明、对提问的回答也是回复）" },
+        "createdAt": { "$ref": "#/$defs/time" },
+        "updatedAt": { "$ref": "#/$defs/time", "description": "最后修改时间；合并同一条批注的两个版本时以较新的为准" }
+      }
+    }
+  }
+}
