@@ -1,6 +1,6 @@
 # host — Postil 桌面应用的 Rust 核心
 
-Tauri 2 应用（crate 名 `postil`），负责窗口与标签路由、单实例、会话持久化、文件读写与编码、未保存内容的备份、设置、文件关联和命令行。页面在 `../web/ui/`，构建时嵌进 exe。
+Tauri 2 应用（crate 名 `postil`），负责窗口与标签路由、单实例、会话持久化、文件读写与编码、未保存内容的备份、批注文件的读写与监视、设置、文件关联和命令行。页面在 `../web/ui/`，构建时嵌进 exe。
 
 ## 构建与运行
 
@@ -10,8 +10,8 @@ Tauri 2 应用（crate 名 `postil`），负责窗口与标签路由、单实例
 
 ## 测试
 
-- 单元测试：`cargo test`（命令行解析、编码识别与写出、保存时的外部修改检查、备份、设置、会话与文件状态、文件关联注册表读写等；文件关联测试写在隔离的 HKCU 子键下）
-- 端到端测试：仓库根目录 `python -X utf8 tests/e2e/test_f1.py`（`test_f2.py`、`test_f3.py` 参数相同）
+- 单元测试：`cargo test`（命令行解析、编码识别与写出、保存时的外部修改检查、备份、批注文件的读写与合并、文件监视、设置、会话与文件状态、文件关联注册表读写等；文件关联测试写在隔离的 HKCU 子键下）
+- 端到端测试：仓库根目录 `python -X utf8 tests/e2e/test_f1.py`（`test_f2.py`、`test_f3.py`、`test_f4.py` 参数相同）
 
 ## 模块
 
@@ -25,6 +25,8 @@ Tauri 2 应用（crate 名 `postil`），负责窗口与标签路由、单实例
 | `src/model.rs` | 会话与文件状态的数据结构（标签上未知字段原样保留） |
 | `src/docs.rs` | 读文件：BOM → UTF-8 → chardetng 猜编码，换行符识别，按扩展名区分文档类型，内容指纹；写文件：按原编码和 BOM 编码（GBK 写不出时用 GB18030）、保存前比对磁盘指纹、临时文件 + `ReplaceFileW` 原子替换 |
 | `src/backup.rs` | 未保存内容的备份（数据目录 `backups/<标签 id>.json`）：写、删、按标签 id / 来源标签 / 路径查找 |
+| `src/comments.rs` | 批注文件 `.postil/<文件名>.comments.json`（F4.3）：读取校验；按操作修改（新建或合并、回复、改字段、编辑、删除），在 `.postil/.lock` 上加锁后作用在磁盘上最新的版本，原子替换；格式有误或更新版本写的文件不覆盖。格式契约见 `../contracts/comments-v1.schema.json` |
+| `src/watch.rs` | 文件监视（notify）：打开的文档所在的文件夹和其中的 `.postil`，批注文件变化后通知所有窗口；F6 的文件跟随也用它 |
 | `src/settings.rs` | 设置（`settings.json`）：默认值、深度合并、校验 |
 | `src/assoc.rs` | Windows 文件关联：HKCU 下的 ProgID、OpenWithProgids、RegisteredApplications |
 | `src/commands.rs` | 页面可调用的命令 |

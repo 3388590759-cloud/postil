@@ -4,7 +4,7 @@
 
 Postil 是一个跨平台的 Markdown 阅读器，带源码编辑、分屏预览和页边批注；批注可以一键交给 Claude Code、Codex 等 AI 工具修改。基于 Tauri 2（Rust + 系统 WebView），完全离线，不收集任何数据，GPL-3.0 开源。
 
-当前处于开发阶段，正朝 PRD 里的 0.5 内测版推进（当前版本号见 `VERSION`）。已完成 F1 应用框架（多窗口多标签、单实例、会话恢复、按文件记住模式和阅读位置、文件关联、命令行、拖放、状态栏）、F2 阅读视图（完整渲染、增量刷新、目录、页内查找、看大图、双击跳源码、大文档）和 F3 源码编辑与分屏（CodeMirror 6 编辑器、保存前检查外部修改、原样保留编码与换行、编码与换行转换、崩溃恢复、分屏同步滚动、查找替换、自动保存）。各模块进度见 [PRD §4.2 功能范围矩阵](docs/需求/Postil-PRD.md#42-功能范围矩阵)。
+当前处于开发阶段，正朝 PRD 里的 0.5 内测版推进（当前版本号见 `VERSION`）。已完成 F1 应用框架（多窗口多标签、单实例、会话恢复、按文件记住模式和阅读位置、文件关联、命令行、拖放、状态栏）、F2 阅读视图（完整渲染、增量刷新、目录、页内查找、看大图、双击跳源码、大文档）、F3 源码编辑与分屏（CodeMirror 6 编辑器、保存前检查外部修改、原样保留编码与换行、编码与换行转换、崩溃恢复、分屏同步滚动、查找替换、自动保存）和 F4 批注（选中的文字、整块、全文、图表元素（表格单元格、Mermaid 节点和连线）四类对象，线程、解决和删除，修改建议一键应用，右侧批注栏和左侧批注列表，批注存在同目录的 `.postil/` 里，多个程序同时写也不会互相覆盖）。各模块进度见 [PRD §4.2 功能范围矩阵](docs/需求/Postil-PRD.md#42-功能范围矩阵)。
 
 ## 目录结构
 
@@ -12,8 +12,9 @@ Postil 是一个跨平台的 Markdown 阅读器，带源码编辑、分屏预览
 |---|---|
 | `VERSION` | 当前版本号（语义化版本，PRD §6.6），构建脚本据此同步到 Cargo.toml、tauri.conf.json 和前端 |
 | `LICENSE` | GPL-3.0 许可证全文 |
-| `host/` | 桌面应用的 Rust 核心（Tauri 2）：窗口与标签路由、单实例 IPC、会话、文件读写与编码、未保存内容的备份、设置、文件关联；说明见 host/README.md |
-| `web/` | 前端：`web/ui/` 是打包进应用的页面（标签栏、阅读视图、源码编辑器、状态栏），`web/vendor-src/` 是第三方库打包入口；说明见 web/README.md |
+| `host/` | 桌面应用的 Rust 核心（Tauri 2）：窗口与标签路由、单实例 IPC、会话、文件读写与编码、未保存内容的备份、批注文件的读写与监视、设置、文件关联；说明见 host/README.md |
+| `web/` | 前端：`web/ui/` 是打包进应用的页面（标签栏、阅读视图、源码编辑器、批注栏、状态栏），`web/vendor-src/` 是第三方库打包入口；说明见 web/README.md |
+| `contracts/` | 对外的数据格式契约：`comments-v1.schema.json` 是批注文件（`.postil/<文件名>.comments.json`）的 JSON Schema，AI 工具和别的程序按它读写批注 |
 | `tools/` | 开发辅助（不交付）：`build.mjs` 同步版本号并构建，`pack.mjs` 打便携版 zip（含全部第三方许可证），`fetch-vendor.mjs` 从锁定版本的 npm 包生成 `web/ui/vendor/` |
 | `tests/` | 测试：`tests/e2e/` 端到端测试（Playwright 经 CDP 驱动真实窗口），`tests/samples/` 测试样本 |
 | `docs/` | 文档：需求（PRD）/ 方案 |
@@ -24,11 +25,12 @@ Postil 是一个跨平台的 Markdown 阅读器，带源码编辑、分屏预览
 1. **准备**：Windows 10 1809+，已装 WebView2 Runtime（Windows 11 自带）；开发需要 Rust（stable，MSVC 工具链）和 Node.js 20+。
 2. **构建**：`node tools/build.mjs`，产物是 `host/target/release/postil.exe`。只改了前端也要重新构建，页面资源编译进 exe。`node tools/pack.mjs` 打便携版 zip 到 `release/`。
 3. **运行**：`postil.exe 报告.md`。应用已运行时再打开文件会交给已有窗口；`postil --help` 查看全部命令行参数。
-4. **验证**：`cd host && cargo test`（单元测试）；`python -X utf8 tests/e2e/test_f1.py`、`test_f2.py`、`test_f3.py`（端到端测试，需要 `pip install playwright`）。
+4. **验证**：`cd host && cargo test`（单元测试）；`python -X utf8 tests/e2e/test_f1.py`、`test_f2.py`、`test_f3.py`、`test_f4.py`（端到端测试，需要 `pip install playwright`）。
 
 ## 数据与隐私
 
 - 会话、每个文件的阅读状态、设置（`settings.json`）、未保存内容的备份（`backups\`，保存或丢弃后删除）、WebView 缓存和日志都在 `%APPDATA%\Postil`。exe 旁边放一个名为 `portable` 的空文件时改用 exe 旁的 `data\`（便携模式）。
+- 批注存在文档同目录的隐藏文件夹 `.postil\` 里（`报告.md` 的批注是 `.postil\报告.md.comments.json`），原文不改；拷走整个文件夹时批注跟着走。
 - 不联网、不上报。文件关联只写当前用户的注册表，可在菜单里或用 `postil --unregister-file-types` 取消。
 
 ## 许可证
