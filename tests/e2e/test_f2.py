@@ -770,13 +770,15 @@ def t_sidebar_window(app: Postil, doc: str):
     assert st2["open"] is True and st2["width"] == w1, st2
     # 只在第一个窗口收起：没动过的第二个窗口也要记住自己启动时的设置
     page.evaluate("() => window.__postil.toggleSidebar(false)")
-    sides = lambda: {w["label"]: w["side"] for w in app.debug_state(page)["windows"]}  # noqa: E731
+    # 只比开关和宽度（侧栏状态里还有 F4 加的当前面板、批注栏开关）
+    ow = lambda x: {k: x[k] for k in ("open", "width") if k in x} if x else x  # noqa: E731
+    sides = lambda: {w["label"]: ow(w["side"]) for w in app.debug_state(page)["windows"]}  # noqa: E731
     wait_for(lambda: (lambda s: s if (s.get(l1) or {}).get("open") is False and s.get(l2) == {"open": True, "width": w1} else None)(sides()),
              what="两个窗口的侧栏状态")
     time.sleep(1.5)  # 等写盘
     app.kill()
     sess = app.read_json("session.json")
-    got = {("ws" if w.get("workspace") and not w["tabs"] else "doc"): w.get("side") for w in sess["windows"]}
+    got = {("ws" if w.get("workspace") and not w["tabs"] else "doc"): ow(w.get("side")) for w in sess["windows"]}
     assert got == {"doc": {"open": False, "width": w1}, "ws": {"open": True, "width": w1}}, sess["windows"]
     app.launch()
     wins = app.windows(2, timeout=20)
