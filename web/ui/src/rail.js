@@ -19,6 +19,7 @@ const CONTENT_MIN = 440;
 const GAP = 8;
 const HL = !!(window.CSS && CSS.highlights && window.Highlight);
 const HL_NAMES = ['postil-cmt', 'postil-cmt-on', 'postil-cmt-del', 'postil-cmt-done', 'postil-cmt-draft'];
+const exporting = () => document.documentElement.classList.contains('export-prepare');
 
 /** 清掉正文里的批注高亮（当前标签不是文档时） */
 export function clearPaint() {
@@ -230,7 +231,7 @@ export class Rail {
   }
 
   resized() {
-    if (this.v.disposed || !this.v.visible() || !this.v.data) return;
+    if (this.v.disposed || !this.v.visible() || !this.v.data || exporting()) return;
     if (this.shouldShow() !== this.on) this.update();
     else this.layoutSoon();
   }
@@ -394,7 +395,7 @@ export class Rail {
 
   /** 正文里的高亮（CSS Custom Highlight，一个窗口共用一套，只画当前标签的） */
   paint() {
-    if (!HL || !this.v.visible()) return;
+    if (!HL || !this.v.visible() || exporting()) return;
     const cm = this.cm;
     const sets = { 'postil-cmt': [], 'postil-cmt-on': [], 'postil-cmt-del': [], 'postil-cmt-done': [], 'postil-cmt-draft': [] };
     if (this.v.tab.mode !== 'source' && this.v.data && !this.v.gated) {

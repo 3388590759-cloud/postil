@@ -324,7 +324,7 @@ export class Composer {
   /** 输入框放在批注对象下面（放不下就放上面），始终在窗口里 */
   place() {
     const c = this.cur;
-    if (!c) return;
+    if (!c || this.box.hidden || document.documentElement.classList.contains('export-prepare')) return;
     const t = c.target;
     let rect = c.at;
     if (!rect) {

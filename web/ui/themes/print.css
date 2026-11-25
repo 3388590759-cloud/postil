@@ -9,12 +9,16 @@
     display: block !important;
     background: #fff !important;
   }
-  #tabbar, #sidebar, #statusbar, #findbar, #menu, #tab-ghost, #drop-overlay, #toast, #linktip,
-  .lightbox, #lightbox, #toc, #toc-backdrop,
-  .doc:not(.active), .doc.active .pane-source, .doc.active .rail, .doc.active .doc-banner,
+  body > #tabbar, body > #main > #sidebar, body > #statusbar,
+  body > #main > #views > #findbar, body > #menu, body > #tab-ghost,
+  body > #drop-overlay, body > #toast, body > #linktip,
+  .lightbox, body > .postil-lightbox, body.exported > .postil-toc,
+  html:not(.export-prepare) .doc:not(.active),
+  html.export-prepare .doc:not(.export-target),
+  .doc .pane-source, .doc .rail, .doc .doc-banner,
   .cmt-tools, .cmt-blockbtn, .cmt-composer, .cmt-ins,
   .code-copy, details.front-matter { display: none !important; }
-  #main, #views {
+  body > #main, body > #main > #views, body.exported > .postil-main {
     display: block !important;
     position: static !important;
     overflow: visible !important;
@@ -22,28 +26,40 @@
     min-height: 0 !important;
     margin: 0 !important;
   }
-  .doc.active {
+  html:not(.export-prepare) .doc.active,
+  html.export-prepare .doc.export-target {
     display: block !important;
     position: static !important;
     inset: auto !important;
     height: auto !important;
     overflow: visible !important;
   }
-  .doc.active .pane-read {
+  html:not(.export-prepare) .doc.active .pane-read,
+  html.export-prepare .doc.export-target .pane-read {
     display: block !important;
     position: static !important;
     overflow: visible !important;
     height: auto !important;
   }
-  .doc.active .pane-read > .content {
+  html:not(.export-prepare) .doc.active .pane-read > .content,
+  html.export-prepare .doc.export-target .pane-read > .content {
     zoom: 1 !important;
     margin-right: 0 !important;
   }
   body { font-size: 10.5pt; }
   .content { padding: 0 !important; }
   .content > * { max-width: none !important; }
-  .content > .table-wrap { width: auto !important; min-width: 0 !important; max-width: none !important; }
+  .content .table-wrap { width: auto !important; min-width: 0 !important; max-width: 100% !important; }
   .table-wrap, .table-wrap.scroll { overflow: visible !important; }
+  .content table { max-width: 100% !important; }
+  .content th, .content td { overflow-wrap: anywhere; word-break: break-word; }
+  .content table code { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .content table:has(tr > :nth-child(8)) { font-size: 8pt; line-height: 1.45; }
+  .content table:has(tr > :nth-child(8)) th,
+  .content table:has(tr > :nth-child(8)) td { padding: .35em .45em; }
+  .content table:has(tr > :nth-child(14)) { font-size: 7pt; line-height: 1.35; }
+  .content table:has(tr > :nth-child(14)) th,
+  .content table:has(tr > :nth-child(14)) td { padding: .25em .3em; }
   .content thead th { position: static !important; }
   .content thead { display: table-header-group; }
   .content tr, .mermaid-block, .math-block, .content blockquote, .content img, .katex-display, .content details { break-inside: avoid; }
@@ -63,5 +79,4 @@
   .content thead th.cmt-cell { background-color: var(--th-bg) !important; box-shadow: none !important; }
   .content tbody tr:nth-child(even) td.cmt-cell { background-color: var(--table-stripe) !important; }
   .content g.cmt-el { filter: none !important; }
-  .content path.cmt-el { stroke: revert !important; stroke-width: revert !important; }
 }

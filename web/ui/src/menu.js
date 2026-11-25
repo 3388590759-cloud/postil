@@ -13,7 +13,7 @@ export function closeMenu() {
  */
 export function showMenu(items, at, { align = 'left' } = {}) {
   closeMenu();
-  const box = document.getElementById('menu');
+  const box = document.querySelector('body > #menu');
   box.replaceChildren();
   for (const it of items) {
     if (it.sep) { box.append(el('div', 'menu-sep')); continue; }

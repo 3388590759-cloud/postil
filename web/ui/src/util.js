@@ -54,7 +54,7 @@ export function el(tag, cls, attrs) {
 
 let toastTimer = 0;
 export function toast(msg, { error = false, action = null, ms = 2800 } = {}) {
-  const box = document.getElementById('toast');
+  const box = document.querySelector('body > #toast');
   box.innerHTML = '';
   box.append(el('span', '', { text: msg }));
   if (action) {
@@ -91,7 +91,7 @@ export function visibleText(root, skip) {
 
 /** 左下角的链接去向提示；text 为空时隐藏 */
 export function linkTip(text) {
-  const box = document.getElementById('linktip');
+  const box = document.querySelector('body > #linktip');
   if (!box) return;
   if (!text) { box.classList.remove('show'); return; }
   box.textContent = text;

@@ -136,7 +136,7 @@ button.sb-item:hover { background: var(--hover); color: var(--fg); }
 #drop-overlay small { display: block; margin-top: 6px; font-size: 12px; font-weight: 400; color: var(--muted); }
 
 /* 提示条位置避开状态栏 */
-#toast { bottom: calc(var(--status-h) + 14px); }
+body > #toast { bottom: calc(var(--status-h) + 14px); }
 
 /* ---------- 左侧栏：目录（F2-03） ---------- */
 #sidebar {
@@ -347,7 +347,9 @@ html[data-scheme="dark"] {
 .content .cmt-cell.cmt-done { background-color: transparent; box-shadow: inset 0 0 0 1px var(--cmt-done); }
 .content g.cmt-el { filter: drop-shadow(0 0 2.5px var(--cmt-line)) drop-shadow(0 0 1px var(--cmt-line)); }
 .content g.cmt-el.cmt-on { filter: drop-shadow(0 0 4px var(--cmt-line)) drop-shadow(0 0 2px var(--cmt-line)); }
-.content path.cmt-el { stroke: var(--cmt-line) !important; stroke-width: 3px !important; }
+@media screen {
+  html:not(.export-prepare) .content path.cmt-el { stroke: var(--cmt-line) !important; stroke-width: 3px !important; }
+}
 .content .cmt-el.cmt-done { filter: none; }
 
 /* 右侧批注栏：在阅读视图的滚动容器里，跟正文一起滚动 */
@@ -545,15 +547,18 @@ html[data-scheme="dark"] {
 /* ==========================================================================
    导出准备与长图截取（F8-01）：隐藏界面与批注标记，源码/分屏模式下也以完整阅读版心导出
    ========================================================================== */
-html.export-prepare .doc.active .pane-source,
-html.export-prepare .doc.active .rail,
-html.export-prepare .doc.active .doc-banner,
+html.export-prepare .doc:not(.export-target) { display: none !important; }
+html.export-prepare .doc.export-target { display: flex !important; }
+html.export-prepare .doc.export-target .pane-source,
+html.export-prepare .doc.export-target .rail,
+html.export-prepare .doc.export-target .doc-banner,
 html.export-prepare .cmt-tools,
 html.export-prepare .cmt-blockbtn,
 html.export-prepare .cmt-composer,
 html.export-prepare .cmt-ins { display: none !important; }
-html.export-prepare .doc.active .pane-read { display: block !important; }
-html.export-prepare .doc.active .pane-read > .content { zoom: 1 !important; margin-right: 0 !important; }
+html.export-prepare .doc.export-target .pane-read { display: block !important; }
+html.export-prepare .doc.export-target .pane-read > .content { zoom: 1 !important; margin-right: 0 !important; }
+html.export-prepare .content ::selection { background: transparent !important; }
 html.export-prepare .content .cursor-block { background: none !important; outline: none !important; }
 html.export-prepare .content .postil-flash { animation: none !important; background: none !important; box-shadow: none !important; }
 html.export-prepare .content .cmt-block { outline: none !important; background: none !important; }
@@ -561,7 +566,6 @@ html.export-prepare .content td.cmt-cell { background-color: transparent !import
 html.export-prepare .content thead th.cmt-cell { background-color: var(--th-bg) !important; box-shadow: none !important; }
 html.export-prepare .content tbody tr:nth-child(even) td.cmt-cell { background-color: var(--table-stripe) !important; }
 html.export-prepare .content g.cmt-el { filter: none !important; }
-html.export-prepare .content path.cmt-el { stroke: revert !important; stroke-width: revert !important; }
 
 /* 长图截取：展开全篇高度（去掉应用外壳的 100% 视口裁切），供 WebView2 CDP captureBeyondViewport 分片截取 */
 html.export-capture,
@@ -572,23 +576,23 @@ html.export-capture body {
   display: block !important;
   background: var(--bg) !important;
 }
-html.export-capture #tabbar,
-html.export-capture #sidebar,
-html.export-capture #statusbar,
-html.export-capture #findbar,
-html.export-capture #menu,
-html.export-capture #tab-ghost,
-html.export-capture #drop-overlay,
-html.export-capture #toast,
-html.export-capture #linktip,
+html.export-capture body > #tabbar,
+html.export-capture body > #main > #sidebar,
+html.export-capture body > #statusbar,
+html.export-capture body > #main > #views > #findbar,
+html.export-capture body > #menu,
+html.export-capture body > #tab-ghost,
+html.export-capture body > #drop-overlay,
+html.export-capture body > #toast,
+html.export-capture body > #linktip,
 html.export-capture .lightbox,
-html.export-capture .doc:not(.active),
+html.export-capture .doc:not(.export-target),
 html.export-capture .code-copy,
 html.export-capture details.front-matter { display: none !important; }
-html.export-capture #main,
-html.export-capture #views,
-html.export-capture .doc.active,
-html.export-capture .doc.active .pane-read {
+html.export-capture body > #main,
+html.export-capture body > #main > #views,
+html.export-capture .doc.export-target,
+html.export-capture .doc.export-target .pane-read {
   display: block !important;
   position: static !important;
   inset: auto !important;
@@ -596,7 +600,20 @@ html.export-capture .doc.active .pane-read {
   min-height: 0 !important;
   overflow: visible !important;
 }
-html.export-capture .doc.active .pane-read > .content { padding: 36px 32px 40px; }
+html.export-capture .doc.export-target .pane-read > .content { padding: 36px 32px 40px; }
 html.export-capture .content thead th { position: static !important; }
-html.export-capture .table-wrap.scroll { overflow: visible !important; }
-html.export-capture .content > .table-wrap { max-width: 100% !important; }
+html.export-capture .code-block,
+html.export-capture .code-body,
+html.export-capture .math-block { overflow: visible !important; }
+html.export-capture .code-body pre { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+html.export-capture .content .table-wrap { width: auto !important; min-width: 0 !important; max-width: 100% !important; overflow: visible !important; }
+html.export-capture .content table { max-width: 100% !important; }
+html.export-capture .content th,
+html.export-capture .content td { overflow-wrap: anywhere; word-break: break-word; }
+html.export-capture .content table code { white-space: pre-wrap; overflow-wrap: anywhere; }
+html.export-capture .content table:has(tr > :nth-child(8)) { font-size: 12px; line-height: 1.45; }
+html.export-capture .content table:has(tr > :nth-child(8)) th,
+html.export-capture .content table:has(tr > :nth-child(8)) td { padding: .35em .5em; }
+html.export-capture .content table:has(tr > :nth-child(14)) { font-size: 10.5px; line-height: 1.35; }
+html.export-capture .content table:has(tr > :nth-child(14)) th,
+html.export-capture .content table:has(tr > :nth-child(14)) td { padding: .25em .35em; }

@@ -309,7 +309,12 @@ function updateChrome(t) {
   let title = 'Postil';
   if (tab && tab.path) title = `${view && view.dirty ? '● ' : ''}${basename(tab.path)} - Postil`;
   else if (mgr.workspace) title = `${basename(mgr.workspace)} - Postil`;
-  if (title !== lastTitle) { lastTitle = title; document.title = title; invoke('set_title', { title }).catch(() => {}); }
+  if (title !== lastTitle) {
+    lastTitle = title;
+    // 导出期间保留导出目标的 document.title（供 PDF 页眉使用），结束时再同步回当前标签
+    if (!document.documentElement.classList.contains('export-prepare')) document.title = title;
+    invoke('set_title', { title }).catch(() => {});
+  }
   $('#side-btn').classList.toggle('on', sidebar.shown());
   // 模式按钮
   const mode = tab && tab.path ? tab.mode : null;
@@ -442,8 +447,16 @@ function save(opts) {
 
 // ---------- 导出与打印（F8-01） ----------
 const exportHooks = {
-  closeOverlays: () => { closeMenu(); closeLightbox(); composer.close(); },
+  closeOverlays: () => { closeMenu(); closeLightbox(); composer.hideTools(); },
+  restoreOverlays: (prevFocus) => {
+    if (composer.isOpen()) {
+      composer.place();
+      if (prevFocus && composer.box.contains(prevFocus)) prevFocus.focus({ preventScroll: true });
+    }
+  },
+  restoreTitle: () => { if (lastTitle) document.title = lastTitle; },
   restoreFind: () => find.repaint(),
+  activeView: () => activeView(),
 };
 
 function hasDocSelection(v) {
