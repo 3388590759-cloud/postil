@@ -26,7 +26,7 @@ Tauri 2 应用（crate 名 `postil`），负责窗口与标签路由、单实例
 | `src/docs.rs` | 读文件：BOM → UTF-8 → chardetng 猜编码，换行符识别，按扩展名区分文档类型，内容指纹，占用重试（12 次 × 50ms）；`check_doc` 外部变化检查（未变不解码不传全文）；写文件：按原编码和 BOM 编码（GBK 写不出时用 GB18030）、保存前比对磁盘指纹、临时文件 + `ReplaceFileW` 原子替换 |
 | `src/backup.rs` | 未保存内容的备份（数据目录 `backups/<标签 id>.json`）：写、删、按标签 id / 来源标签 / 路径查找 |
 | `src/comments.rs` | 批注文件 `.postil/<文件名>.comments.json`（F4.3）：读取校验；按操作修改（新建或合并、回复、改字段、编辑、删除），在 `.postil/.lock` 上加锁后作用在磁盘上最新的版本，原子替换；格式有误或更新版本写的文件不覆盖。格式契约见 `../contracts/comments-v1.schema.json` |
-| `src/watch.rs` | 稳健文件监视（F6-01、F4.3、F5.1 ②）：监视已打开文档的父目录、符号链接目标父目录和 `.postil`，回调层精确过滤，文档 200ms / 批注与审阅 150ms 独立防抖，兼容原子写入与先删后建；网络盘（UNC / `DRIVE_REMOTE`）或系统监视失败时自动切到轮询回退，汇报各文档的监视方式 |
+| `src/watch.rs` | 稳健文件监视（F6-01、F4.3、F5.1 ②）：监视已打开文档的父目录、符号链接目标父目录和 `.postil`，回调层精确过滤，文档 200ms / 批注与审阅 150ms 独立防抖，兼容原子写入与先删后建；每秒核对父目录身份，目录被换掉时重新注册；网络盘（UNC / `DRIVE_REMOTE`）或系统监视失败时自动切到轮询回退（每 3 轮为小文件算一次内容哈希），汇报各文档的监视方式 |
 | `src/review.rs` | 交给 AI（F5.1 ①②）：整理待处理批注、提示词模板（`{变量}`、`{if}`、`{each}`）、审阅文件 `<文件名>.review.md` 的生成、解析、同步回批注、按批注状态写回条目。格式契约见 `../contracts/review-v1.md` |
 | `src/settings.rs` | 设置（`settings.json`）：默认值、深度合并、校验 |
 | `src/assoc.rs` | Windows 文件关联：HKCU 下的 ProgID、OpenWithProgids、RegisteredApplications |
