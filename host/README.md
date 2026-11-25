@@ -18,7 +18,7 @@ Tauri 2 应用（crate 名 `postil`），负责窗口与标签路由、单实例
 | 文件 | 职责 |
 |---|---|
 | `src/main.rs` | 入口：解析命令行 → 单实例判断（转交或成为主进程）→ 启动 Tauri |
-| `src/cli.rs` | 命令行：`文件[:行号]`、文件夹、`--new-window`、文件关联开关、预留子命令 |
+| `src/cli.rs` | 命令行：`文件[:行号]`、文件夹、`--new-window`、文件关联开关、`review` 子命令（不启动界面）、预留子命令 |
 | `src/ipc.rs` | 单实例：命名互斥体 + 命名管道（每行一条 JSON）；0.6 的 `postil mcp` 复用这条通道 |
 | `src/wm.rs` | 窗口管理：创建与恢复窗口、打开请求路由与查重、标签拖出与合并、窗口事件（有未保存修改时拦下关窗交给页面询问）、启动时按备份恢复没进会话的文件、跨窗口广播 |
 | `src/store.rs` | 应用状态与持久化：会话、每个文件的状态、最近关闭；400ms 合并写盘、原子替换 |
@@ -26,7 +26,8 @@ Tauri 2 应用（crate 名 `postil`），负责窗口与标签路由、单实例
 | `src/docs.rs` | 读文件：BOM → UTF-8 → chardetng 猜编码，换行符识别，按扩展名区分文档类型，内容指纹；写文件：按原编码和 BOM 编码（GBK 写不出时用 GB18030）、保存前比对磁盘指纹、临时文件 + `ReplaceFileW` 原子替换 |
 | `src/backup.rs` | 未保存内容的备份（数据目录 `backups/<标签 id>.json`）：写、删、按标签 id / 来源标签 / 路径查找 |
 | `src/comments.rs` | 批注文件 `.postil/<文件名>.comments.json`（F4.3）：读取校验；按操作修改（新建或合并、回复、改字段、编辑、删除），在 `.postil/.lock` 上加锁后作用在磁盘上最新的版本，原子替换；格式有误或更新版本写的文件不覆盖。格式契约见 `../contracts/comments-v1.schema.json` |
-| `src/watch.rs` | 文件监视（notify）：打开的文档所在的文件夹和其中的 `.postil`，批注文件变化后通知所有窗口；F6 的文件跟随也用它 |
+| `src/watch.rs` | 文件监视（notify）：打开的文档所在的文件夹和其中的 `.postil`，批注文件变化后通知所有窗口，审阅文件变化后同步回批注；F6 的文件跟随也用它 |
+| `src/review.rs` | 交给 AI（F5.1 ①②）：整理待处理批注、提示词模板（`{变量}`、`{if}`、`{each}`）、审阅文件 `<文件名>.review.md` 的生成、解析、同步回批注、按批注状态写回条目。格式契约见 `../contracts/review-v1.md` |
 | `src/settings.rs` | 设置（`settings.json`）：默认值、深度合并、校验 |
 | `src/assoc.rs` | Windows 文件关联：HKCU 下的 ProgID、OpenWithProgids、RegisteredApplications |
 | `src/commands.rs` | 页面可调用的命令 |
