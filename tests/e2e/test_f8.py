@@ -22,7 +22,11 @@ import tempfile
 import time
 import traceback
 import zlib
+from io import BytesIO
 from pathlib import Path
+
+import fitz  # PyMuPDF：核对 PDF 正文、页眉、书签与跨页表头
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from driver import SAMPLES, ROOT, Postil, wait_for  # noqa: E402
@@ -369,10 +373,10 @@ def t_export_html(app: Postil, main_doc: str):
     assert "data:font/woff2;base64," in html, "KaTeX woff2 字体未内联"
     assert "data:image/png;base64," in html, "本地图片未内联"
     assert "<svg" in html and "mermaid-block" in html
-    body_html = html.split('<article id="content"', 1)[1]
+    body_html = html.split('<article class="content"', 1)[1]
     assert "mermaid-src" not in body_html and "code-copy" not in body_html
-    # 静态目录：开头唯一 H1 不进目录，四个二级标题进目录
-    assert '<nav id="toc"' in html
+    # 静态目录：开头唯一 H1 不进目录，四个二级标题进目录；外壳不含 id
+    assert '<nav class="postil-toc"' in html
     for heading in ("1 概述", "2 代码与表格", "3 公式与图表", "4 末节"):
         assert heading in html
 
@@ -385,18 +389,18 @@ def t_export_html(app: Postil, main_doc: str):
         p.on("pageerror", lambda e: errs.append(str(e)))
         p.on("console", lambda m: errs.append(m.text) if m.type == "error" else None)
         p.goto(out_html.as_uri(), wait_until="load")
-        assert p.evaluate("() => getComputedStyle(document.getElementById('toc')).display") == "flex"
-        toc_links = p.evaluate("() => Array.from(document.querySelectorAll('#toc .toc-item a')).map(a => a.textContent)")
+        assert p.evaluate("() => getComputedStyle(document.querySelector('.postil-toc')).display") == "flex"
+        toc_links = p.evaluate("() => Array.from(document.querySelectorAll('.postil-toc .toc-item a')).map(a => a.textContent)")
         assert toc_links == ["1 概述", "2 代码与表格", "3 公式与图表", "4 末节"], toc_links
-        img_w = p.evaluate("() => document.querySelector('#content img').naturalWidth")
+        img_w = p.evaluate("() => document.querySelector('article.content img').naturalWidth")
         assert img_w == 128, img_w
-        svg_box = p.evaluate("() => { const r = document.querySelector('#content .mermaid-block svg').getBoundingClientRect(); return { w: r.width, h: r.height }; }")
+        svg_box = p.evaluate("() => { const r = document.querySelector('article.content .mermaid-block svg').getBoundingClientRect(); return { w: r.width, h: r.height }; }")
         assert svg_box["w"] > 80 and svg_box["h"] > 30, svg_box
         # 点击 Mermaid 图打开离线灯箱，按 Esc 关闭
-        p.click("#content .mermaid-block")
-        assert p.evaluate("() => !!document.getElementById('lightbox')")
+        p.click("article.content .mermaid-block")
+        assert p.evaluate("() => !!document.querySelector('.postil-lightbox')")
         p.keyboard.press("Escape")
-        assert p.evaluate("() => !document.getElementById('lightbox')")
+        assert p.evaluate("() => !document.querySelector('.postil-lightbox')")
         assert not errs, f"离线 HTML 报错：{errs}"
     finally:
         browser.close()
@@ -533,7 +537,7 @@ def t_print(app: Postil, main_doc: str):
         assert styles["codeCopy"] == "none" and styles["frontMatter"] == "none", styles
         assert styles["paneOverflow"] == "visible" and styles["bodyOverflow"] == "visible", styles
     finally:
-        page.emulate_media(media="screen")
+        page.emulate_media(media="null")
         page.evaluate("() => window.__postil.usePrint(null)")
     return "标题、浅色、@media print 与恢复均通过"
 
@@ -571,36 +575,37 @@ def t_edge_cases(app: Postil, main_doc: str, big_doc: str):
 
     # 切换到暗色模式 + 放大到 150%
     page.evaluate("() => { window.__postil.setSchemeForTest('dark'); window.__postil.zoomBy(0.5); }")
-    assert page.evaluate("() => document.documentElement.dataset.scheme") == "dark"
-    assert abs(Postil.active(page)["zoom"] - 1.5) < 1e-6
+    try:
+        assert page.evaluate("() => document.documentElement.dataset.scheme") == "dark"
+        assert abs(Postil.active(page)["zoom"] - 1.5) < 1e-6
 
-    # 暗色 + 150% 缩放 + 有批注与查找下：导出 HTML、富文本、长图
-    dark_html = page.evaluate("() => window.__postil.buildExportHtml()")
-    assert 'data-scheme="light"' in dark_html
-    assert "导出不应出现的建议文字" not in dark_html
-    assert "这条批注不应出现在导出物里" not in dark_html
-    dark_body = dark_html.split('<article id="content"', 1)[1]
-    assert "cmt-ins" not in dark_body and "cmt-block" not in dark_body
+        # 暗色 + 150% 缩放 + 有批注与查找下：导出 HTML、富文本、长图
+        dark_html = page.evaluate("() => window.__postil.buildExportHtml()")
+        assert 'data-scheme="light"' in dark_html
+        assert "导出不应出现的建议文字" not in dark_html
+        assert "这条批注不应出现在导出物里" not in dark_html
+        dark_body = dark_html.split('<article class="content"', 1)[1]
+        assert "cmt-ins" not in dark_body and "cmt-block" not in dark_body
 
-    rich = page.evaluate("() => window.__postil.exportRich()")
-    assert rich and "导出不应出现的建议文字" not in rich["html"] and "这条批注不应出现在导出物里" not in rich["html"]
+        rich = page.evaluate("() => window.__postil.exportRich()")
+        assert rich and "导出不应出现的建议文字" not in rich["html"] and "这条批注不应出现在导出物里" not in rich["html"]
 
-    img_res = page.evaluate("() => window.__postil.exportLongImage({ scope: 'all', dest: 'clipboard' })")
-    assert img_res and 1800 <= img_res["width"] <= 2000, f"150% 缩放下长图仍应按 100% 宽度输出，实际 {img_res}"
-    # 确认暗色模式下导出的长图背景仍是纯白
-    clip_item = page.evaluate("() => window.__exportClip[window.__exportClip.length - 1]")
-    top_row = png_sample_rows(base64.b64decode(clip_item["pngBase64"]), [2])[2]
-    assert top_row[0] == (255, 255, 255), f"暗色模式导出长图应为白底，实际 {top_row[0]}"
+        img_res = page.evaluate("() => window.__postil.exportLongImage({ scope: 'all', dest: 'clipboard' })")
+        assert img_res and 1800 <= img_res["width"] <= 2000, f"150% 缩放下长图仍应按 100% 宽度输出，实际 {img_res}"
+        # 确认暗色模式下导出的长图背景仍是纯白
+        clip_item = page.evaluate("() => window.__exportClip[window.__exportClip.length - 1]")
+        top_row = png_sample_rows(base64.b64decode(clip_item["pngBase64"]), [2])[2]
+        assert top_row[0] == (255, 255, 255), f"暗色模式导出长图应为白底，实际 {top_row[0]}"
 
-    # 验证导出后：暗色、缩放 150%、批注、查找高亮全部恢复
-    assert page.evaluate("() => document.documentElement.dataset.scheme") == "dark"
-    assert abs(Postil.active(page)["zoom"] - 1.5) < 1e-6
-    assert page.evaluate("() => CSS.highlights.has('postil-find')") is True
-    assert page.evaluate("() => CSS.highlights.has('postil-cmt-del') || CSS.highlights.has('postil-cmt')") is True
-
-    # 恢复浅色、100% 缩放、关闭查找
-    page.evaluate("() => { window.__postil.setSchemeForTest('light'); window.__postil.zoomBy(0); }")
-    page.keyboard.press("Escape")
+        # 验证导出后：暗色、缩放 150%、批注、查找高亮全部恢复
+        assert page.evaluate("() => document.documentElement.dataset.scheme") == "dark"
+        assert abs(Postil.active(page)["zoom"] - 1.5) < 1e-6
+        assert page.evaluate("() => CSS.highlights.has('postil-find')") is True
+        assert page.evaluate("() => CSS.highlights.has('postil-cmt-del') || CSS.highlights.has('postil-cmt')") is True
+    finally:
+        # 恢复浅色、100% 缩放、关闭查找
+        page.evaluate("() => { window.__postil.setSchemeForTest('light'); window.__postil.zoomBy(0); }")
+        page.keyboard.press("Escape")
 
     # 2. 源码模式 + 未保存修改（防抖 300ms 之前立即导出）：导出包含未保存修改，且不离开源码模式
     page.evaluate("() => window.__postil.setMode('source')")
@@ -620,7 +625,7 @@ def t_edge_cases(app: Postil, main_doc: str, big_doc: str):
     # 3. 分屏模式光标块不泄露进导出 HTML
     page.evaluate("() => window.__postil.setMode('split')")
     split_html = page.evaluate("() => window.__postil.buildExportHtml()")
-    assert "cursor-block" not in split_html.split('<article id="content"', 1)[1]
+    assert "cursor-block" not in split_html.split('<article class="content"', 1)[1]
 
     # 放弃临时修改，回到阅读模式
     page.evaluate("() => window.__postil.mgr.active().view.discard()")
@@ -637,6 +642,707 @@ def t_edge_cases(app: Postil, main_doc: str, big_doc: str):
     Postil.wait_loaded(page, "f8.md")
 
     return "暗色/批注/查找/源码未保存/分屏/缩放/大文档门禁 全部通过"
+
+
+def png_diff_count(a_bytes: bytes, b_bytes: bytes) -> tuple[int, tuple[int, int], tuple[int, int]]:
+    """逐像素比较两张 PNG，返回 (不同像素数, 尺寸A, 尺寸B)"""
+    ia = Image.open(BytesIO(a_bytes)).convert("RGBA")
+    ib = Image.open(BytesIO(b_bytes)).convert("RGBA")
+    if ia.size != ib.size:
+        return -1, ia.size, ib.size
+    ba = ia.tobytes()
+    bb = ib.tobytes()
+    if ba == bb:
+        return 0, ia.size, ib.size
+    diff = sum(1 for i in range(0, len(ba), 4) if ba[i:i + 4] != bb[i:i + 4])
+    return diff, ia.size, ib.size
+
+
+def close_tab_by_path(page, path: str):
+    page.evaluate("(p) => { const m = window.__postil.mgr; const t = m.byPath(p); if (t) m.close(t.id, { record: false, ask: false }); }", path)
+
+
+def run_checks(items: list[tuple[str, object]]) -> str:
+    """逐项运行检查并汇总所有失败，旧版上可以看到每一项各自失败"""
+    errs = []
+    ok = 0
+    for name, fn in items:
+        try:
+            fn()
+            ok += 1
+        except Exception as e:  # noqa: BLE001
+            errs.append(f"{name}: {e}")
+    assert not errs, f"{len(errs)}/{len(items)} 项失败：\n  - " + "\n  - ".join(errs)
+    return f"{ok}/{len(items)} 项通过"
+
+
+@case("V0.4.6 隔离回归：PDF 准备期切标签/关标签、打印保留批注草稿、普通选区不进长图并恢复（01 / 02 / 13）")
+def t_export_isolation(app: Postil, main_doc: str):
+    page = next(iter(app.windows(1).values()))
+    d = WORK / "docs"
+    out = WORK / "out"
+
+    def make_mermaid_doc(tag: str, heading: str, body_marker: str, n: int = 36) -> Path:
+        lines = [f"# {heading}", "", f"{body_marker} 起始段落。", "", f"## {tag} Chapter", ""]
+        for i in range(1, n + 1):
+            lines += [f"```mermaid", f"flowchart LR", f"  {tag}A{i}[{tag}_N{i}] --> {tag}B{i}[{tag}_M{i}]", "```", ""]
+        p = d / f"{tag.lower()}.md"
+        p.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+        return p
+
+    doc_b = d / "iso_b.md"
+    doc_b.write_text("# SECOND DOC\n\n## Unrelated Chapter\n\nSECOND-BODY-UNRELATED\n", encoding="utf-8", newline="\n")
+    doc_a = make_mermaid_doc("SRC", "SOURCE DOCUMENT", "SOURCE-BODY-EXPECTED", 36)
+    doc_a2 = make_mermaid_doc("CLS", "CLOSING DOCUMENT", "CLOSING-BODY-EXPECTED", 36)
+
+    def c01_switch_tab():
+        app.send(str(doc_b))
+        Postil.wait_loaded(page, "iso_b.md")
+        app.send(str(doc_a))
+        Postil.wait_loaded(page, "src.md")
+        pdf_path = out / "iso_switch.pdf"
+        if pdf_path.exists():
+            pdf_path.unlink()
+        try:
+            # 异步发起 PDF 导出，在 36 张图准备期间切到 doc_b
+            page.evaluate("""(p) => {
+              window.__pdfSwitchDone = false;
+              window.__pdfSwitchRes = null;
+              window.__postil.exportPdf(p).then((r) => { window.__pdfSwitchRes = r; window.__pdfSwitchDone = true; });
+            }""", str(pdf_path))
+            wait_for(lambda: page.evaluate("() => document.documentElement.classList.contains('export-prepare')"), timeout=10, what="进入 export-prepare")
+            page.evaluate("(p) => { const m = window.__postil.mgr; m.activate(m.byPath(p).id); }", str(doc_b))
+            wait_for(lambda: page.evaluate("() => window.__pdfSwitchDone"), timeout=60, what="切标签后 PDF 完成")
+            res = page.evaluate("() => window.__pdfSwitchRes")
+            assert res and pdf_path.is_file(), f"PDF 未生成: {res}"
+            doc = fitz.open(str(pdf_path))
+            try:
+                full_text = "\n".join(pg.get_text() for pg in doc)
+                toc_titles = [row[1] for row in doc.get_toc()]
+            finally:
+                doc.close()
+            assert "SOURCE-BODY-EXPECTED" in full_text, f"PDF 正文缺少源文档内容: {full_text[:300]!r}"
+            assert "SECOND-BODY-UNRELATED" not in full_text, f"PDF 正文混入了另一标签内容: {full_text[:300]!r}"
+            assert any("SOURCE DOCUMENT" in t or "SRC Chapter" in t for t in toc_titles), f"PDF 书签不是源文档: {toc_titles}"
+            assert not any("Unrelated Chapter" in t or "SECOND DOC" in t for t in toc_titles), f"PDF 书签混入了另一标签: {toc_titles}"
+            # 导出结束后界面停在 B，且 document.title 恢复为 B
+            assert Postil.active(page)["path"].endswith("iso_b.md")
+            title_after = page.evaluate("() => document.title")
+            assert "iso_b.md" in title_after, f"导出后标题未恢复到活动标签: {title_after!r}"
+        finally:
+            close_tab_by_path(page, str(doc_a))
+
+    def c01_close_tab():
+        app.send(str(doc_a2))
+        Postil.wait_loaded(page, "cls.md")
+        pdf_path = out / "iso_closed.pdf"
+        if pdf_path.exists():
+            pdf_path.unlink()
+        try:
+            page.evaluate("""(p) => {
+              window.__pdfCloseDone = false;
+              window.__pdfCloseRes = 'pending';
+              window.__postil.exportPdf(p).then((r) => { window.__pdfCloseRes = r; window.__pdfCloseDone = true; });
+            }""", str(pdf_path))
+            wait_for(lambda: page.evaluate("() => document.documentElement.classList.contains('export-prepare')"), timeout=10, what="进入 export-prepare")
+            close_tab_by_path(page, str(doc_a2))
+            wait_for(lambda: page.evaluate("() => window.__pdfCloseDone"), timeout=60, what="关闭原标签后导出结束")
+            assert page.evaluate("() => window.__pdfCloseRes") is None, "原标签关闭后应取消导出"
+            assert not pdf_path.exists(), "原标签关闭后不应写出 PDF 文件"
+        finally:
+            close_tab_by_path(page, str(doc_a2))
+            close_tab_by_path(page, str(doc_b))
+            Postil.wait_loaded(page, "f8.md")
+
+    def c02_preserve_composer():
+        Postil.wait_loaded(page, "f8.md")
+        page.evaluate("() => window.__postil.mgr.active().view.scrollToLine(0)")
+        page.evaluate("""() => {
+          window.__printSnap = [];
+          window.__postil.usePrint(() => {
+            const box = document.querySelector('.cmt-composer');
+            window.__printSnap.push({ hiddenInPrint: box ? getComputedStyle(box).display : 'missing' });
+          });
+        }""")
+        try:
+            # 1) 普通批注草稿
+            page.evaluate("""() => {
+              const v = window.__postil.mgr.active().view;
+              const p = Array.from(v.content.querySelectorAll('p')).find(el => el.textContent.includes('第一章节用于验证'));
+              const r = document.createRange();
+              r.setStart(p.firstChild, 0); r.setEnd(p.firstChild, 4);
+              window.__postil.compose({ range: r }, 'comment');
+            }""")
+            wait_for(lambda: page.evaluate("() => window.__postil.composerState().open"), what="普通批注框打开")
+            page.fill(".cmt-composer .cc-body", "UNSUBMITTED_COMMENT_DRAFT")
+            page.focus(".cmt-composer .cc-body")
+            page.keyboard.press("Control+P")
+            wait_for(lambda: page.evaluate("() => window.__printSnap.length >= 1 && !window.__postil.exportState().busy"), timeout=15, what="打印结束")
+            assert page.evaluate("() => window.__printSnap[0].hiddenInPrint") == "none"
+            st1 = page.evaluate("""() => ({
+              open: window.__postil.composerState().open,
+              body: document.querySelector('.cmt-composer .cc-body')?.value || '',
+              focused: document.activeElement === document.querySelector('.cmt-composer .cc-body'),
+            })""")
+            assert st1["open"] and st1["body"] == "UNSUBMITTED_COMMENT_DRAFT", f"打印丢弃了普通批注草稿: {st1}"
+            assert st1["focused"], f"打印后未恢复普通批注焦点: {st1}"
+            # 导出 HTML 也不能丢弃
+            assert page.evaluate("() => !!window.__postil.buildExportHtml()")
+            assert page.evaluate("() => window.__postil.composerState().open && document.querySelector('.cmt-composer .cc-body').value === 'UNSUBMITTED_COMMENT_DRAFT'")
+            page.evaluate("() => window.__postil.composer.close()")
+
+            # 2) 修改建议（替换文字 + 理由）
+            page.evaluate("""() => {
+              const v = window.__postil.mgr.active().view;
+              const p = Array.from(v.content.querySelectorAll('p')).find(el => el.textContent.includes('第一章节用于验证'));
+              const r = document.createRange();
+              r.setStart(p.firstChild, 0); r.setEnd(p.firstChild, 4);
+              window.__postil.compose({ range: r }, 'suggestion');
+            }""")
+            wait_for(lambda: page.evaluate("() => window.__postil.composerState().open"), what="修改建议框打开")
+            page.fill(".cmt-composer .cc-replace", "DRAFT_REPLACE_TEXT")
+            page.fill(".cmt-composer .cc-body", "DRAFT_REASON_TEXT")
+            page.focus(".cmt-composer .cc-replace")
+            page.keyboard.press("Control+P")
+            wait_for(lambda: page.evaluate("() => window.__printSnap.length >= 2 && !window.__postil.exportState().busy"), timeout=15, what="第二次打印结束")
+            st2 = page.evaluate("""() => ({
+              open: window.__postil.composerState().open,
+              kind: window.__postil.composerState().kind,
+              rep: document.querySelector('.cmt-composer .cc-replace')?.value || '',
+              body: document.querySelector('.cmt-composer .cc-body')?.value || '',
+            })""")
+            assert st2["open"] and st2["kind"] == "suggestion" and st2["rep"] == "DRAFT_REPLACE_TEXT" and st2["body"] == "DRAFT_REASON_TEXT", f"打印丢弃了修改建议草稿: {st2}"
+        finally:
+            page.evaluate("() => { window.__postil.composer.close(); window.__postil.usePrint(null); }")
+
+    def c13_selection_not_in_long_image():
+        sel_doc = d / "sel_clean.md"
+        sel_doc.write_text("# 选区长图测试\n\n这里有一段普通正文文字用于选中测试。\n", encoding="utf-8", newline="\n")
+        app.send(str(sel_doc))
+        Postil.wait_loaded(page, "sel_clean.md")
+        try:
+            page.evaluate("() => window.getSelection().removeAllRanges()")
+            p1 = out / "sel_none.png"
+            p2 = out / "sel_word.png"
+            assert page.evaluate("(p) => window.__postil.exportLongImage({ scope: 'all', dest: 'file', path: p })", str(p1))
+            # 选中正文中的一个词
+            selected = page.evaluate("""() => {
+              const p = document.querySelector('.doc.active .content p');
+              const r = document.createRange();
+              r.setStart(p.firstChild, 4); r.setEnd(p.firstChild, 10);
+              const s = window.getSelection();
+              s.removeAllRanges(); s.addRange(r);
+              return s.toString();
+            }""")
+            assert len(selected) == 6, selected
+            assert page.evaluate("(p) => window.__postil.exportLongImage({ scope: 'all', dest: 'file', path: p })", str(p2))
+            after = page.evaluate("() => window.getSelection().toString()")
+            diff, sa, sb = png_diff_count(p1.read_bytes(), p2.read_bytes())
+            assert diff == 0, f"普通文字选区蓝底进入了长图：diff={diff}px, sizes={sa} vs {sb}"
+            assert after == selected, f"导出后用户选区未恢复：before={selected!r}, after={after!r}"
+        finally:
+            page.evaluate("() => window.getSelection().removeAllRanges()")
+            close_tab_by_path(page, str(sel_doc))
+            Postil.wait_loaded(page, "f8.md")
+
+    return run_checks([
+        ("01a-PDF切标签锁定源文档", c01_switch_tab),
+        ("01b-PDF关闭原标签取消写入", c01_close_tab),
+        ("02-打印与导出保留批注草稿", c02_preserve_composer),
+        ("13-选区蓝底不进长图并恢复", c13_selection_not_in_long_image),
+    ])
+
+
+@case("V0.4.6 批注与版式回归：宽窗批注高亮、Mermaid 连线描边、PDF 宽表、长图宽表与长代码（03 / 04 / 05 / 06）")
+def t_export_comments_and_layout(app: Postil, main_doc: str):
+    page = next(iter(app.windows(1).values()))
+    d = WORK / "docs"
+    out = WORK / "out"
+
+    def c03_wide_rail_comment_highlight():
+        doc = d / "wide_cmt.md"
+        doc.write_text("# 宽窗批注长图\n\n这一段正文将被添加文字批注，用来核对跨越 1100 像素阈值导出长图时是否残留黄色底色。\n", encoding="utf-8", newline="\n")
+        app.send(str(doc))
+        Postil.wait_loaded(page, "wide_cmt.md")
+        try:
+            assert page.evaluate("() => window.innerWidth") >= 1100, "默认窗口应 >= 1100px 以触发批注栏收起阈值"
+            p_clean = out / "wide_cmt_clean.png"
+            p_cmt = out / "wide_cmt_with.png"
+            assert page.evaluate("(p) => window.__postil.exportLongImage({ scope: 'all', dest: 'file', path: p })", str(p_clean))
+            # 打开批注栏并添加文字批注，随后清除普通选区
+            page.evaluate("() => window.__postil.setRail(true)")
+            page.evaluate("""() => {
+              const v = window.__postil.mgr.active().view;
+              const p = v.content.querySelector('p');
+              const r = document.createRange();
+              r.setStart(p.firstChild, 4); r.setEnd(p.firstChild, 14);
+              window.__postil.compose({ range: r }, 'comment');
+            }""")
+            wait_for(lambda: page.evaluate("() => window.__postil.composerState().open"), what="批注框打开")
+            page.fill(".cmt-composer .cc-body", "宽窗测试批注")
+            page.click(".cmt-composer [data-act='submit']")
+            wait_for(lambda: page.evaluate("() => window.__postil.comments()?.rail?.on === true && (CSS.highlights.has('postil-cmt') || CSS.highlights.has('postil-cmt-on'))"), timeout=10, what="批注栏与高亮就绪")
+            page.evaluate("() => window.getSelection().removeAllRanges()")
+            assert page.evaluate("(p) => window.__postil.exportLongImage({ scope: 'all', dest: 'file', path: p })", str(p_cmt))
+            diff, sa, sb = png_diff_count(p_clean.read_bytes(), p_cmt.read_bytes())
+            assert diff == 0, f"宽窗开批注栏导出的长图残留了批注高亮：diff={diff}px, sizes={sa} vs {sb}"
+            assert page.evaluate("() => CSS.highlights.has('postil-cmt') || CSS.highlights.has('postil-cmt-on')"), "导出后阅读页批注高亮未恢复"
+        finally:
+            close_tab_by_path(page, str(doc))
+            Postil.wait_loaded(page, "f8.md")
+
+    def c04_mermaid_edge_comment():
+        doc = d / "mm_edge.md"
+        doc.write_text("# 连线批注测试\n\n```mermaid\nflowchart LR\n  First --> Last\n  First -.-> Mid\n  Mid ==> Last\n```\n", encoding="utf-8", newline="\n")
+        app.send(str(doc))
+        Postil.wait_loaded(page, "mm_edge.md")
+        try:
+            wait_for(lambda: page.evaluate("() => document.querySelectorAll('.doc.active .mermaid-block [data-edge][data-id]').length >= 3"), timeout=15, what="Mermaid 连线渲染")
+            orig_stroke = page.evaluate("() => getComputedStyle(document.querySelector('.doc.active .mermaid-block [data-edge][data-id]')).stroke")
+            assert orig_stroke and orig_stroke != "none", orig_stroke
+            p_base = out / "edge_base.png"
+            p_cmt = out / "edge_cmt.png"
+            assert page.evaluate("(p) => window.__postil.exportLongImage({ scope: 'all', dest: 'file', path: p })", str(p_base))
+            # 给第一条连线加批注
+            page.evaluate("""() => {
+              const v = window.__postil.mgr.active().view;
+              const blk = v.content.querySelector('.mermaid-block');
+              const path = blk.querySelector('[data-edge][data-id]');
+              const id = path.getAttribute('data-id');
+              window.__postil.compose({ element: { kind: 'edge', el: path, block: blk, element: { type: 'mermaid-edge', id, text: '' } } }, 'comment');
+            }""")
+            wait_for(lambda: page.evaluate("() => window.__postil.composerState().open"), what="连线批注框打开")
+            page.fill(".cmt-composer .cc-body", "核对这条连线")
+            page.click(".cmt-composer [data-act='submit']")
+            wait_for(lambda: page.evaluate("() => !!document.querySelector('.doc.active path.cmt-el')"), timeout=10, what="连线标记生效")
+            assert page.evaluate("(p) => window.__postil.exportLongImage({ scope: 'all', dest: 'file', path: p })", str(p_cmt))
+            diff, sa, sb = png_diff_count(p_base.read_bytes(), p_cmt.read_bytes())
+            assert diff == 0, f"连线加批注后长图与原图不一致（疑似丢失线身）：diff={diff}px, sizes={sa} vs {sb}"
+            # 打印介质下描边同样不能变成 none
+            page.emulate_media(media="print")
+            try:
+                pr_stroke = page.evaluate("() => getComputedStyle(document.querySelector('.doc.active path.cmt-el')).stroke")
+                assert pr_stroke == orig_stroke, f"打印介质下连线描边异常：got={pr_stroke!r}, want={orig_stroke!r}"
+            finally:
+                page.emulate_media(media="null")
+        finally:
+            close_tab_by_path(page, str(doc))
+            Postil.wait_loaded(page, "f8.md")
+
+    def c05_wide_table_pdf():
+        cols = 20
+        hdr = "| " + " | ".join(f"H{c:02d}" for c in range(1, cols + 1)) + " |"
+        sep = "| " + " | ".join("---" for _ in range(cols)) + " |"
+        rows = [
+            "| " + " | ".join(f"VAL{c:02d}" if c != 10 else f"`VAL{c:02d}`" for c in range(1, cols + 1)) + " |"
+        ]
+        for r in range(2, 46):
+            rows.append("| " + " | ".join(f"R{r:02d}C{c:02d}" for c in range(1, cols + 1)) + " |")
+        doc = d / "wide_tbl.md"
+        doc.write_text("\n".join(["# 宽表 PDF 测试", "", hdr, sep, *rows, ""]), encoding="utf-8", newline="\n")
+        app.send(str(doc))
+        Postil.wait_loaded(page, "wide_tbl.md")
+        pdf_path = out / "wide_tbl.pdf"
+        try:
+            page.emulate_media(media="print")
+            try:
+                fit = page.evaluate("""() => {
+                  const c = document.querySelector('.doc.active .content').getBoundingClientRect();
+                  const t = document.querySelector('.doc.active .content table').getBoundingClientRect();
+                  return { contentR: c.right, tableR: t.right };
+                }""")
+                assert fit["tableR"] <= fit["contentR"] + 2, f"@media print 下宽表超出纸面: {fit}"
+            finally:
+                page.emulate_media(media="null")
+
+            res = page.evaluate("(p) => window.__postil.exportPdf(p)", str(pdf_path))
+            assert res and pdf_path.is_file(), res
+            pdf = fitz.open(str(pdf_path))
+            try:
+                assert len(pdf) >= 2, f"期望跨页表格至少 2 页，实际 {len(pdf)}"
+                # 按列（近似 x 坐标）拼合每个单元格折行后的文本，核对首、中、末列与跨页表头对齐
+                def page_col_texts(pg):
+                    cols_map: dict[int, list[tuple[float, float, str]]] = {}
+                    for x0, y0, x1, y1, word, *_ in pg.get_text("words"):
+                        # 跳过页眉页脚
+                        if y0 < 30 or y1 > pg.rect.height - 30:
+                            continue
+                        bucket = None
+                        for bx in cols_map:
+                            if abs(bx - x0) < 12:
+                                bucket = bx
+                                break
+                        if bucket is None:
+                            bucket = int(round(x0))
+                            cols_map[bucket] = []
+                        cols_map[bucket].append((y0, x0, word))
+                    ordered = []
+                    for bx in sorted(cols_map):
+                        parts = [w for _, _, w in sorted(cols_map[bx], key=lambda t: (round(t[0], 1), t[1]))]
+                        ordered.append((bx, "".join(parts)))
+                    return ordered
+
+                p1_cols = page_col_texts(pdf[0])
+                p2_cols = page_col_texts(pdf[1])
+                assert len(p1_cols) == 20, f"第 1 页识别到的列数不为 20: {len(p1_cols)}"
+                assert len(p2_cols) == 20, f"第 2 页识别到的列数不为 20: {len(p2_cols)}"
+                all_col_text = ["".join(t for pg_cols in (page_col_texts(pg) for pg in pdf) if i < len(pg_cols) for t in (pg_cols[i][1],)) for i in range(20)]
+                for idx, c in ((0, 1), (9, 10), (19, 20)):
+                    col_s = all_col_text[idx]
+                    for tok in (f"H{c:02d}", f"VAL{c:02d}", f"R45C{c:02d}"):
+                        assert tok in col_s, f"第 {c} 列缺少 {tok}：{col_s[:120]!r}"
+                    assert f"H{c:02d}" in p2_cols[idx][1], f"第 2 页第 {c} 列缺少重复表头 H{c:02d}"
+                    assert abs(p1_cols[idx][0] - p2_cols[idx][0]) <= 3, f"跨页表头列 {c} 水平未对齐: p1={p1_cols[idx][0]}, p2={p2_cols[idx][0]}"
+                words_p2 = pdf[1].get_text("words")
+                max_x = max((w[2] for w in words_p2), default=0)
+                assert max_x <= pdf[1].rect.width - 10, f"第 2 页文字越出页面右边界: max_x={max_x}, page_w={pdf[1].rect.width}"
+            finally:
+                pdf.close()
+        finally:
+            close_tab_by_path(page, str(doc))
+            Postil.wait_loaded(page, "f8.md")
+
+    def c06_wide_table_and_long_code_png():
+        def build_doc(col20_val: str, code_tail: str) -> str:
+            hdr = "| " + " | ".join(f"COL{c:02d}" for c in range(1, 21)) + " |"
+            sep = "| " + " | ".join("---" for _ in range(20)) + " |"
+            row = "| " + " | ".join(col20_val if c == 20 else f"V{c:02d}" for c in range(1, 21)) + " |"
+            code_line = "const payload = '" + ("abcdef0123456789_" * 14) + code_tail + "';"
+            return f"# 宽内容长图测试\n\n{hdr}\n{sep}\n{row}\n\n```js\n{code_line}\n```\n"
+
+        doc = d / "wide_png.md"
+        doc.write_text(build_doc("LASTCOL_AAA", "TAIL_MARK_AAA"), encoding="utf-8", newline="\n")
+        app.send(str(doc))
+        Postil.wait_loaded(page, "wide_png.md")
+        p_a = out / "wide_a.png"
+        p_b = out / "wide_b.png"
+        try:
+            res_a = page.evaluate("(p) => window.__postil.exportLongImage({ scope: 'all', dest: 'file', path: p })", str(p_a))
+            assert res_a and p_a.is_file(), res_a
+            # 只改动第 20 列和超长代码行尾：若两处都在最终 PNG 内绘制，两张图必在上下两块各自产生像素差异
+            doc.write_text(build_doc("LASTCOL_ZZZ", "TAIL_MARK_ZZZ"), encoding="utf-8", newline="\n")
+            page.evaluate("() => window.__postil.reload()")
+            wait_for(lambda: "LASTCOL_ZZZ" in (page.evaluate("() => document.querySelector('.doc.active .content').textContent") or ""), timeout=10, what="文档更新")
+            res_b = page.evaluate("(p) => window.__postil.exportLongImage({ scope: 'all', dest: 'file', path: p })", str(p_b))
+            assert res_b and p_b.is_file(), res_b
+            ia = Image.open(p_a).convert("RGBA")
+            ib = Image.open(p_b).convert("RGBA")
+            assert ia.size == ib.size, (ia.size, ib.size)
+            w, h = ia.size
+            pa, pb = ia.load(), ib.load()
+            # 找出有像素差异的纵坐标分布：表格在上半区、代码块在下半区，两者都必须有可见差异
+            diff_ys = set()
+            for y in range(h):
+                for x in range(w):
+                    if pa[x, y] != pb[x, y]:
+                        diff_ys.add(y)
+                        break
+            assert diff_ys, "宽表末列与超长代码行尾改动后长图无任何像素变化（说明两处均被截断）"
+            mid = h // 2
+            top_diff = any(y < mid for y in diff_ys)
+            bot_diff = any(y >= mid for y in diff_ys)
+            assert top_diff and bot_diff, f"仅部分区域绘制（top_diff={top_diff}, bot_diff={bot_diff}, min_y={min(diff_ys)}, max_y={max(diff_ys)}, h={h}）"
+        finally:
+            close_tab_by_path(page, str(doc))
+            Postil.wait_loaded(page, "f8.md")
+
+    return run_checks([
+        ("03-宽窗开批注栏长图无批注高亮", c03_wide_rail_comment_highlight),
+        ("04-Mermaid连线批注保留线身", c04_mermaid_edge_comment),
+        ("05-20列跨页宽表PDF完整可读", c05_wide_table_pdf),
+        ("06-宽表与超长代码长图不截断", c06_wide_table_and_long_code_png),
+    ])
+
+
+@case("V0.4.6 HTML / PDF / 富文本 / 章节边界回归（07 / 08 / 09 / 10 / 11 / 12）")
+def t_export_html_rich_edges(app: Postil, main_doc: str):
+    page = next(iter(app.windows(1).values()))
+    page.evaluate(MEM_EXPORT_CLIP)
+    d = WORK / "docs"
+    out = WORK / "out"
+
+    def c07_missing_local_images():
+        # 构造：缺失图片、打开后被移走的图片、位于文档目录外（父目录）被拒绝读取的图片
+        sub = d / "img_case"
+        sub.mkdir(parents=True, exist_ok=True)
+        outside = WORK / "outside_denied.png"
+        shutil.copy(SAMPLES / "assets" / "logo.png", outside)
+        moved = sub / "moved-image.png"
+        shutil.copy(SAMPLES / "assets" / "logo.png", moved)
+        doc = sub / "missing_img.md"
+        doc.write_text(
+            "# 缺图测试\n\n"
+            "![缺失图](private-missing-image.png)\n\n"
+            "![已移走图](moved-image.png)\n\n"
+            "![越权图](../../outside_denied.png)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        # 在加载前就移走 moved-image.png，模拟打开/重载时图片已被移走
+        moved.unlink()
+        app.send(str(doc))
+        Postil.wait_loaded(page, "missing_img.md")
+        out_html = out / "missing_img.html"
+        try:
+            res_h = page.evaluate("(p) => window.__postil.exportHtml(p)", str(out_html))
+            assert res_h and out_html.is_file(), res_h
+            html = out_html.read_text(encoding="utf-8")
+            assert "asset.localhost" not in html, "HTML 中残留 asset.localhost"
+            assert str(sub).lower() not in html.lower() and "private-missing-image.png" not in html, "HTML 中泄露了本地路径"
+            for label in ("缺失图", "已移走图", "越权图"):
+                assert f"[图片缺失：{label}]" in html, f"HTML 缺少缺图提示: {label}"
+
+            # 独立 Chromium 打开离线 HTML 应零报错
+            browser = app.pw.chromium.launch(headless=True)
+            try:
+                p = browser.new_context(viewport={"width": 1200, "height": 800}).new_page()
+                errs = []
+                p.on("pageerror", lambda e: errs.append(str(e)))
+                p.on("console", lambda m: errs.append(m.text) if m.type == "error" else None)
+                p.goto(out_html.as_uri(), wait_until="load")
+                assert not errs, f"缺图离线 HTML 在浏览器中报错: {errs}"
+            finally:
+                browser.close()
+
+            # 富文本分支同样不泄露路径且给出缺图提示
+            rich = page.evaluate("() => window.__postil.exportRich()")
+            assert rich, rich
+            assert "asset.localhost" not in rich["html"] and "asset.localhost" not in rich["text"], "富文本残留 asset.localhost"
+            assert str(sub).lower() not in rich["html"].lower(), "富文本泄露本地目录"
+            for label in ("缺失图", "已移走图", "越权图"):
+                assert f"[图片缺失：{label}]" in rich["html"] and f"[图片缺失：{label}]" in rich["text"], f"富文本缺少缺图提示: {label}"
+        finally:
+            close_tab_by_path(page, str(doc))
+            Postil.wait_loaded(page, "f8.md")
+
+    def c08_toc_heading_html():
+        doc = d / "toc_heading.md"
+        doc.write_text(
+            "# 外壳同名标题测试\n\n"
+            "## TOC\n\nTOC_SECTION_BODY\n\n"
+            "## Main\n\nMAIN_SECTION_BODY\n\n"
+            "## Content\n\nCONTENT_SECTION_BODY\n\n"
+            "## Lightbox\n\nLIGHTBOX_SECTION_BODY\n\n"
+            "## Menu\n\nMENU_SECTION_BODY\n\n"
+            "## Toast\n\nTOAST_SECTION_BODY\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        app.send(str(doc))
+        Postil.wait_loaded(page, "toc_heading.md")
+        out_html = out / "toc_heading.html"
+        try:
+            assert page.evaluate("(p) => window.__postil.exportHtml(p)", str(out_html))
+            browser = app.pw.chromium.launch(headless=True)
+            try:
+                p = browser.new_context(viewport={"width": 1400, "height": 800}).new_page()
+                p.goto(out_html.as_uri(), wait_until="load")
+                info = p.evaluate("""() => {
+                  const tocs = Array.from(document.querySelectorAll('[id="toc"]'));
+                  const h2 = document.querySelector('article.content h2#toc');
+                  const nav = document.querySelector('.postil-toc');
+                  const link = nav && nav.querySelector('a[href="#toc"]');
+                  const lr = link ? link.getBoundingClientRect() : null;
+                  const hit = lr ? document.elementFromPoint(lr.left + 10, lr.top + lr.height / 2) : null;
+                  const others = ['main', 'content', 'lightbox', 'toast'].map((id) => {
+                    const el = document.querySelector('article.content h2#' + id);
+                    const cs = el ? getComputedStyle(el) : null;
+                    return { id, count: document.querySelectorAll('[id="' + id + '"]').length, pos: cs?.position, disp: cs?.display };
+                  });
+                  return {
+                    tocIdCount: tocs.length,
+                    tocTag: tocs[0]?.tagName,
+                    h2Pos: h2 ? getComputedStyle(h2).position : null,
+                    hitIsLink: !!(hit && link && (hit === link || link.contains(hit))),
+                    others,
+                  };
+                }""")
+                assert info["tocIdCount"] == 1 and info["tocTag"] == "H2", f"离线 HTML 存在重复 id=toc: {info}"
+                assert info["h2Pos"] == "static", f"正文 h2#toc 脱离了文档流: {info}"
+                assert info["hitIsLink"], f"目录链接被正文标题遮挡无法点击: {info}"
+                for o in info["others"]:
+                    assert o["count"] == 1 and o["pos"] == "static" and o["disp"] != "none", f"同名标题异常: {o}"
+            finally:
+                browser.close()
+        finally:
+            close_tab_by_path(page, str(doc))
+            Postil.wait_loaded(page, "f8.md")
+
+    def c09_toc_heading_pdf():
+        doc = d / "toc_heading_pdf.md"
+        doc.write_text(
+            "# 外壳同名标题测试\n\n"
+            "## TOC\n\nTOC_SECTION_BODY\n\n"
+            "## Menu\n\nMENU_SECTION_BODY\n\n"
+            "## Toast\n\nTOAST_SECTION_BODY\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        app.send(str(doc))
+        Postil.wait_loaded(page, "toc_heading_pdf.md")
+        out_pdf = out / "toc_heading.pdf"
+        try:
+            assert page.evaluate("(p) => window.__postil.exportPdf(p)", str(out_pdf))
+            pdf = fitz.open(str(out_pdf))
+            try:
+                text = "\n".join(pg.get_text() for pg in pdf)
+                toc = pdf.get_toc()
+            finally:
+                pdf.close()
+            for name in ("TOC", "Menu", "Toast"):
+                assert name in text, f"PDF 正文丢失标题 {name}: {text[:300]!r}"
+                assert any(lvl == 2 and name in title for lvl, title, _ in toc), f"PDF 书签缺少二级标题 {name}: {toc}"
+        finally:
+            close_tab_by_path(page, str(doc))
+            Postil.wait_loaded(page, "f8.md")
+
+    def c10_rich_selection_plain_text():
+        doc = d / "rich_sel.md"
+        doc.write_text(
+            "# 选区富文本测试\n\n"
+            "公式段落 $x^2 + 1$ 在这里。\n\n"
+            "```js\nconst alpha = 1;\nconst beta = 2;\n```\n\n"
+            "行内格式：**加粗文本**、*斜体文本*、[外链文本](https://example.com/a)、[**_嵌套样式_**](https://example.com/b)。\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        app.send(str(doc))
+        Postil.wait_loaded(page, "rich_sel.md")
+        try:
+            # 跨选含公式的段落和两行 JS 代码
+            page.evaluate("""() => {
+              const v = window.__postil.mgr.active().view;
+              const p = v.content.querySelector('p');
+              const cb = v.content.querySelector('.code-block');
+              const r = document.createRange();
+              r.setStart(p, 0);
+              r.setEnd(cb, cb.childNodes.length);
+              const s = window.getSelection();
+              s.removeAllRanges(); s.addRange(r);
+            }""")
+            res = page.evaluate("() => window.__postil.exportRich()")
+            assert res and res["selection"], res
+            assert 'alt="x^2 + 1"' in res["html"], res["html"][:400]
+            txt = res["text"]
+            assert txt.count("x^2 + 1") == 1, f"纯文本重复输出公式: {txt!r}"
+            assert "复制" not in txt and "js复制" not in txt, f"纯文本包含复制按钮: {txt!r}"
+            assert "const alpha = 1;" in txt and "const beta = 2;" in txt, f"纯文本缺少代码内容: {txt!r}"
+            assert "1\n2\nconst alpha" not in txt, f"纯文本残留行号: {txt!r}"
+
+            # 仅在代码块内选中两行：纯文本保留换行
+            page.evaluate("""() => {
+              const code = document.querySelector('.doc.active .content .code-block pre code');
+              const r = document.createRange();
+              r.selectNodeContents(code);
+              const s = window.getSelection();
+              s.removeAllRanges(); s.addRange(r);
+            }""")
+            res_code = page.evaluate("() => window.__postil.exportRich()")
+            assert "const alpha = 1;\nconst beta = 2;" in res_code["text"], f"代码块选区纯文本丢失换行: {res_code['text']!r}"
+        finally:
+            page.evaluate("() => window.getSelection().removeAllRanges()")
+            close_tab_by_path(page, str(doc))
+            Postil.wait_loaded(page, "f8.md")
+
+    def c11_source_current_section_boundary():
+        # 构造文档使 `## Later` 恰好位于零基第 62 行
+        lines = ["# 章节边界", "", "## Earlier", ""]
+        while len(lines) < 62:
+            lines.append(f"Earlier 正文第 {len(lines)} 行内容。")
+        lines.append("## Later")
+        lines.append("")
+        for i in range(1, 35):
+            lines.append(f"Later 正文第 {i} 行内容。")
+        doc = d / "sec_bound.md"
+        doc.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+        app.send(str(doc))
+        Postil.wait_loaded(page, "sec_bound.md")
+        try:
+            page.evaluate("() => window.__postil.setMode('source')")
+            wait_for(lambda: page.evaluate("() => window.__postil.editor()"), what="编辑器就绪")
+            ln_later = page.evaluate("() => Number(document.querySelector('.doc.active .content h2#later').getAttribute('data-line'))")
+            assert ln_later == 62, ln_later
+
+            def sec_at(target_line: float, lo: float, hi: float):
+                page.evaluate("(ln) => { const ed = window.__postil.mgr.active().view.editor; ed.scrollToLine(ln, { settle: true }); }", target_line)
+                actual = wait_for(
+                    lambda: (lambda v: v if lo <= v < hi else None)(page.evaluate("() => window.__postil.editor().topLine")),
+                    timeout=5,
+                    what=f"源码顶行落入 [{lo}, {hi})",
+                )
+                r = page.evaluate("() => window.__postil.exportLongImage({ scope: 'section', dest: 'clipboard' })")
+                assert r, f"line={target_line} (actual={actual}) 导出失败"
+                return r["section"], actual
+
+            s_prev, a_prev = sec_at(61.36, 61.0, 62.0)
+            assert s_prev == "Earlier", f"停在标题前一行 (top={a_prev:.2f}) 不应切到下一章: got={s_prev!r}"
+            s_on, a_on = sec_at(62.2, 62.0, 63.0)
+            assert s_on == "Later", f"停在标题行 (top={a_on:.2f}) 应命中 Later: got={s_on!r}"
+            s_next, a_next = sec_at(63.2, 63.0, 64.0)
+            assert s_next == "Later", f"停在标题后一行 (top={a_next:.2f}) 应命中 Later: got={s_next!r}"
+        finally:
+            close_tab_by_path(page, str(doc))
+            Postil.wait_loaded(page, "f8.md")
+
+    def c12_rich_inline_ancestor_preserved():
+        doc = d / "rich_inline.md"
+        doc.write_text(
+            "# 行内格式测试\n\n"
+            "前缀 **纯加粗测试** 中间 *纯斜体测试* 连接 [纯外链测试](https://example.com/ok) 以及 [**_嵌套三层测试_**](https://example.com/nest) 后缀。\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        app.send(str(doc))
+        Postil.wait_loaded(page, "rich_inline.md")
+        try:
+            def copy_inner(selector: str, start: int = 1, end: int = 4):
+                page.evaluate("""([sel, a, b]) => {
+                  const el = document.querySelector('.doc.active .content ' + sel);
+                  const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+                  const tn = w.nextNode();
+                  const r = document.createRange();
+                  r.setStart(tn, a); r.setEnd(tn, b);
+                  const s = window.getSelection();
+                  s.removeAllRanges(); s.addRange(r);
+                }""", [selector, start, end])
+                return page.evaluate("() => window.__postil.exportRich()")
+
+            r_strong = copy_inner("p > strong")
+            assert "<strong" in r_strong["html"] and "font-weight:700" in r_strong["html"].replace(" ", ""), f"加粗选区丢失加粗: {r_strong['html']}"
+
+            r_em = copy_inner("p > em")
+            assert "<em" in r_em["html"] and "font-style:italic" in r_em["html"].replace(" ", ""), f"斜体选区丢失斜体: {r_em['html']}"
+
+            r_link = copy_inner('p > a[href="https://example.com/ok"]')
+            assert '<a href="https://example.com/ok"' in r_link["html"], f"链接选区丢失 href: {r_link['html']}"
+
+            r_nest = copy_inner('p > a[href="https://example.com/nest"] em')
+            h_nest = r_nest["html"]
+            assert '<a href="https://example.com/nest"' in h_nest and "<strong" in h_nest and "<em" in h_nest, f"嵌套选区丢失祖先格式: {h_nest}"
+
+            # 跨元素选区同样正常
+            page.evaluate("""() => {
+              const p = document.querySelector('.doc.active .content p');
+              const r = document.createRange();
+              r.selectNodeContents(p);
+              const s = window.getSelection();
+              s.removeAllRanges(); s.addRange(r);
+            }""")
+            r_cross = page.evaluate("() => window.__postil.exportRich()")
+            assert "<strong" in r_cross["html"] and "<em" in r_cross["html"] and 'href="https://example.com/ok"' in r_cross["html"]
+        finally:
+            page.evaluate("() => window.getSelection().removeAllRanges()")
+            close_tab_by_path(page, str(doc))
+            Postil.wait_loaded(page, "f8.md")
+
+    return run_checks([
+        ("07-本地图片不可读不泄露路径", c07_missing_local_images),
+        ("08-TOC等同名标题离线HTML", c08_toc_heading_html),
+        ("09-TOC等同名标题PDF正文与书签", c09_toc_heading_pdf),
+        ("10-富文本选区纯文本无重复公式与控件", c10_rich_selection_plain_text),
+        ("11-源码模式当前章节零基行号边界", c11_source_current_section_boundary),
+        ("12-仅选中行内格式保留祖先标签", c12_rich_inline_ancestor_preserved),
+    ])
 
 
 @case("日志检查：全程 0 前端错误")
@@ -676,6 +1382,9 @@ def main():
         t_long_image(app, main_doc, tall_doc)
         t_print(app, main_doc)
         t_edge_cases(app, main_doc, big_doc)
+        t_export_isolation(app, main_doc)
+        t_export_comments_and_layout(app, main_doc)
+        t_export_html_rich_edges(app, main_doc)
         t_no_js_errors(app)
     finally:
         app.kill()
