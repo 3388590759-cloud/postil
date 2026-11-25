@@ -12,6 +12,10 @@
 - 自己保存不误判外部修改；双窗口各自保持独立阅读位置
 - 网络盘 / 轮询回退（POSTIL_POLL_DIR + POSTIL_WATCH_POLL_MS）
 - 外部重载联动：批注重新定位、编码与换行符更新、目录与查找同步刷新
+- V0.4.4 review：读取期间的输入不被覆盖、确认丢弃真正恢复磁盘正文（文件已删时保留草稿）、重载后光标与选区不变、
+  冲突后自动保存恢复、暂停时的提示随状态更新、源码模式字数；同名标题与重复图表、源码顶行被改写、长日志与长代码块、
+  94KB 表格中段刷新 ≤ 500ms；父目录被换掉后继续跟随、关闭独占窗口后停止轮询；
+  第二阶段按发布版默认的 1500ms 轮询重启：目录恢复后监视方式三处一致、保留修改时间的替换 6 秒内显示
 - 全程无前端错误
 
 用法：
@@ -118,12 +122,16 @@ class ExclusiveLock:
 
 
 class PostilF6(Postil):
-    """为网络盘/轮询用例注入 POSTIL_POLL_DIR 与较短轮询间隔，普通目录仍走系统监视"""
+    """为网络盘/轮询用例注入 POSTIL_POLL_DIR 与较短轮询间隔，普通目录仍走系统监视。
+    fast_poll = False 时不缩短轮询间隔（第二阶段按发布版默认的 1500ms 验收）"""
+
+    fast_poll = True
 
     def env(self) -> dict:
         e = super().env()
         e["POSTIL_POLL_DIR"] = str(POLL_DIR)
-        e["POSTIL_WATCH_POLL_MS"] = "150"
+        if self.fast_poll:
+            e["POSTIL_WATCH_POLL_MS"] = "150"
         return e
 
 
@@ -700,6 +708,657 @@ def t_integrations_on_reload(app: PostilF6):
     close_doc(page, p)
 
 
+# ---------------------------------------------------------------------------
+# V0.4.4 review：各项分开检查，最后一起报告没过的
+def sub_checks():
+    bad: list[str] = []
+
+    def check(name, fn):
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001
+            bad.append(f"{name}：{type(e).__name__}: {e}")
+            traceback.print_exc(limit=2)
+
+    return bad, check
+
+
+def set_follow(page, on: bool):
+    page.evaluate("(on) => window.__postil.setSettings({ follow: { autoReload: on } })", on)
+    wait_for(lambda: page.evaluate("() => { const f = window.__postil.settings().follow; return !f || f.autoReload !== false; }") == on, what="切换自动重载")
+
+
+def type_end(page, text: str):
+    ev(page, "ed.view.dispatch({ changes: { from: ed.doc.length, insert: a }, userEvent: 'input.type' })", text)
+
+
+def content_has(page, s: str) -> bool:
+    return page.evaluate("(s) => document.querySelector('.doc.active .content').textContent.includes(s)", s)
+
+
+def disk(p) -> str:
+    return Path(p).read_text(encoding="utf-8")
+
+
+def wait_idle(page):
+    wait_for(lambda: not ev(page, "v.reloading || !!v.reloadQueued"), timeout=5, what="外部检查结束")
+
+
+def reload_menu(page, answer: str | None = None):
+    """状态栏菜单的“立即重新加载”（不等它结束）；answer：确认对话框的回答"""
+    page.evaluate("() => { window.__postil.reload(); }")
+    if answer:
+        wait_for(lambda: page.evaluate("() => window.__postil.dialog()"), what="确认丢弃对话框")
+        page.evaluate("(a) => window.__postil.answer(a)", answer)
+
+
+def watch_mode_of(app: Postil, page, name: str):
+    modes = app.debug_state(page)["watchModes"]
+    return next((v for k, v in modes.items() if k.lower().endswith(name.lower())), None)
+
+
+def close_later(page):
+    """让窗口自己稍后关闭：直接在 evaluate 里关窗时，页面可能在返回结果前就没了（TargetClosedError）"""
+    page.evaluate("() => { setTimeout(() => window.__TAURI__.core.invoke('close_window', { merged: false }), 50); }")
+
+
+def menu_label(page) -> str:
+    page.click("#sb-follow")
+    s = page.evaluate("() => document.querySelector('#menu .menu-label')?.textContent || ''")
+    page.keyboard.press("Escape")
+    return s
+
+
+@case("V0.4.4 review 重载边界：读取期间的输入保留、确认丢弃恢复磁盘正文、光标留在原处、冲突后自动保存恢复、暂停时的提示、源码模式字数")
+def t_reload_edges(app: PostilF6):
+    page = main_page(app)
+    bad, check = sub_checks()
+
+    def c01_direct():
+        # 01：没有未保存修改时手动重载，等待独占文件期间输入的一行不能被覆盖
+        p = write_text("r01a.md", "# 读取中输入\n\n磁盘第一版。\n")
+        open_doc(app, page, p, "source")
+        wait_for(lambda: Postil.active(page)["watchMode"] == "native", what="监视就绪")
+        set_follow(page, False)
+        try:
+            atomic_write(p, "# 读取中输入\n\n磁盘第二版。\n")
+            wait_for(lambda: follow_text(page) == "有外部更新", timeout=4, what="有外部更新")
+            with ExclusiveLock(p):
+                reload_menu(page)
+                wait_for(lambda: ev(page, "v.reloading"), timeout=2, interval=0.01, what="开始读取")
+                time.sleep(0.05)
+                type_end(page, "读取期间输入的一行\n")
+                time.sleep(0.15)
+            wait_idle(page)
+            txt = ev(page, "ed.text()")
+            assert "读取期间输入的一行" in txt, txt
+            a = Postil.active(page)
+            assert a["dirty"] and a["externalState"] == "modified", a
+            assert "磁盘第二版" in disk(p) and "读取期间" not in disk(p), disk(p)
+        finally:
+            set_follow(page, True)
+            close_doc(page, p)
+
+    def c01_confirm():
+        # 01：确认丢弃后、读取期间的新输入同样保留
+        p = write_text("r01b.md", "# 确认后输入\n\n磁盘第一版。\n")
+        open_doc(app, page, p, "source")
+        wait_for(lambda: Postil.active(page)["watchMode"] == "native", what="监视就绪")
+        set_follow(page, False)
+        try:
+            type_end(page, "确认前的修改\n")
+            wait_for(lambda: Postil.active(page)["dirty"], what="未保存")
+            atomic_write(p, "# 确认后输入\n\n磁盘第二版。\n")
+            wait_for(lambda: Postil.active(page)["externalState"] == "modified", timeout=4, what="外部已修改")
+            reload_menu(page)
+            wait_for(lambda: page.evaluate("() => window.__postil.dialog()"), what="确认丢弃对话框")
+            with ExclusiveLock(p):
+                page.evaluate("() => window.__postil.answer('go')")
+                # 等确认对话框关闭、读取真正开始后再输入
+                wait_for(lambda: ev(page, "v.reloading"), timeout=2, interval=0.01, what="开始读取")
+                time.sleep(0.05)
+                type_end(page, "确认之后的输入\n")
+                time.sleep(0.15)
+            wait_idle(page)
+            txt = ev(page, "ed.text()")
+            assert "确认之后的输入" in txt and "确认前的修改" in txt, txt
+            assert Postil.active(page)["dirty"]
+            assert "磁盘第二版" in disk(p) and "确认前的修改" not in disk(p) and "确认之后的输入" not in disk(p), disk(p)
+        finally:
+            set_follow(page, True)
+            close_doc(page, p)
+
+    def c02_unchanged():
+        # 02：磁盘没变时确认丢弃，编辑器、未保存标记、备份和之后保存的字节都要回到磁盘版本
+        p = write_text("r02a.md", "BASE\n")
+        open_doc(app, page, p, "source")
+        wait_for(lambda: Postil.active(page)["watchMode"] == "native", what="监视就绪")
+        try:
+            type_end(page, "DROP-ME\n")
+            wait_for(lambda: Postil.active(page)["dirty"], what="未保存")
+            ev(page, "v.writeBackup()")
+            bk = app.data_dir / "backups" / f"{Postil.active(page)['id']}.json"
+            wait_for(bk.exists, what="写出备份")
+            reload_menu(page, "go")
+            wait_idle(page)
+            assert ev(page, "ed.text()") == "BASE\n", ev(page, "ed.text()")
+            assert not Postil.active(page)["dirty"]
+            wait_for(lambda: not bk.exists(), timeout=3, what="备份删除")
+            type_end(page, "KEEP\n")
+            page.evaluate("() => window.__postil.save()")
+            assert Path(p).read_bytes() == b"BASE\nKEEP\n", Path(p).read_bytes()
+        finally:
+            close_doc(page, p)
+
+    def c02_deleted():
+        # 02：文件已删时确认丢弃，草稿、未保存标记和备份都保留，保存可以重新创建
+        p = write_text("r02b.md", "# 将被删除\n\n原文。\n")
+        open_doc(app, page, p, "source")
+        wait_for(lambda: Postil.active(page)["watchMode"] == "native", what="监视就绪")
+        try:
+            type_end(page, "草稿内容 DRAFT\n")
+            wait_for(lambda: Postil.active(page)["dirty"], what="未保存")
+            ev(page, "v.writeBackup()")
+            bk = app.data_dir / "backups" / f"{Postil.active(page)['id']}.json"
+            wait_for(bk.exists, what="写出备份")
+            Path(p).unlink()
+            wait_for(lambda: Postil.active(page)["externalState"] == "deleted", timeout=4, what="识别删除")
+            reload_menu(page, "go")
+            wait_idle(page)
+            time.sleep(0.3)
+            assert Postil.active(page)["dirty"], "文件已删时应保留未保存的草稿"
+            assert "DRAFT" in ev(page, "ed.text()")
+            assert bk.exists(), "文件已删时备份不应删除"
+            page.evaluate("() => { window.__postil.save(); }")
+            d = wait_for(lambda: page.evaluate("() => window.__postil.dialog()"), what="重新创建对话框")
+            assert "删除" in d["title"], d
+            page.evaluate("() => window.__postil.answer('overwrite')")
+            wait_for(lambda: Path(p).exists() and "DRAFT" in disk(p), timeout=4, what="重新创建并保存")
+        finally:
+            close_doc(page, p)
+
+    def c03(mode):
+        # 03：重载后光标、选区留在原来那段文字上，紧接着键入的字落在这里
+        lines = [f"第 {i:03d} 行：光标测试文字" for i in range(1, 121)]
+        p = write_text(f"r03-{mode}.md", "\n".join(lines) + "\n")
+        open_doc(app, page, p, mode)
+        wait_for(lambda: Postil.active(page)["watchMode"] == "native", what="监视就绪")
+        try:
+            ev(page, "ed.setCursor(71, 3, { scroll: 'nearest', flash: false, focus: true })")
+            # A. 只在末尾追加一行
+            r0 = Postil.active(page)["reloadCount"]
+            atomic_write(p, "\n".join(lines + ["末尾追加"]) + "\n")
+            wait_for(lambda: Postil.active(page)["reloadCount"] > r0, timeout=4, what="追加后重载")
+            cur = ev(page, "ed.cursor()")
+            assert (cur["line"], cur["col"]) == (71, 3), cur
+            assert not ev(page, "ed.canUndo()"), "外部重载应清空撤销历史"
+            ev(page, "ed.view.dispatch(ed.view.state.replaceSelection('HERE'))")
+            assert ev(page, "ed.doc.line(72).text") == lines[71][:3] + "HERE" + lines[71][3:], ev(page, "ed.doc.line(72).text")
+            ev(page, "ed.undo()")
+            wait_for(lambda: not Postil.active(page)["dirty"], what="撤销回干净")
+            # B. 文首插入 10 行
+            r0 = Postil.active(page)["reloadCount"]
+            atomic_write(p, "\n".join([f"新增 {i}" for i in range(10)] + lines + ["末尾追加"]) + "\n")
+            wait_for(lambda: Postil.active(page)["reloadCount"] > r0, timeout=4, what="文首插入后重载")
+            cur = ev(page, "ed.cursor()")
+            assert (cur["line"], cur["col"]) == (81, 3), cur
+            # C. 选区：外部在别处修改后仍覆盖同一段文字
+            ev(page, "ed.view.dispatch({ selection: { anchor: ed.doc.line(61).from, head: ed.doc.line(61).to } })")
+            r0 = Postil.active(page)["reloadCount"]
+            atomic_write(p, "\n".join(["顶部再加一行"] + [f"新增 {i}" for i in range(10)] + lines + ["末尾追加"]) + "\n")
+            wait_for(lambda: Postil.active(page)["reloadCount"] > r0, timeout=4, what="再次重载")
+            sel = ev(page, "ed.view.state.sliceDoc(ed.view.state.selection.main.from, ed.view.state.selection.main.to)")
+            assert sel == lines[50], (sel, lines[50])
+        finally:
+            close_doc(page, p)
+
+    def c04():
+        # 04：冲突暂停的自动保存，在确认丢弃、载入磁盘新版后恢复
+        p = write_text("r04.md", "# 自动保存\n\n第一版。\n")
+        page.evaluate("() => window.__postil.setSettings({ editor: { autoSave: 'afterDelay', autoSaveDelay: 350 } })")
+        open_doc(app, page, p, "source")
+        wait_for(lambda: Postil.active(page)["watchMode"] == "native", what="监视就绪")
+        try:
+            type_end(page, "冲突前的输入\n")
+            atomic_write(p, "# 自动保存\n\n外部第二版。\n")
+            wait_for(lambda: ev(page, "v.autoPaused"), timeout=3, what="自动保存因冲突暂停")
+            type_end(page, "冲突期间的输入\n")
+            time.sleep(0.8)
+            assert "冲突" not in disk(p) and "外部第二版" in disk(p), disk(p)
+            reload_menu(page, "go")
+            wait_for(lambda: not Postil.active(page)["dirty"] and "外部第二版" in ev(page, "ed.text()"), timeout=4, what="载入磁盘新版")
+            type_end(page, "解决后的新输入\n")
+            wait_for(lambda: "解决后的新输入" in disk(p), timeout=1.3, what="恢复自动保存")
+        finally:
+            page.evaluate("() => window.__postil.setSettings({ editor: { autoSave: 'off', autoSaveDelay: 1000 } })")
+            close_doc(page, p)
+
+    def c12():
+        # 12：暂停时文件被删后重建，删除提示撤下，转为“有外部更新”
+        p = write_text("r12.md", "# 暂停删除\n\n原文。\n")
+        open_doc(app, page, p, "read")
+        wait_for(lambda: Postil.active(page)["watchMode"] == "native", what="监视就绪")
+        set_follow(page, False)
+        try:
+            Path(p).unlink()
+            wait_for(lambda: Postil.active(page)["externalState"] == "deleted", timeout=4, what="识别删除")
+            assert "删除" in (banner_info(page) or {}).get("msg", "")
+            Path(p).write_text("# 暂停删除\n\n重建后的新文件。\n", encoding="utf-8")
+            wait_for(lambda: follow_text(page) == "有外部更新", timeout=4, what="有外部更新")
+            time.sleep(0.15)
+            assert banner_info(page) is None, banner_info(page)
+            assert "磁盘上有更新" in menu_label(page)
+            reload_menu(page)
+            wait_for(lambda: content_has(page, "重建后的新文件"), timeout=4, what="手动重载新文件")
+        finally:
+            set_follow(page, True)
+            close_doc(page, p)
+
+    def c13():
+        # 13：暂停时撤销回干净状态，提示改为“有外部更新”，不重载
+        p = write_text("r13.md", "# 暂停撤销\n\n原文。\n")
+        open_doc(app, page, p, "source")
+        wait_for(lambda: Postil.active(page)["watchMode"] == "native", what="监视就绪")
+        set_follow(page, False)
+        try:
+            type_end(page, "临时输入\n")
+            wait_for(lambda: Postil.active(page)["dirty"], what="未保存")
+            atomic_write(p, "# 暂停撤销\n\n外部改写。\n")
+            wait_for(lambda: Postil.active(page)["externalState"] == "modified", timeout=4, what="外部已修改")
+            assert banner_info(page)
+            r0 = Postil.active(page)["reloadCount"]
+            ev(page, "ed.undo()")
+            wait_for(lambda: not Postil.active(page)["dirty"], what="撤销回干净")
+            wait_for(lambda: follow_text(page) == "有外部更新", timeout=3, what="转为有外部更新")
+            assert banner_info(page) is None, banner_info(page)
+            a = Postil.active(page)
+            assert a["externalState"] == "pending" and a["reloadCount"] == r0, a
+            assert "外部改写" not in ev(page, "ed.text()")
+            set_follow(page, True)
+            wait_for(lambda: "外部改写" in ev(page, "ed.text()"), timeout=4, what="恢复跟随后载入")
+        finally:
+            set_follow(page, True)
+            close_doc(page, p)
+
+    def c14():
+        # 14：源码模式下大 Markdown 自动重载后，字数按新版统计
+        def body(n):
+            return "\n\n".join(" ".join(["lorem"] * 100) for _ in range(n // 100)) + "\n"
+
+        p = write_text("r14.md", body(70000))
+        open_doc(app, page, p, "read")
+        wait_for(lambda: (Postil.active(page)["stats"] or {}).get("chars") == 70000, timeout=10, what="初始字数")
+        page.evaluate("() => window.__postil.setMode('source')")
+        wait_for(lambda: page.evaluate("() => window.__postil.editor()"), what="源码编辑器")
+        try:
+            r0 = Postil.active(page)["reloadCount"]
+            atomic_write(p, body(140000))
+            wait_for(lambda: Postil.active(page)["reloadCount"] > r0, timeout=8, what="源码模式重载")
+            st = Postil.active(page)["stats"]
+            assert st["chars"] == 140000 and st["minutes"] == 700, st
+            page.evaluate("() => window.__postil.setMode('read')")
+            wait_for(lambda: (Postil.active(page)["stats"] or {}).get("chars") == 140000, timeout=10, what="阅读模式字数")
+        finally:
+            close_doc(page, p)
+
+    check("01 直接手动重载时读取期间的输入", c01_direct)
+    check("01 确认丢弃后读取期间的输入", c01_confirm)
+    check("02 磁盘没变时确认丢弃", c02_unchanged)
+    check("02 文件已删时确认丢弃", c02_deleted)
+    check("03 源码模式光标与选区", lambda: c03("source"))
+    check("03 分屏模式光标与选区", lambda: c03("split"))
+    check("04 冲突后自动保存恢复", c04)
+    check("12 暂停时重建撤下删除提示", c12)
+    check("13 暂停时撤销回干净", c13)
+    check("14 源码模式字数", c14)
+    assert not bad, "\n".join(bad)
+    return "10/10 项"
+
+
+def el_top(page, js: str, arg=None):
+    """js：在 .pane-read 里找元素的表达式（可用 pane、a）；返回元素顶部相对阅读视口顶部的偏移"""
+    return page.evaluate(f"""(a) => {{
+      const pane = document.querySelector('.doc.active .pane-read');
+      const e = {js};
+      return e ? e.getBoundingClientRect().top - pane.getBoundingClientRect().top : null;
+    }}""", arg)
+
+
+def scroll_by(page, dy: float):
+    """程序滚动阅读视图，并按用户操作标记：之后图表画完时不再按旧行号重新定位"""
+    page.evaluate("(d) => { document.querySelector('.doc.active .pane-read').scrollTop += d; window.__postil.mgr.active().view.touch(); }", dy)
+
+
+HEAD_BEFORE = "[...pane.querySelectorAll('.content p')].find((x) => x.textContent.includes(a))?.previousElementSibling"
+CODE_LINE = """(() => {
+  for (const pre of pane.querySelectorAll('.code-block pre')) {
+    const i = pre.textContent.split('\\n').findIndex((l) => l.startsWith(a));
+    if (i < 0) continue;
+    const cs = getComputedStyle(pre);
+    return { getBoundingClientRect: () => ({ top: pre.getBoundingClientRect().top + (parseFloat(cs.paddingTop) || 0) + i * parseFloat(cs.lineHeight) }) };
+  }
+  return null;
+})()"""
+TABLE_ROW = "[...pane.querySelectorAll('.content tbody tr')].find((tr) => tr.cells[0].textContent.trim() === a)"
+
+
+def keep_at(page, js: str, arg, off: float, write, what: str, tol: float = 2.0):
+    """把 js 找到的元素放到距视口顶部 off 处，执行 write()（外部写入），等重载后核对它还在原位"""
+    scroll_by(page, el_top(page, js, arg) - off)
+    time.sleep(0.15)
+    before = el_top(page, js, arg)
+    r0 = Postil.active(page)["reloadCount"]
+    write()
+    wait_for(lambda: Postil.active(page)["reloadCount"] > r0, timeout=5, what=what)
+    time.sleep(0.25)
+    after = el_top(page, js, arg)
+    assert after is not None and abs(after - before) <= tol, f"{what}：{before} → {after}"
+    return before, after
+
+
+@case("V0.4.4 review 位置保持：同名标题与重复图表、源码顶行被改写、长日志与长代码块、94KB 表格中段刷新 ≤ 500ms")
+def t_anchor_edges(app: PostilF6):
+    page = main_page(app)
+    bad, check = sub_checks()
+    filler = lambda tag, n: [f"{tag}第 {i:02d} 段：撑开高度的说明文字，确保视口上下都有足够的滚动空间。" for i in range(1, n + 1)]  # noqa: E731
+
+    def c08_headings():
+        # 08：前面插入或删除同名标题时，停在原来那一章
+        def doc(extra):
+            parts = ["# 同名标题"] + filler("前文", 30)
+            for name in extra:
+                parts += ["## 重复标题", f"{name}正文：这一章独有的开头段落。"] + filler(f"{name}补充", 4)
+            parts += ["## 重复标题", "A 章正文：第一章独有的开头段落。"] + filler("A 章补充", 15)
+            parts += ["## 重复标题", "B 章正文：第二章独有的开头段落。"] + filler("后文", 30)
+            return "\n\n".join(parts) + "\n"
+
+        p = write_text("a08.md", doc([]))
+        open_doc(app, page, p, "read")
+        wait_for(lambda: Postil.active(page)["watchMode"] == "native", what="监视就绪")
+        try:
+            keep_at(page, HEAD_BEFORE, "B 章正文", -5, lambda: atomic_write(p, doc(["新插章"])), "第二个同名标题前插入同名章节")
+            keep_at(page, HEAD_BEFORE, "A 章正文", -5, lambda: atomic_write(p, doc(["新插章二", "新插章"])), "第一个同名标题前插入同名章节")
+            keep_at(page, HEAD_BEFORE, "A 章正文", -5, lambda: atomic_write(p, doc(["新插章"])), "删除前面的同名章节")
+        finally:
+            close_doc(page, p)
+
+    def c08_mermaid():
+        # 08：同一张 Mermaid 图出现两次，前面再插一张时停在原来那张
+        mm = "```mermaid\ngraph LR\n  X[同一张图] --> Y[重复出现]\n```"
+
+        def doc(n_new):
+            parts = ["# 重复图表"] + filler("前文", 30) + [mm, "插入图之后的段落。"] * n_new
+            parts += [mm, "M1 之后：第一张图后面的段落。"] + filler("中段", 15) + [mm, "M2 之后：第二张图后面的段落。"] + filler("后文", 30)
+            return "\n\n".join(parts) + "\n"
+
+        p = write_text("a08m.md", doc(0))
+        open_doc(app, page, p, "read")
+        wait_for(lambda: Postil.active(page)["watchMode"] == "native", what="监视就绪")
+        try:
+            para = "[...pane.querySelectorAll('.content p')].find((x) => x.textContent.includes(a))"
+            scroll_by(page, el_top(page, para + "?.previousElementSibling", "M2 之后") - 6)
+            wait_for(lambda: page.evaluate("() => document.querySelectorAll('.doc.active .mermaid-block svg').length >= 1"), timeout=8, what="图表画好")
+            time.sleep(1.0)
+            scroll_by(page, el_top(page, para + "?.previousElementSibling", "M2 之后") - 6)
+            time.sleep(0.5)
+            before = el_top(page, para, "M2 之后")
+            r0 = Postil.active(page)["reloadCount"]
+            atomic_write(p, doc(1))
+            wait_for(lambda: Postil.active(page)["reloadCount"] > r0, timeout=5, what="插入重复图")
+            time.sleep(1.2)
+            after = el_top(page, para, "M2 之后")
+            assert after is not None and abs(after - before) <= 4, f"{before} → {after}"
+        finally:
+            close_doc(page, p)
+
+    def c09():
+        # 09：源码顶行被改写、同时上方插入 25 行
+        lines = [f"源码第 {i:03d} 行：顶行改写测试" for i in range(1, 161)]
+        p = write_text("a09.md", "\n".join(lines) + "\n")
+        open_doc(app, page, p, "source")
+        wait_for(lambda: Postil.active(page)["watchMode"] == "native", what="监视就绪")
+        try:
+            ev(page, "ed.scrollToLine(80, { settle: false })")
+            time.sleep(0.15)
+            top0 = ev(page, "Math.floor(ed.topLine())")
+            assert abs(top0 - 80) <= 2, top0
+            new = [f"插入 {i}" for i in range(25)] + lines
+            new[25 + top0] += " 补一个词"
+            r0 = Postil.active(page)["reloadCount"]
+            atomic_write(p, "\n".join(new) + "\n")
+            wait_for(lambda: Postil.active(page)["reloadCount"] > r0, timeout=4, what="重载")
+            time.sleep(0.15)
+            top = ev(page, "Math.floor(ed.topLine())")
+            shown = ev(page, "ed.doc.line(Math.floor(ed.topLine()) + 1).text")
+            assert top == top0 + 25 and f"第 {top0 + 1:03d} 行" in shown and "补一个词" in shown, (top0, top, shown)
+        finally:
+            close_doc(page, p)
+
+    def c10_log():
+        # 10：400 行日志在可见行上方插入、末尾追加，正在读的那一行不动；缩放 150% 再测一次
+        log = [f"L{i:04d} 日志内容 {'x' * 24}" for i in range(1, 401)]
+        p = write_text("a10.log", "\n".join(log) + "\n")
+        open_doc(app, page, p, "read")
+        wait_for(lambda: Postil.active(page)["watchMode"] == "native", what="监视就绪")
+        try:
+            head = [f"H{i:03d} 新插入的日志头" for i in range(40)]
+            keep_at(page, CODE_LINE, "L0200", -2, lambda: atomic_write(p, "\n".join(head + log) + "\n"), "日志头部插入 40 行")
+            keep_at(page, CODE_LINE, "L0200", -2, lambda: atomic_write(p, "\n".join(head + log + [f"T{i}" for i in range(40)]) + "\n"), "日志末尾追加 40 行")
+            page.evaluate("() => window.__postil.mgr.active().view.setZoom(1.5)")
+            time.sleep(0.3)
+            keep_at(page, CODE_LINE, "L0200", -2, lambda: atomic_write(p, "\n".join([f"Z{i}" for i in range(40)] + head + log + [f"T{i}" for i in range(40)]) + "\n"), "缩放 150% 时头部插入")
+        finally:
+            page.evaluate("() => window.__postil.mgr.active().view.setZoom(1)")
+            close_doc(page, p)
+
+    def c10_md():
+        # 10：Markdown 里的长代码块
+        code = [f"C{i:04d} 代码行内容" for i in range(1, 301)]
+
+        def doc(head):
+            return "\n\n".join(["# 长代码块"] + filler("前文", 6) + ["```text\n" + "\n".join(head + code) + "\n```"] + filler("后文", 10)) + "\n"
+
+        p = write_text("a10.md", doc([]))
+        open_doc(app, page, p, "read")
+        wait_for(lambda: Postil.active(page)["watchMode"] == "native", what="监视就绪")
+        try:
+            keep_at(page, CODE_LINE, "C0150", -2, lambda: atomic_write(p, doc([f"N{i:03d} 新插入的代码" for i in range(40)])), "代码块头部插入 40 行")
+        finally:
+            close_doc(page, p)
+
+    def c11():
+        # 11：约 94KB、3,400 行的表格，在文首和中段各刷新三次，端到端 ≤ 500ms，原行位置不变
+        def doc(k):
+            rows = [f"| {i:04d} | a{i % 7} | b |c|d|e|f|g|" for i in range(1, 3400)]
+            rows.append(f"| 3400 | a0 | b |c|d|e|f|备注第{k}版|")
+            return "# 大表格\n\n| 编号 | A | B |C|D|E|F|备注|\n|---|---|---|---|---|---|---|---|\n" + "\n".join(rows) + "\n"
+
+        p = write_text("a11.md", doc(0))
+        METRICS["11 表格字节数"] = Path(p).stat().st_size
+        open_doc(app, page, p, "read")
+        wait_for(lambda: Postil.active(page)["watchMode"] == "native", what="监视就绪")
+        # 页内耗时：只算 applyExternalDoc（捕获锚点、增量渲染、恢复位置），不含防抖和读取
+        page.evaluate("""() => { const v = window.__postil.mgr.active().view; window.__applyMs = [];
+          const o = v.applyExternalDoc.bind(v);
+          v.applyExternalDoc = (d) => { const t = performance.now(); const r = o(d); window.__applyMs.push(Math.round(performance.now() - t)); return r; }; }""")
+        METRICS["11 诊断"] = page.evaluate("""() => ({ docs: document.querySelectorAll('.doc').length, nodes: document.getElementsByTagName('*').length,
+          heapMB: performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1048576) : null, tabs: window.__postil.mgr.tabs.length })""")
+        # 固定计算量的基准：耗时变长说明是机器整体变慢（降频、别的进程），不是 Postil 自己
+        bench = lambda: page.evaluate("""() => { const t = performance.now(); let s = 0;
+          for (let i = 0; i < 2e5; i++) s += JSON.stringify({ i, v: 'x' + i }).length; return Math.round(performance.now() - t); }""")  # noqa: E731
+        bench0 = bench()
+        try:
+            def run(k):
+                r0 = Postil.active(page)["reloadCount"]
+                t0 = time.perf_counter()
+                atomic_write(p, doc(k))
+                wait_for(lambda: page.evaluate("() => window.__postil.mgr.active().view.reloadCount") > r0, timeout=5, interval=0.01, what=f"第 {k} 次刷新")
+                ms = round((time.perf_counter() - t0) * 1000)
+                time.sleep(0.4)
+                return ms
+
+            top = [run(k) for k in (1, 2, 3)]
+            scroll_by(page, el_top(page, TABLE_ROW, "2400") + 2)
+            time.sleep(0.3)
+            before = el_top(page, TABLE_ROW, "2400")
+            mid = []
+            for k in (4, 5, 6):
+                mid.append(run(k))
+                after = el_top(page, TABLE_ROW, "2400")
+                assert after is not None and abs(after - before) <= 2, f"第 {k} 次刷新后原行位置 {before} → {after}"
+            METRICS["11 表格刷新（ms）文首"] = top
+            METRICS["11 表格刷新（ms）中段"] = mid
+            METRICS["11 页内 applyExternalDoc（ms）"] = page.evaluate("() => window.__applyMs")
+            METRICS["11 基准计算（ms，前/后）"] = [bench0, bench()]
+            # 机器降频时（基准计算明显变长）可能超过 500ms：只有它失败时先重跑，再和上一版便携包交替对照
+            assert max(top + mid) <= 500, f"文首 {top}，中段 {mid}；页内 {METRICS['11 页内 applyExternalDoc（ms）']}，基准计算 {METRICS['11 基准计算（ms，前/后）']}"
+        finally:
+            close_doc(page, p)
+
+    check("08 同名标题", c08_headings)
+    check("08 重复 Mermaid 图", c08_mermaid)
+    check("09 源码顶行被改写", c09)
+    check("10 长日志", c10_log)
+    check("10 Markdown 长代码块", c10_md)
+    check("11 94KB 表格", c11)
+    assert not bad, "\n".join(bad)
+    return f"6/6 项；表格刷新 文首 {METRICS.get('11 表格刷新（ms）文首')} 中段 {METRICS.get('11 表格刷新（ms）中段')} ms"
+
+
+@case("V0.4.4 review 监视边界：父目录被换掉后继续跟随、关闭独占窗口后停止轮询")
+def t_watch_edges(app: PostilF6):
+    page = main_page(app)
+    bad, check = sub_checks()
+
+    def c05():
+        # 05：父目录改名后在原路径重建同名目录和文档，显示重建后的正文，也能接收再下一次写入
+        base = WORK / "swap"
+        sub = base / "sub"
+        shutil.rmtree(base, ignore_errors=True)
+        p = write_text("换目录.md", "# 父目录替换\n\n第一版。\n", folder=sub)
+        open_doc(app, page, p, "read")
+        wait_for(lambda: Postil.active(page)["watchMode"] == "native", what="监视就绪")
+        try:
+            r0 = Postil.active(page)["reloadCount"]
+            os.rename(sub, base / "sub-old")
+            wait_for(lambda: Postil.active(page)["externalState"] == "deleted", timeout=4, what="父目录改名后识别为删除")
+            sub.mkdir()
+            t0 = time.perf_counter()
+            Path(p).write_text("# 父目录替换\n\n重建后的第二版。\n", encoding="utf-8")
+            wait_for(lambda: content_has(page, "重建后的第二版"), timeout=1.75, interval=0.02, what="重建后显示新正文")
+            METRICS["05 重建到显示（ms）"] = round((time.perf_counter() - t0) * 1000)
+            assert Postil.active(page)["reloadCount"] > r0
+            wait_for(lambda: follow_text(page) == "跟随中", timeout=3, what="恢复跟随中")
+            t1 = time.perf_counter()
+            atomic_write(p, "# 父目录替换\n\n再下一次写入的第三版。\n")
+            wait_for(lambda: content_has(page, "第三版"), timeout=2, interval=0.02, what="再次写入")
+            ms = round((time.perf_counter() - t1) * 1000)
+            METRICS["05 重建后再写入（ms）"] = ms
+            assert ms <= 500, ms
+        finally:
+            close_doc(page, p)
+
+    def c07():
+        # 07：关闭独占某份轮询文档的窗口后，后端不再监视它；另一窗口也打开着时保留
+        local = write_text("w07-local.md", "# 本地\n\n主窗口的文档。\n")
+        share = write_text("w07-share.md", "# 共享\n\n轮询目录里的文档。\n", folder=POLL_DIR)
+        open_doc(app, page, local, "read")
+
+        def second_window():
+            app.send("--new-window", share)
+            p2 = next(pg for lb, pg in app.windows(2).items() if lb != MAIN["label"])
+            Postil.wait_loaded(p2, "w07-share.md")
+            wait_for(lambda: watch_mode_of(app, page, "w07-share.md") == "poll", timeout=4, what="第二个窗口的文档进入轮询")
+            return p2
+
+        try:
+            p2 = second_window()
+            close_later(p2)
+            app.windows(1)
+            wait_for(lambda: watch_mode_of(app, page, "w07-share.md") is None and app.debug_state(page)["polled"] == 0, timeout=2.2, what="关窗后停止轮询")
+            # 主窗口也打开着这份文档：关掉第二个窗口后仍在轮询，主窗口照常跟随
+            open_doc(app, page, share, "read")
+            p2 = second_window()
+            close_later(p2)
+            app.windows(1)
+            time.sleep(1.0)
+            assert watch_mode_of(app, page, "w07-share.md") == "poll"
+            atomic_write(share, "# 共享\n\n关窗后主窗口仍跟随。\n")
+            wait_for(lambda: content_has(page, "关窗后主窗口仍跟随"), timeout=4, what="主窗口仍跟随")
+        finally:
+            close_doc(page, share)
+            close_doc(page, local)
+
+    check("05 父目录被换掉", c05)
+    check("07 关闭独占窗口", c07)
+    assert not bad, "\n".join(bad)
+    return f"2/2 项；重建到显示 {METRICS.get('05 重建到显示（ms）')} ms"
+
+
+def prepare_restart(app: PostilF6):
+    """第二阶段准备：打开一份文档并写进会话，退出应用后把它的父目录改名（问题 15 的复现步骤）"""
+    page = main_page(app)
+    sub = WORK / "restore" / "sub"
+    shutil.rmtree(sub.parent, ignore_errors=True)
+    p = write_text("恢复.md", "# 会话恢复\n\n退出前的正文。\n", folder=sub)
+    open_doc(app, page, p, "read")
+    wait_for(lambda: Postil.active(page)["watchMode"] == "native", what="监视就绪")
+    wait_for(lambda: any((t.get("path") or "").endswith("恢复.md") for w in (app.read_json("session.json") or {}).get("windows", []) for t in w.get("tabs", [])),
+             timeout=5, what="写进会话")
+    app.kill()
+    os.rename(sub, sub.parent / "sub-old")
+    return p
+
+
+@case("V0.4.4 review 重启后（默认 1500ms 轮询）：目录恢复后监视方式三处一致、保留修改时间的替换 6 秒内显示")
+def t_restart_edges(app: PostilF6):
+    bad, check = sub_checks()
+    p = prepare_restart(app)
+    app.fast_poll = False
+    app.launch()
+    page = next(iter(app.windows(1, timeout=20).values()))
+    MAIN["label"] = page.evaluate("() => window.__postil.label")
+    wait_for(lambda: (Postil.active(page) or {}).get("path", "").endswith("恢复.md"), timeout=10, what="会话恢复")
+
+    def c15():
+        # 15：从会话恢复时目录不在 → 轮询；在原路径重建目录和文件后，前端、后端、菜单都是系统监视
+        wait_for(lambda: Postil.active(page)["watchMode"] == "poll", timeout=5, what="目录不在时轮询")
+        Path(p).parent.mkdir(parents=True)
+        Path(p).write_text("# 会话恢复\n\n目录回来了。\n", encoding="utf-8")
+        wait_for(lambda: content_has(page, "目录回来了"), timeout=4, what="重建后载入正文")
+        wait_for(lambda: Postil.active(page)["watchMode"] == "native", timeout=2.5, what="前端显示系统监视")
+        assert watch_mode_of(app, page, "恢复.md") == "native"
+        assert follow_text(page) == "跟随中", follow_text(page)
+        assert "父目录监视" in menu_label(page)
+
+    def c06():
+        # 06：默认 1500ms 轮询，大小和修改时间都不变的替换 6 秒内显示
+        share = write_text("同步替换.md", "# 同步替换\n\n内容 AAA\n", folder=POLL_DIR)
+        old = time.time_ns() - 60 * 10**9
+        os.utime(share, ns=(old, old))
+        open_doc(app, page, share, "read")
+        wait_for(lambda: Postil.active(page)["watchMode"] == "poll", timeout=4, what="进入轮询")
+        try:
+            time.sleep(2.0)
+            tmp = Path(share).with_name(".同步替换.md.sync")
+            # write_bytes：Windows 上 write_text 会把 \n 写成 \r\n，大小就变了
+            tmp.write_bytes("# 同步替换\n\n内容 BBB\n".encode("utf-8"))
+            os.utime(tmp, ns=(old, old))
+            assert os.stat(tmp).st_size == os.stat(share).st_size and os.stat(tmp).st_mtime_ns == os.stat(share).st_mtime_ns
+            t0 = time.perf_counter()
+            os.replace(tmp, share)
+            wait_for(lambda: content_has(page, "内容 BBB"), timeout=6, interval=0.05, what="元数据不变的替换")
+            METRICS["06 保留修改时间的替换到显示（ms，默认 1500ms 轮询）"] = round((time.perf_counter() - t0) * 1000)
+        finally:
+            close_doc(page, share)
+
+    check("15 目录恢复后的监视方式", c15)
+    check("06 保留修改时间的替换", c06)
+    close_doc(page, p)
+    assert not bad, "\n".join(bad)
+    return f"2/2 项；替换到显示 {METRICS.get('06 保留修改时间的替换到显示（ms，默认 1500ms 轮询）')} ms"
+
+
 @case("全程无前端错误")
 def t_no_errors(app: PostilF6):
     log = app.log_text()
@@ -737,6 +1396,11 @@ def main():
             t_self_save_and_multiwindow,
             t_network_poll_fallback,
             t_integrations_on_reload,
+            t_reload_edges,
+            t_anchor_edges,
+            t_watch_edges,
+            # 第二阶段：退出后改名父目录、按发布版默认的轮询间隔重新启动
+            t_restart_edges,
             t_no_errors,
         ):
             fn(app)
