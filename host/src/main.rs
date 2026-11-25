@@ -89,9 +89,10 @@ fn run_review(path: &str, format: cli::ReviewFormat) -> i32 {
     };
     match format {
         cli::ReviewFormat::Prompt => {
-            // 先把审阅文件里 AI 已经处理的同步过来，提示词里只留还没处理的
+            // 先把审阅文件里 AI 已经处理的同步过来，提示词里只留还没处理的。
+            // 同步不了就不输出：调用方据退出码停下，不会把处理过的再交办一次
             if let Err(e) = review::sync(doc) {
-                platform::print(&format!("同步审阅文件失败：{e}\n"), true);
+                return fail(format!("同步审阅文件失败：{e}。为免交办已经处理过的批注，没有输出提示词"));
             }
             let tpl = settings::prompt_template(&settings::load(&paths::Paths::resolve().settings_file()));
             match review::prompt(doc, &none, &tpl) {
@@ -118,7 +119,10 @@ fn run_review(path: &str, format: cli::ReviewFormat) -> i32 {
                 platform::print("没有待处理的批注，没有生成审阅文件。\n", true);
                 0
             }
-            Ok(w) => fail(format!("{} 已经存在，而且不是 Postil 生成的审阅文件，没有覆盖。", w.path)),
+            Ok(w) => fail(format!(
+                "{} 已经存在，但不是这个版本的 Postil 能更新的审阅文件（不是 Postil 生成的、属于别的文档，或由更新版本生成），没有覆盖。",
+                w.path
+            )),
             Err(e) => fail(e),
         },
     }

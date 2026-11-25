@@ -245,6 +245,11 @@ pub(crate) fn apply_locked(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
     }
     let list: Vec<Map<String, Value>> = list.into_iter().map(normalize).collect();
     let ch = changes(&before, &list, &deleted);
+    // 重新打开要先写回审阅文件：写不进去时那一条仍是 [x]，下次同步会把它再标为已解决。这时整次失败、批注不动
+    let reopen_first = !ch.reopened.is_empty();
+    if reopen_first {
+        crate::review::mirror(doc, &ch).map_err(|e| format!("{e}。审阅文件里这条还勾着，为免下次同步又被标为已解决，这次没有重新打开"))?;
+    }
     if list.is_empty() {
         if old.is_some() {
             match fs::remove_file(&path) {
@@ -253,7 +258,9 @@ pub(crate) fn apply_locked(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
                 Err(e) => return Err(format!("删除批注文件失败：{}", io_msg(&e))),
             }
         }
-        follow_review(doc, &ch);
+        if !reopen_first {
+            follow_review(doc, &ch);
+        }
         return Ok(Snapshot { comments: vec![], hash: NO_FILE.into(), readonly: false, missing, deleted });
     }
     top.insert("schema".into(), json!(SCHEMA));
@@ -270,7 +277,9 @@ pub(crate) fn apply_locked(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
     if old.as_deref() != Some(bytes.as_slice()) {
         write_atomic(&path, &bytes).map_err(|e| format!("写批注文件失败：{}", io_msg(&e)))?;
     }
-    follow_review(doc, &ch);
+    if !reopen_first {
+        follow_review(doc, &ch);
+    }
     Ok(Snapshot {
         hash: crate::docs::hash_bytes(&bytes),
         comments: list.into_iter().map(Value::Object).collect(),
@@ -333,8 +342,9 @@ pub fn copy(from: &Path, to: &Path) -> Result<usize, String> {
     Ok(count)
 }
 
-/// 批注解决、重新打开、删除之后，审阅文件里对应条目的勾选和“已删除”标记跟着改（PRD §8.3 的双向同步）。
-/// 失败只记日志：批注已经写好了，审阅文件只是它的一份副本
+/// 批注解决、删除、撤销删除之后，审阅文件里对应条目的勾选和“已删除”标记跟着改（PRD §8.3 的双向同步）。
+/// 失败只记日志：批注已经写好了，审阅文件只是它的一份副本，对不上也不会被同步改错。
+/// 重新打开不走这里（apply_locked 里先写审阅文件，写不进去整次失败）
 fn follow_review(doc: &Path, ch: &Changes) {
     if ch.is_empty() {
         return;

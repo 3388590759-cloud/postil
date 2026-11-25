@@ -25,6 +25,17 @@ pub fn defaults() -> Value {
 /// 提示词模板最多这么多字
 pub const TEMPLATE_MAX: usize = 20_000;
 
+/// 修改设置前检查：超长的提示词模板直接拒绝（不写盘），不能像读文件时那样静默改回默认值
+pub fn check_patch(patch: &Value) -> Result<(), String> {
+    if let Some(t) = patch.get("comments").and_then(|c| c.get("promptTemplate")).and_then(Value::as_str) {
+        let n = t.chars().count();
+        if n > TEMPLATE_MAX {
+            return Err(format!("提示词模板最多 {TEMPLATE_MAX} 字，现在是 {n} 字，没有保存"));
+        }
+    }
+    Ok(())
+}
+
 /// 把 patch 深度合并进 dst（对象逐键合并，其他值整体替换）
 pub fn merge(dst: &mut Value, patch: &Value) {
     match (dst, patch) {
@@ -118,5 +129,10 @@ mod tests {
         let mut c = json!({ "comments": { "promptTemplate": 5 } });
         sanitize(&mut c);
         assert_eq!(prompt_template(&c), "");
+        // 从界面修改：20,000 字（按字符算）可以保存，多一个字拒绝
+        assert!(check_patch(&json!({ "comments": { "promptTemplate": "模".repeat(TEMPLATE_MAX) } })).is_ok());
+        let e = check_patch(&json!({ "comments": { "promptTemplate": "模".repeat(TEMPLATE_MAX + 1) } })).unwrap_err();
+        assert!(e.contains("最多 20000 字") && e.contains("没有保存"), "{e}");
+        assert!(check_patch(&json!({ "editor": { "wordWrap": false } })).is_ok());
     }
 }

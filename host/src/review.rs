@@ -8,7 +8,7 @@
 //!   作者记为“AI”。反过来，在 Postil 里解决、重新打开、删除批注时，只改审阅文件里对应条目那一行的勾选和
 //!   “已删除”标记，AI 写的其他内容不动。读写审阅文件都在 `.postil/.lock` 锁内，和批注文件的写入排队。
 use crate::comments::{self, Changes, Op};
-use crate::util::{fnv64, now_iso, path_key, write_atomic};
+use crate::util::{fnv64, now_iso, now_iso_ms, path_key, write_atomic};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -55,15 +55,21 @@ fn same_name(a: &str, b: &str) -> bool {
     path_key(a) == path_key(b)
 }
 
-fn read_text(p: &Path) -> Result<Option<String>, String> {
+fn read_raw(p: &Path) -> Result<Option<Vec<u8>>, String> {
     match crate::docs::read_retry(p) {
-        Ok(b) => {
-            let b = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b);
-            Ok(Some(String::from_utf8_lossy(b).into_owned()))
-        }
+        Ok(b) => Ok(Some(b)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("读取审阅文件失败：{e}")),
     }
+}
+
+fn decode(b: &[u8]) -> String {
+    let b = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b);
+    String::from_utf8_lossy(b).into_owned()
+}
+
+fn read_text(p: &Path) -> Result<Option<String>, String> {
+    Ok(read_raw(p)?.map(|b| decode(&b)))
 }
 
 // ---------------------------------------------------------------------------
@@ -115,6 +121,8 @@ struct Item {
     thread: Vec<Reply>,
     lost: bool,
     changed: bool,
+    /// 页面只定位到所在的块或标题（原文变了、没给现在的原文）：quote 是批注时的原文
+    quote_stale: bool,
     /// 在批注文件里的顺序
     order: usize,
 }
@@ -150,7 +158,8 @@ fn target_of(c: &Map<String, Value>) -> Option<String> {
     (s_of(c, "scope") == "block").then(|| "整块".to_string())
 }
 
-/// 没有页面给的位置时：按锚点在源码里找。原文找得到就用找到的行（离原行号最近的一处），找不到用记下的行号
+/// 没有页面给的位置时：按锚点在源码里找（text 已经把 CRLF 换成 LF）。原文找得到就用找到的行（离原行号最近的一处），
+/// 标题按找到的行重新取；找不到就标明 lost，行号和标题用批注时记下的
 fn fallback(text: &str, c: &Map<String, Value>) -> Loc {
     let an = c.get("anchor").and_then(Value::as_object);
     let num = |k: &str| an.and_then(|a| a.get(k)).and_then(Value::as_u64).map(|x| x as u32);
@@ -159,17 +168,22 @@ fn fallback(text: &str, c: &Map<String, Value>) -> Loc {
     let elem = an.and_then(|a| a.get("element")).and_then(Value::as_object);
     if s_of(c, "scope") == "range" {
         if let Some(q) = quote {
-            let text = text.replace("\r\n", "\n");
-            if let Some((a, b)) = find_near(&text, &q, loc.line) {
-                loc.line = Some(a);
-                loc.end_line = Some(b);
-            } else if let Some(first) = q.lines().map(str::trim).find(|l| l.chars().count() >= 4) {
+            let hit = find_near(text, &q, loc.line).or_else(|| {
                 // 阅读视图里的文字和源码不完全一样（去掉了标记、段落之间少了空行）：用第一行找
-                if let Some((a, _)) = find_near(&text, first, loc.line) {
-                    let span = loc.end_line.zip(loc.line).map(|(e, s)| e.saturating_sub(s)).unwrap_or(0);
+                let first = q.lines().map(str::trim).find(|l| l.chars().count() >= 4)?;
+                let (a, _) = find_near(text, first, loc.line)?;
+                let span = loc.end_line.zip(loc.line).map(|(e, s)| e.saturating_sub(s)).unwrap_or(0);
+                Some((a, a + span))
+            });
+            match hit {
+                Some((a, b)) => {
                     loc.line = Some(a);
-                    loc.end_line = Some(a + span);
+                    loc.end_line = Some(b);
+                    // 标题按现在的位置重新取；上面没有标题就是空的，不沿用批注时的
+                    loc.heading = Some(heading_at(text, a).unwrap_or_default());
                 }
+                // 磁盘上的文本里找不到：标明行号和标题是批注时的
+                None => loc.lost = true,
             }
         }
     } else if let Some(e) = elem.filter(|e| s_of(e, "type") == "table-cell") {
@@ -184,28 +198,54 @@ fn fallback(text: &str, c: &Map<String, Value>) -> Loc {
     loc
 }
 
-/// 在 text 里找 needle，取离 near 行最近的一处；返回起止行（从 1 开始）
+/// 在 text 里找 needle，取离 near 行最近的一处（一样近时取前面的）；返回起止行（从 1 开始）。
+/// 行号只数上一处到这一处之间的换行，越过 near 之后不再变近就停：重复很多次的文字也是线性的
 fn find_near(text: &str, needle: &str, near: Option<u32>) -> Option<(u32, u32)> {
     if needle.is_empty() {
         return None;
     }
     let near = near.unwrap_or(1) as i64;
-    let mut best: Option<(i64, u32, u32)> = None;
-    let mut from = 0;
-    while let Some(i) = text[from..].find(needle) {
-        let at = from + i;
-        let a = text[..at].matches('\n').count() as u32 + 1;
-        let b = a + needle.matches('\n').count() as u32;
-        let d = (a as i64 - near).abs();
-        if best.is_none_or(|(bd, _, _)| d < bd) {
-            best = Some((d, a, b));
-        }
-        from = at + needle.len().max(1);
-        if from >= text.len() {
+    let extra = needle.matches('\n').count() as u32;
+    let mut best: Option<(i64, u32)> = None;
+    let (mut line, mut counted) = (1u32, 0usize);
+    for (at, _) in text.match_indices(needle) {
+        line += text[counted..at].matches('\n').count() as u32;
+        counted = at;
+        let d = (line as i64 - near).abs();
+        if best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, line));
+        } else if line as i64 > near {
             break;
         }
     }
-    best.map(|(_, a, b)| (a, b))
+    best.map(|(_, a)| (a, a + extra))
+}
+
+/// 源码第 line 行（从 1 开始）所属的标题：这一行及以上最近的 `#` 标题（跳过代码块里的）
+fn heading_at(text: &str, line: u32) -> Option<String> {
+    let mut fence: Option<&str> = None;
+    let mut last = None;
+    for l in text.lines().take(line as usize) {
+        let t = l.trim_start();
+        if let Some(f) = fence {
+            if t.starts_with(f) {
+                fence = None;
+            }
+            continue;
+        }
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fence = Some(&t[..3]);
+            continue;
+        }
+        if is_heading(l) {
+            let h = l.trim_end_matches('\r').trim_start_matches('#').trim();
+            // 结尾的 ## 是可选的闭合标记（前面要有空格；`C#` 里的 # 不是）
+            let closed = h.trim_end_matches('#');
+            let h = if closed.is_empty() || closed.ends_with([' ', '\t']) { closed.trim_end() } else { h };
+            last = Some(h.to_string());
+        }
+    }
+    last
 }
 
 /// 待处理的批注 → 条目（已解决的不交给 AI）
@@ -247,16 +287,23 @@ fn build(doc: &Path, list: &[Value], locs: &HashMap<String, Loc>) -> Vec<Item> {
             let loc = match locs.get(&it.id) {
                 Some(l) => l.clone(),
                 None => {
-                    let t = text.get_or_insert_with(|| crate::docs::read_doc(&doc.to_string_lossy(), None).ok().map(|d| d.text));
+                    let t = text.get_or_insert_with(|| crate::docs::read_doc(&doc.to_string_lossy(), None).ok().map(|d| d.text.replace("\r\n", "\n")));
                     t.as_deref().map(|t| fallback(t, c)).unwrap_or_default()
                 }
             };
             let num = |k: &str| an.and_then(|a| a.get(k)).and_then(Value::as_u64).map(|x| x as u32);
             it.line = loc.line.or(num("line"));
             it.end_line = loc.end_line.or(num("endLine")).filter(|e| it.line.is_none_or(|l| *e >= l));
-            it.heading = nonempty(loc.heading).or_else(|| an.and_then(|a| opt_s(a.get("heading"))));
+            // Some("")：现在不在任何标题下（命令行按原文重新定位过），不能退回批注时的标题；None：不知道，用批注时的
+            it.heading = match loc.heading {
+                Some(h) => nonempty(Some(h)),
+                None => an.and_then(|a| opt_s(a.get("heading"))),
+            };
             it.target = nonempty(loc.target).or_else(|| target_of(c));
-            it.quote = nonempty(loc.quote).unwrap_or(original);
+            let cur = nonempty(loc.quote);
+            // 页面只定位到所在的块或标题（changed 但没给现在的原文）：引用的是批注时的原文
+            it.quote_stale = cur.is_none() && loc.changed && !loc.lost;
+            it.quote = cur.unwrap_or(original);
             it.lost = loc.lost;
             it.changed = loc.changed && !loc.lost;
         }
@@ -354,13 +401,16 @@ fn where_label(it: &Item) -> String {
 }
 
 fn note_of(it: &Item) -> String {
+    let mut v: Vec<String> = Vec::new();
     if it.lost {
-        "原文已经找不到了（可能已被改写或删除），行号是批注时的位置".into()
+        v.push("原文已经找不到了（可能已被改写或删除），行号和标题是批注时的位置".into());
+    } else if it.changed && it.quote_stale && !it.original.is_empty() {
+        v.push("原文已变化，现在只能定位到所在的段落或标题；上面引用的是批注时的原文，可能已经改写、删除或处理过".into());
     } else if it.changed && !it.original.is_empty() && it.original != it.quote {
-        format!("原文已变化，可能已经处理过；批注时的原文是「{}」", it.original)
-    } else {
-        String::new()
+        v.push(format!("原文已变化，可能已经处理过；批注时的原文是「{}」", it.original));
     }
+    v.extend(blank_desc(it));
+    v.join("；")
 }
 
 fn thread_text(t: &[Reply]) -> String {
@@ -373,8 +423,22 @@ fn thread_text(t: &[Reply]) -> String {
         .join("\n")
 }
 
+/// 删除：新文字是空串。只有空白（一个空格、换行）也是要写进去的文字，不是删除
 fn deletion(it: &Item) -> bool {
-    it.replace.as_deref().is_some_and(|r| r.trim().is_empty())
+    it.replace.as_deref().is_some_and(str::is_empty)
+}
+
+/// 新文字只有空白时说清楚是什么：「 」一眼看不出是一个空格
+fn blank_desc(it: &Item) -> Option<String> {
+    let r = it.replace.as_deref().filter(|r| !r.is_empty() && r.trim().is_empty())?;
+    let (sp, nl) = (r.matches(' ').count(), r.matches('\n').count());
+    let other = r.chars().filter(|c| !matches!(c, ' ' | '\n' | '\r')).count();
+    let parts: Vec<String> = [(sp, "空格"), (nl, "换行"), (other, "其他空白字符")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, w)| format!("{n} 个{w}"))
+        .collect();
+    Some(format!("新文字是 {}，请原样替换，不是删除", parts.join("、")))
 }
 
 // ---------------------------------------------------------------------------
@@ -986,7 +1050,7 @@ pub struct Entry {
 
 #[derive(Debug, Clone, Default)]
 pub struct Parsed {
-    /// 是 Postil 生成的审阅文件（front matter 里有 postil-review）
+    /// 是这个版本能读写的 Postil 审阅文件（front matter 的 postil-review 是 1）
     pub ours: bool,
     pub file: Option<String>,
     pub generated: Option<String>,
@@ -1014,7 +1078,8 @@ fn entry_head(line: &str) -> Option<(bool, &str, bool)> {
     let t = t.strip_prefix("**")?;
     let end = t.find("**")?;
     let id = &t[..end];
-    if id.is_empty() || id.len() > 128 || id.chars().any(char::is_whitespace) {
+    // ID 可以带空格（批注格式允许，如 `issue 42`，和批注文件的校验一致）；控制字符不算
+    if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
         return None;
     }
     Some((checked, id, struck || l.contains(DELETED)))
@@ -1026,14 +1091,21 @@ fn is_heading(line: &str) -> bool {
     (1..=6).contains(&n) && t[n..].starts_with([' ', '\t'])
 }
 
-/// 一行里 `处理说明：` 后面的位置（允许 `**处理说明**：`、半角冒号）
+/// 一行里 `处理说明：` 后面的位置（允许 `**处理说明**：`、半角冒号）。
+/// 「」里的不算：那是生成时写进去的原文或新文字（如 `把「x」改为「处理说明：待复核」`、注意事项里批注时的原文）
 fn note_at(line: &str) -> Option<usize> {
-    let i = line.find(NOTE_LABEL)?;
-    let rest = &line[i + NOTE_LABEL.len()..];
-    let rest = rest.trim_start_matches(['*', '_']).trim_start();
-    let after = rest.strip_prefix('：').or_else(|| rest.strip_prefix(':'))?;
-    let after = after.trim_start_matches(['*', '_']);
-    Some(line.len() - after.len())
+    for (i, _) in line.match_indices(NOTE_LABEL) {
+        let before = &line[..i];
+        if before.matches('「').count() > before.matches('」').count() {
+            continue;
+        }
+        let rest = line[i + NOTE_LABEL.len()..].trim_start_matches(['*', '_']).trim_start();
+        if let Some(after) = rest.strip_prefix('：').or_else(|| rest.strip_prefix(':')) {
+            let after = after.trim_start_matches(['*', '_']);
+            return Some(line.len() - after.len());
+        }
+    }
+    None
 }
 
 /// 处理说明写成多行时，到哪一行为止：空行、引用、生成时写的“注意：”等标签、下一处处理说明；
@@ -1070,7 +1142,8 @@ pub fn parse(text: &str) -> Parsed {
                 let v = v.trim();
                 let v = if v.starts_with('"') { serde_json::from_str::<String>(v).unwrap_or_else(|_| v.trim_matches('"').to_string()) } else { v.trim_matches('\'').to_string() };
                 match k.trim() {
-                    "postil-review" => p.ours = true,
+                    // 只认这个版本的格式：更新版本、写错的值都不算（不同步、不写回、不覆盖）
+                    "postil-review" => p.ours = v.parse::<u32>() == Ok(FORMAT),
                     "file" => p.file = Some(v),
                     "generated" => p.generated = Some(v),
                     _ => {}
@@ -1095,7 +1168,8 @@ pub fn parse(text: &str) -> Parsed {
         let mut notes = Vec::new();
         let mut k = h;
         while k < end {
-            if let Some(at) = note_at(lines[k]) {
+            // 引用行（`> `）是生成时写的原文，不是处理说明的开头
+            if let Some(at) = note_at(lines[k]).filter(|_| !lines[k].trim_start().starts_with('>')) {
                 let mut part = vec![&lines[k][at..]];
                 let list_ok = lines[k][at..].trim().is_empty();
                 let mut j = k + 1;
@@ -1128,15 +1202,27 @@ fn note_id(generated: &str, id: &str) -> String {
     s
 }
 
-/// 处理说明其实是批注原文里本来就有的一行（人写的意见里恰好有“处理说明：”）
+/// 处理说明其实是生成审阅文件时就写进去的一行：意见和之前的讨论（线程里每一条）、修改建议的新文字、原文、标题、元素文字
 fn from_human(c: &Map<String, Value>, note: &str) -> bool {
     let first = note.lines().next().unwrap_or("").trim();
-    let mut texts: Vec<String> = Vec::new();
-    if let Some(m) = c.get("thread").and_then(Value::as_array).and_then(|t| t.first()) {
-        texts.push(m.get("body").and_then(Value::as_str).unwrap_or("").to_string());
-    }
-    texts.push(c.get("suggestion").and_then(|s| s.get("replace")).and_then(Value::as_str).unwrap_or("").to_string());
-    texts.push(c.get("anchor").and_then(|a| a.get("quote")).and_then(Value::as_str).unwrap_or("").to_string());
+    let an = c.get("anchor");
+    let mut texts: Vec<&str> = c
+        .get("thread")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.get("body").and_then(Value::as_str))
+        .collect();
+    texts.extend(
+        [
+            c.get("suggestion").and_then(|s| s.get("replace")).and_then(Value::as_str),
+            an.and_then(|a| a.get("quote")).and_then(Value::as_str),
+            an.and_then(|a| a.get("heading")).and_then(Value::as_str),
+            an.and_then(|a| a.get("element")).and_then(|e| e.get("text")).and_then(Value::as_str),
+        ]
+        .into_iter()
+        .flatten(),
+    );
     texts.iter().flat_map(|t| t.lines()).any(|l| note_at(l).is_some_and(|at| l[at..].trim() == first))
 }
 
@@ -1195,8 +1281,9 @@ pub struct Synced {
     pub replied: usize,
 }
 
+/// 是这份文档的、这个版本能读写的审阅文件：postil-review 为 1，而且 file 写的就是这份文档
 fn ours_for(p: &Parsed, doc: &Path) -> bool {
-    p.ours && p.file.as_deref().is_none_or(|f| same_name(f, &doc_name(doc)))
+    p.ours && p.file.as_deref().is_some_and(|f| same_name(f, &doc_name(doc)))
 }
 
 /// 把审阅文件里 AI 的进度同步到批注（审阅文件变化后、打开文档时调用）。没有要做的就不加锁、不写
@@ -1223,15 +1310,19 @@ pub fn sync(doc: &Path) -> Result<Option<Synced>, String> {
 /// 锁内：重新读审阅文件和批注（别人可能刚改过），再执行
 fn sync_locked(doc: &Path, rp: &Path) -> Result<Option<Synced>, String> {
     let Some(text) = read_text(rp)? else { return Ok(None) };
-    let p = parse(&text);
-    if !ours_for(&p, doc) {
+    sync_parsed(doc, rp, &parse(&text))
+}
+
+/// 锁内：按已经读好的审阅文件同步（批注重新读）
+fn sync_parsed(doc: &Path, rp: &Path, p: &Parsed) -> Result<Option<Synced>, String> {
+    if !ours_for(p, doc) {
         return Ok(None);
     }
     let snap = comments::load(doc)?;
     if snap.readonly {
         return Ok(None);
     }
-    let (ops, resolved, replied) = plan(&p, &snap.comments, &now_iso());
+    let (ops, resolved, replied) = plan(p, &snap.comments, &now_iso());
     if ops.is_empty() {
         return Ok(None);
     }
@@ -1327,7 +1418,7 @@ pub(crate) fn mirror(doc: &Path, ch: &Changes) -> Result<bool, String> {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Written {
-    /// written 已生成 · empty 没有待处理的批注 · foreign 同名文件不是 Postil 生成的（没有覆盖）
+    /// written 已生成 · empty 没有待处理的批注 · foreign 同名文件不是这个版本能更新的审阅文件（没有覆盖）
     pub status: &'static str,
     pub path: String,
     pub count: usize,
@@ -1337,34 +1428,68 @@ pub struct Written {
 }
 
 /// 生成审阅文件（F5.1 ②）。已有 Postil 生成的审阅文件时先把里面 AI 的进度同步回批注，再按现在待处理的批注重写；
-/// 同名文件不是 Postil 生成的，force 为假时不覆盖
+/// 同名文件不是这个版本能更新的审阅文件，force 为假时不覆盖
 pub fn write(doc: &Path, locs: &HashMap<String, Loc>, force: bool) -> Result<Written, String> {
+    write_with(doc, locs, force, &mut |_| {})
+}
+
+/// before_replace：单测用来在“生成好、替换前”模拟别的编辑器写审阅文件
+fn write_with(doc: &Path, locs: &HashMap<String, Loc>, force: bool, before_replace: &mut dyn FnMut(&Path)) -> Result<Written, String> {
     if is_review_doc(doc) {
         return Err("这是审阅文件本身，不能再为它生成审阅文件".into());
     }
     let rp = review_path(doc).ok_or("无效的文件路径")?;
     let path = crate::cli::path_string(&rp);
     let _lock = comments::lock(doc)?;
-    let mut synced = None;
-    if let Some(text) = read_text(&rp)? {
-        if ours_for(&parse(&text), doc) {
-            synced = sync_locked(doc, &rp)?;
-        } else if !force {
-            return Ok(Written { status: "foreign", path, count: 0, synced: None });
+    let mut synced: Option<Synced> = None;
+    // 别的编辑器改审阅文件时不取 .postil/.lock：整份替换前再核对一次，变了就带着它的新内容再来一轮
+    for _ in 0..3 {
+        let before = read_raw(&rp)?;
+        let mut old_gen = None;
+        if let Some(raw) = &before {
+            let p = parse(&decode(raw));
+            if ours_for(&p, doc) {
+                if let Some(s) = sync_parsed(doc, &rp, &p)? {
+                    synced = Some(match synced {
+                        Some(a) => Synced { resolved: a.resolved + s.resolved, replied: a.replied + s.replied, ..s },
+                        None => s,
+                    });
+                }
+                old_gen = p.generated.clone();
+            } else if !force {
+                return Ok(Written { status: "foreign", path, count: 0, synced });
+            }
         }
+        let snap = comments::load(doc)?;
+        if snap.readonly {
+            return Err("批注文件是更新版本的 Postil 写的，这个版本不能据此生成审阅文件".into());
+        }
+        let g = group(build(doc, &snap.comments, locs));
+        let count = g.len();
+        if count == 0 {
+            return Ok(Written { status: "empty", path, count, synced });
+        }
+        let text = render_review(&doc_name(doc), &new_generated(old_gen.as_deref()), &g);
+        before_replace(&rp);
+        if read_raw(&rp)? != before {
+            continue;
+        }
+        write_atomic(&rp, text.as_bytes()).map_err(|e| format!("写审阅文件失败：{e}"))?;
+        return Ok(Written { status: "written", path, count, synced });
     }
-    let snap = comments::load(doc)?;
-    if snap.readonly {
-        return Err("批注文件是更新版本的 Postil 写的，这个版本不能据此生成审阅文件".into());
+    Err("审阅文件在更新期间一直被其他程序修改，为免覆盖它的改动，这次没有更新。请稍后再试".into())
+}
+
+/// 这一轮的 generated：精确到毫秒，和旧文件相同（同一毫秒内重新生成）时等到下一毫秒。
+/// 同步来的消息 id 由它决定，两轮不能相同，否则第二轮的处理说明会改掉第一轮的
+fn new_generated(old: Option<&str>) -> String {
+    loop {
+        let g = now_iso_ms();
+        if old != Some(g.as_str()) {
+            return g;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    let g = group(build(doc, &snap.comments, locs));
-    let count = g.len();
-    if count == 0 {
-        return Ok(Written { status: "empty", path, count, synced });
-    }
-    let text = render_review(&doc_name(doc), &now_iso(), &g);
-    write_atomic(&rp, text.as_bytes()).map_err(|e| format!("写审阅文件失败：{e}"))?;
-    Ok(Written { status: "written", path, count, synced })
 }
 
 /// 审阅文件的情况（菜单里显示“生成”还是“更新”、处理进度）
@@ -1662,6 +1787,309 @@ mod tests {
         assert!(i.exists && i.ours && i.items == 3 && i.done == 3, "{i:?}");
         assert!(write(&rp, &HashMap::new(), false).is_err(), "审阅文件本身不再生成审阅文件");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    fn thread_of(doc: &Path, id: &str) -> Vec<Value> {
+        let c = comments::load(doc).unwrap().comments.into_iter().find(|c| c["id"] == json!(id)).unwrap();
+        c["thread"].as_array().unwrap().clone()
+    }
+
+    fn status_of(doc: &Path, id: &str) -> Value {
+        comments::load(doc).unwrap().comments.into_iter().find(|c| c["id"] == json!(id)).unwrap()["status"].clone()
+    }
+
+    fn set_status(doc: &Path, id: &str, st: &str, at: &str) -> Result<comments::Snapshot, String> {
+        let mut set = Map::new();
+        set.insert("status".into(), json!(st));
+        if st == "open" {
+            set.insert("resolution".into(), Value::Null);
+        }
+        comments::apply(doc, &[Op::Patch { id: id.into(), set, at: at.into() }])
+    }
+
+    #[test]
+    fn write_keeps_progress_saved_during_rewrite() {
+        let (d, doc) = setup("race");
+        write(&doc, &HashMap::new(), false).unwrap();
+        let rp = review_path(&doc).unwrap();
+        // 生成好、替换前，别的编辑器（不取锁）勾上 c_1 并写了处理说明：带着它再来一轮，不覆盖
+        let mut n = 0;
+        let w = write_with(&doc, &HashMap::new(), false, &mut |rp| {
+            n += 1;
+            if n == 1 {
+                let t = fs::read_to_string(rp)
+                    .unwrap()
+                    .replace("- [ ] **c_1**", "- [x] **c_1**")
+                    .replace("  停机时间没有依据，补充一次演练的实测数据。\n", "  停机时间没有依据，补充一次演练的实测数据。\n  处理说明：实测 22 分钟\n");
+                fs::write(rp, t).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!((w.status, w.count, n), ("written", 3, 2));
+        assert_eq!(w.synced.as_ref().map(|s| (s.resolved, s.replied)), Some((1, 1)));
+        assert_eq!(status_of(&doc, "c_1"), json!("resolved"));
+        assert_eq!(thread_of(&doc, "c_1").last().unwrap()["body"], json!("实测 22 分钟"));
+        assert!(!fs::read_to_string(&rp).unwrap().contains("c_1"));
+        // 一直有人在改：报错，磁盘上是它最后写的
+        let mut k = 0;
+        let e = write_with(&doc, &HashMap::new(), false, &mut |rp| {
+            k += 1;
+            fs::write(rp, fs::read_to_string(rp).unwrap() + &format!("\n备注 {k}\n")).unwrap();
+        })
+        .unwrap_err();
+        assert!(e.contains("一直被其他程序修改"), "{e}");
+        assert!(fs::read_to_string(&rp).unwrap().ends_with("\n备注 3\n"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn history_is_not_a_new_note() {
+        let (d, doc) = setup("history");
+        // 人的回复里写着“处理说明：等确认”；修改建议的新文字本身就是“处理说明：待复核”
+        let msg = json!({ "id": "m_h", "author": { "name": "王工", "kind": "human" }, "at": "2026-11-20T11:00:00+08:00", "body": "处理说明：等确认" });
+        comments::apply(&doc, &[Op::Reply { id: "c_1".into(), message: msg }]).unwrap();
+        let mut c2 = comments::load(&doc).unwrap().comments.into_iter().find(|c| c["id"] == json!("c_2")).unwrap();
+        c2["suggestion"]["replace"] = json!("处理说明：待复核");
+        c2["updatedAt"] = json!("2026-11-20T11:00:00+08:00");
+        comments::apply(&doc, &[Op::Upsert { comment: c2 }]).unwrap();
+        write(&doc, &HashMap::new(), false).unwrap();
+        let rp = review_path(&doc).unwrap();
+        let text = fs::read_to_string(&rp).unwrap();
+        assert!(text.contains("\n  之前的讨论：\n  - 王工：处理说明：等确认\n") && text.contains("改为「处理说明：待复核」"), "{text}");
+        // 原样读回：没有要同步的
+        assert!(sync(&doc).unwrap().is_none());
+        // AI 在“之前的讨论”上方写了真正的说明；c_2 首行末尾也写了一句
+        let edited = text
+            .replace("\n  之前的讨论：\n  - 王工", "\n  处理说明：已经实测 22 分钟\n\n  之前的讨论：\n  - 王工")
+            .replace("改为「处理说明：待复核」", "改为「处理说明：待复核」 处理说明：已改");
+        fs::write(&rp, edited).unwrap();
+        let s = sync(&doc).unwrap().unwrap();
+        assert_eq!((s.resolved, s.replied), (0, 2));
+        let t1 = thread_of(&doc, "c_1");
+        assert_eq!(t1.len(), 3);
+        assert_eq!(t1[2]["body"], json!("已经实测 22 分钟"));
+        assert_eq!(thread_of(&doc, "c_2").last().unwrap()["body"], json!("已改"));
+        // 引用行里的“处理说明：”是原文，不是说明
+        let p = parse("---\npostil-review: 1\nfile: a.md\n---\n- [ ] **c_1**\n  > 处理说明：原文里的\n");
+        assert_eq!(p.entries[0].note, None);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reopen_needs_writable_review_file() {
+        let (d, doc) = setup("readonly");
+        write(&doc, &HashMap::new(), false).unwrap();
+        let rp = review_path(&doc).unwrap();
+        // AI 勾上 c_1，同步成已解决
+        fs::write(&rp, fs::read_to_string(&rp).unwrap().replace("- [ ] **c_1**", "- [x] **c_1**")).unwrap();
+        assert_eq!(sync(&doc).unwrap().unwrap().resolved, 1);
+        let ro = |on: bool| {
+            let mut perm = fs::metadata(&rp).unwrap().permissions();
+            perm.set_readonly(on);
+            fs::set_permissions(&rp, perm).unwrap();
+        };
+        ro(true);
+        let before = fs::read(&rp).unwrap();
+        // 审阅文件写不进去：重新打开整次失败，批注和审阅文件都不动，同步也不会改
+        let e = set_status(&doc, "c_1", "open", "2026-11-20T12:00:00+08:00").unwrap_err();
+        assert!(e.contains("没有重新打开"), "{e}");
+        assert_eq!(status_of(&doc, "c_1"), json!("resolved"));
+        assert_eq!(fs::read(&rp).unwrap(), before);
+        assert!(sync(&doc).unwrap().is_none());
+        // 解决别的批注：写回失败只记日志，批注照常解决
+        set_status(&doc, "c_3", "resolved", "2026-11-20T12:00:00+08:00").unwrap();
+        assert_eq!(status_of(&doc, "c_3"), json!("resolved"));
+        // 恢复可写：重新打开成功，审阅文件取消勾选，再同步也不会改回
+        ro(false);
+        set_status(&doc, "c_1", "open", "2026-11-20T12:01:00+08:00").unwrap();
+        assert_eq!(status_of(&doc, "c_1"), json!("open"));
+        assert!(fs::read_to_string(&rp).unwrap().contains("- [ ] **c_1**"));
+        assert!(sync(&doc).unwrap().is_none());
+        assert_eq!(status_of(&doc, "c_1"), json!("open"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn write_keeps_same_named_drafts() {
+        let (d, doc) = setup("drafts");
+        let rp = review_path(&doc).unwrap();
+        let draft = d.join("迁移方案.review.md.tmp");
+        let side_draft = d.join(".postil").join("迁移方案.md.comments.json.tmp");
+        fs::write(&draft, "我的草稿").unwrap();
+        fs::write(&side_draft, "另一份草稿").unwrap();
+        write(&doc, &HashMap::new(), false).unwrap();
+        assert!(!fs::read_to_string(&rp).unwrap().contains("我的草稿"));
+        // 在 Postil 里解决：写批注文件、写回勾选
+        set_status(&doc, "c_1", "resolved", "2026-11-20T11:00:00+08:00").unwrap();
+        assert!(fs::read_to_string(&rp).unwrap().contains("- [x] **c_1**"));
+        assert_eq!(fs::read_to_string(&draft).unwrap(), "我的草稿");
+        assert_eq!(fs::read_to_string(&side_draft).unwrap(), "另一份草稿");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_v1_files_of_this_doc_are_ours() {
+        let (d, doc) = setup("foreign-head");
+        let rp = review_path(&doc).unwrap();
+        for head in ["postil-review: 2\nfile: 迁移方案.md", "postil-review: false", "postil-review: 1", "postil-review: 1\nfile: 别的.md"] {
+            let t = format!("---\n{head}\ngenerated: 2026-11-20T10:40:00+08:00\n---\n\n- [ ] **c_1** · 第 5 行\n  处理说明：不该同步\n");
+            fs::write(&rp, &t).unwrap();
+            assert_eq!(write(&doc, &HashMap::new(), false).unwrap().status, "foreign", "{head}");
+            assert!(sync(&doc).unwrap().is_none(), "{head}");
+            // 不写回
+            set_status(&doc, "c_1", "resolved", "2026-11-20T11:00:00+08:00").unwrap();
+            set_status(&doc, "c_1", "open", "2026-11-20T11:01:00+08:00").unwrap();
+            assert_eq!(fs::read_to_string(&rp).unwrap(), t, "{head}");
+            assert!(!info(&doc).unwrap().ours, "{head}");
+        }
+        assert_eq!(thread_of(&doc, "c_1").len(), 1);
+        // 有效的 v1：可以更新
+        fs::write(&rp, "---\npostil-review: 1\nfile: 迁移方案.md\ngenerated: 2026-11-20T10:40:00+08:00\n---\n").unwrap();
+        assert_eq!(write(&doc, &HashMap::new(), false).unwrap().status, "written");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn quick_rewrite_keeps_both_rounds() {
+        let (d, doc) = setup("rounds");
+        let rp = review_path(&doc).unwrap();
+        write(&doc, &HashMap::new(), false).unwrap();
+        let note = |n: &str| {
+            let t = fs::read_to_string(&rp).unwrap();
+            assert!(t.contains("  这个时间的依据是什么？\n"), "{t}");
+            fs::write(&rp, t.replace("  这个时间的依据是什么？\n", &format!("  这个时间的依据是什么？\n  处理说明：{n}\n"))).unwrap();
+        };
+        note("第一轮核对");
+        let g1 = parse(&fs::read_to_string(&rp).unwrap()).generated.unwrap();
+        write(&doc, &HashMap::new(), false).unwrap();
+        let g2 = parse(&fs::read_to_string(&rp).unwrap()).generated.unwrap();
+        assert_ne!(g1, g2);
+        assert!(comments::parse_time(&g2).is_some() && g2.contains('.'), "{g2}");
+        note("第二轮补充");
+        sync(&doc).unwrap().unwrap();
+        let bodies: Vec<Value> = thread_of(&doc, "c_3").iter().skip(1).map(|m| m["body"].clone()).collect();
+        assert_eq!(bodies, [json!("第一轮核对"), json!("第二轮补充")]);
+        // 同一份文件里改说明：改那一条，不新增
+        fs::write(&rp, fs::read_to_string(&rp).unwrap().replace("第二轮补充", "第二轮补充（改）")).unwrap();
+        sync(&doc).unwrap().unwrap();
+        let th = thread_of(&doc, "c_3");
+        assert_eq!(th.len(), 3);
+        assert_eq!(th[2]["body"], json!("第二轮补充（改）"));
+        assert!(th[2]["editedAt"].is_string());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn blank_replacements_are_not_deletions() {
+        let base = Item { id: "c_9".into(), kind: "suggestion", line: Some(1), quote: "-".into(), ..Default::default() };
+        let it = |r: &str| Item { replace: Some(r.into()), ..base.clone() };
+        assert!(review_item(&it(""), false).starts_with("- [ ] **c_9** · 第 1 行：删除「-」\n"));
+        assert!(!review_item(&it(""), false).contains("注意"));
+        let s = review_item(&it(" "), false);
+        assert!(s.starts_with("- [ ] **c_9** · 第 1 行：把「-」改为「 」\n") && s.contains("注意：新文字是 1 个空格，请原样替换，不是删除"), "{s}");
+        let s = review_item(&it("\n"), false);
+        assert!(s.contains("：修改建议") && !s.contains("删除这段文字") && s.contains("注意：新文字是 1 个换行"), "{s}");
+        // 提示词：同样的说法
+        let g = Groups { suggestions: vec![it(" ")], ..Default::default() };
+        let t = compile(DEFAULT_TEMPLATE).unwrap().render(top_scope(Path::new(r"C:\d\a.md"), &g));
+        assert!(t.contains("1. [c_9] 第 1 行：把「-」改为「 」") && t.contains("注意：新文字是 1 个空格"), "{t}");
+        let g = Groups { suggestions: vec![it("")], ..Default::default() };
+        let t = compile(DEFAULT_TEMPLATE).unwrap().render(top_scope(Path::new(r"C:\d\a.md"), &g));
+        assert!(t.contains("1. [c_9] 第 1 行：删除「-」") && !t.contains("注意"), "{t}");
+    }
+
+    #[test]
+    fn block_fallback_says_quote_is_old() {
+        let (d, doc) = setup("stale");
+        // 页面只找到第 1 行的标题（原句删了）：changed，没给现在的原文
+        let mut locs = HashMap::new();
+        locs.insert("c_1".to_string(), Loc { line: Some(1), end_line: Some(1), heading: Some("迁移方案".into()), changed: true, ..Default::default() });
+        let t = prompt(&doc, &locs, "").unwrap().text;
+        assert!(t.contains("1. [c_1] 第 1 行（迁移方案）\n   原文：预计停机 30 分钟"), "{t}");
+        assert!(t.contains("注意：原文已变化，现在只能定位到所在的段落或标题；上面引用的是批注时的原文"), "{t}");
+        write(&doc, &locs, false).unwrap();
+        let r = fs::read_to_string(review_path(&doc).unwrap()).unwrap();
+        assert!(r.contains("- [ ] **c_1** · 第 1 行 · 迁移方案\n") && r.contains("  注意：原文已变化，现在只能定位到所在的段落或标题"), "{r}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cli_fallback_heading_and_lost() {
+        let (d, doc) = setup("cli-move");
+        // c_1 那句挪到“## 4 新章节”下；c_3 的原文删掉了，文档只剩 5 行
+        fs::write(&doc, "# 迁移方案\n\n## 4 新章节\n\n切换窗口安排在周六凌晨，预计停机 30 分钟，期间只读服务可用。\n").unwrap();
+        let t = prompt(&doc, &HashMap::new(), "{each all}{id}|{where}|{note};{/each}").unwrap().text;
+        assert!(t.contains("c_1|第 5 行（4 新章节）|;"), "{t}");
+        assert!(t.contains("c_3|第 11 行（5 风险）|原文已经找不到了（可能已被改写或删除），行号和标题是批注时的位置;"), "{t}");
+        // 挪到第一个标题之前：没有标题，不沿用批注时的
+        fs::write(&doc, "工期约 3 天。\n\n# 迁移方案\n").unwrap();
+        let t = prompt(&doc, &HashMap::new(), "{each all}{id}|{where};{/each}").unwrap().text;
+        assert!(t.contains("c_2|第 1 行;"), "{t}");
+        // 标题：跳过代码块里的 #，去掉可选的闭合 #，`C#` 里的 # 保留；CRLF 也认
+        let src = "# A\n```\n# 不是标题\n```\n## C# ##\n正文\n### 末尾 #\r\n";
+        assert_eq!(heading_at(src, 3).as_deref(), Some("A"));
+        assert_eq!(heading_at(src, 6).as_deref(), Some("C#"));
+        assert_eq!(heading_at(src, 7).as_deref(), Some("末尾"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ids_with_spaces_sync() {
+        let d = tmp("space-id");
+        let doc = d.join("报告.md");
+        fs::write(&doc, "# 报告\n\n这里有个问题。\n").unwrap();
+        comments::apply(&doc, &[Op::Upsert { comment: cmt("issue 42", "comment", None, "range", "这里有个问题", 3, "报告", "补充原因") }]).unwrap();
+        write(&doc, &HashMap::new(), false).unwrap();
+        let rp = review_path(&doc).unwrap();
+        let t = fs::read_to_string(&rp).unwrap();
+        assert!(t.contains("- [ ] **issue 42** · 第 3 行"), "{t}");
+        fs::write(&rp, t.replace("- [ ] **issue 42**", "- [x] **issue 42**").replace("  补充原因\n", "  补充原因\n  处理说明：已补充\n")).unwrap();
+        let s = sync(&doc).unwrap().unwrap();
+        assert_eq!((s.resolved, s.replied), (1, 1));
+        assert_eq!(prompt(&doc, &HashMap::new(), "").unwrap().count, 0);
+        // 在 Postil 里重新打开、删除：写回这一行
+        set_status(&doc, "issue 42", "open", "2026-11-20T12:00:00+08:00").unwrap();
+        assert!(fs::read_to_string(&rp).unwrap().contains("- [ ] **issue 42**"));
+        comments::apply(&doc, &[Op::Delete { id: "issue 42".into(), if_status: None }]).unwrap();
+        assert!(fs::read_to_string(&rp).unwrap().contains("- [x] ~~**issue 42**"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn find_near_is_linear_and_same_as_before() {
+        // 旧实现：每处匹配都从头数行
+        fn naive(text: &str, needle: &str, near: Option<u32>) -> Option<(u32, u32)> {
+            let near = near.unwrap_or(1) as i64;
+            let mut best: Option<(i64, u32, u32)> = None;
+            let mut from = 0;
+            while let Some(i) = text[from..].find(needle) {
+                let at = from + i;
+                let a = text[..at].matches('\n').count() as u32 + 1;
+                let b = a + needle.matches('\n').count() as u32;
+                let d = (a as i64 - near).abs();
+                if best.is_none_or(|(bd, _, _)| d < bd) {
+                    best = Some((d, a, b));
+                }
+                from = at + needle.len();
+                if from >= text.len() {
+                    break;
+                }
+            }
+            best.map(|(_, a, b)| (a, b))
+        }
+        let small: String = (0..2_000).map(|i| if i % 3 == 0 { format!("{i:05} 无关\n") } else { format!("{i:05} | pending |\n") }).collect();
+        for near in [None, Some(1), Some(2), Some(3), Some(999), Some(1_000), Some(1_999), Some(2_000), Some(9_999)] {
+            assert_eq!(find_near(&small, "pending", near), naive(&small, "pending", near), "{near:?}");
+        }
+        assert_eq!(find_near(&small, "pending |\n00003", Some(1)), naive(&small, "pending |\n00003", Some(1)));
+        assert_eq!(find_near(&small, "不存在", Some(3)), None);
+        // 16,000 行、每行都有 pending：12 次定位远低于 1 秒（旧实现单次就要零点几秒）
+        let big: String = (0..16_000).map(|i| format!("{i:05} | pending | 任务说明文字，补充一些长度\n")).collect();
+        let t0 = std::time::Instant::now();
+        for k in 0..12 {
+            assert_eq!(find_near(&big, "pending", Some(15_000 + k)), Some((15_000 + k, 15_000 + k)));
+        }
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1), "{:?}", t0.elapsed());
     }
 
     #[test]

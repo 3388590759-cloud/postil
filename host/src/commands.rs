@@ -277,9 +277,10 @@ pub fn get_settings<R: Runtime>(app: AppHandle<R>) -> Value {
     core(&app).settings.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// 修改设置：patch 深度合并进现有设置，写盘，通知所有窗口
+/// 修改设置：patch 深度合并进现有设置，写盘，通知所有窗口。超出范围、不能静默改回默认值的（太长的提示词模板）直接拒绝
 #[tauri::command]
 pub fn set_settings<R: Runtime>(app: AppHandle<R>, patch: Value) -> Result<Value, String> {
+    crate::settings::check_patch(&patch)?;
     let c = core(&app);
     let v = {
         let mut s = c.settings.lock().unwrap_or_else(|e| e.into_inner());
@@ -468,11 +469,20 @@ pub fn review_synced<R: Runtime>(app: &AppHandle<R>, r: Result<Option<crate::rev
     }
 }
 
-/// 复制为提示词（F5.1 ①）：locs 是页面算好的每条待处理批注现在的位置；模板取设置里的
+/// 复制为提示词（F5.1 ①）：locs 是页面算好的每条待处理批注现在的位置；模板取设置里的。
+/// 先同步审阅文件：刚在外部勾上的条目可能还没等到监视器同步，提示词里只留真正待处理的；同步不了就不生成
 #[tauri::command]
 pub async fn review_prompt<R: Runtime>(app: AppHandle<R>, path: String, locs: HashMap<String, crate::review::Loc>) -> Result<crate::review::Prompt, String> {
     let tpl = crate::settings::prompt_template(&core(&app).settings.lock().unwrap_or_else(|e| e.into_inner()));
-    tauri::async_runtime::spawn_blocking(move || crate::review::prompt(Path::new(&path), &locs, &tpl)).await.map_err(|e| e.to_string())?
+    let (synced, p) = tauri::async_runtime::spawn_blocking(move || {
+        let doc = Path::new(&path);
+        let s = crate::review::sync(doc).map_err(|e| format!("同步审阅文件失败：{e}。为免交办已经处理过的批注，没有生成提示词"))?;
+        crate::review::prompt(doc, &locs, &tpl).map(|p| (s, p))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    review_synced(&app, Ok(synced));
+    Ok(p)
 }
 
 /// 生成审阅文件（F5.1 ②）；force：同名文件不是 Postil 生成的也覆盖
@@ -496,11 +506,19 @@ pub async fn review_info(path: String) -> Result<crate::review::Info, String> {
     tauri::async_runtime::spawn_blocking(move || crate::review::info(Path::new(&path))).await.map_err(|e| e.to_string())?
 }
 
-/// 提示词模板：默认模板，以及对 template 的检查结果（有误时是说明）
+/// 提示词模板：默认模板、最多多少字，以及对 template 的检查结果（有误或太长时是说明）
 #[tauri::command]
 pub fn review_template(template: Option<String>) -> Value {
-    let error = template.filter(|t| !t.trim().is_empty()).and_then(|t| crate::review::compile(&t).err());
-    json!({ "default": crate::review::DEFAULT_TEMPLATE, "error": error })
+    let max = crate::settings::TEMPLATE_MAX;
+    let error = template.filter(|t| !t.trim().is_empty()).and_then(|t| {
+        let n = t.chars().count();
+        if n > max {
+            Some(format!("模板最多 {max} 字，现在是 {n} 字"))
+        } else {
+            crate::review::compile(&t).err()
+        }
+    });
+    json!({ "default": crate::review::DEFAULT_TEMPLATE, "max": max, "error": error })
 }
 
 /// 修改文档的批注：加锁、在磁盘上最新的版本上执行操作、原子替换。成功后通知其他窗口

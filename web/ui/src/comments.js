@@ -484,6 +484,8 @@ export class Comments {
           const ln = own != null ? Number(own) + 1 : w.line != null && row != null ? w.line + (row === 0 ? 0 : row + 1) : null;
           if (ln) { loc.line = ln; loc.endLine = ln; }
           loc.quote = norm(t.textContent);
+          // 对象按现在的单元格说：单元格挪了行列，不能再用批注时记的
+          if (tr) loc.target = targetLabel({ anchor: { element: { type: 'table-cell', row: tr.rowIndex, col: t.cellIndex } } });
         } else if (el && el.type === 'mermaid-node' && w.line) {
           const k = lineOfId(lines, w.line - 1, w.endLine || w.line, el.id);
           if (k != null) { loc.line = k + 1; loc.endLine = k + 1; }
@@ -563,7 +565,7 @@ export class Comments {
     if (w.status === 'foreign') {
       const r = await choose({
         title: '同名文件已经存在',
-        message: `“${basename(w.path)}”不是 Postil 生成的审阅文件。覆盖它吗？`,
+        message: `“${basename(w.path)}”不是这个版本的 Postil 能更新的审阅文件（可能不是 Postil 生成的，或由更新版本生成）。覆盖它吗？`,
         buttons: [{ id: 'overwrite', label: '覆盖', danger: true }, { id: 'cancel', label: '取消', primary: true }],
         cancel: 'cancel',
       });

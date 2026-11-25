@@ -74,8 +74,8 @@ const TEMPLATE_HELP = [
 
 /** 编辑“复制为提示词”的模板（设置 comments.promptTemplate；空表示默认模板，PRD §8.4） */
 export async function templateDialog() {
-  let def = '';
-  try { def = (await invoke('review_template', {})).default; } catch { /* 忽略 */ }
+  let def = '', max = 20000;
+  try { ({ default: def, max } = await invoke('review_template', {})); } catch { /* 忽略 */ }
   const cur = (settings.comments && settings.comments.promptTemplate) || '';
   const r = await ask({
     title: '复制为提示词的模板',
@@ -85,6 +85,9 @@ export async function templateDialog() {
     input: {
       value: cur || def, multiline: true, rows: 18,
       validate: async (s) => {
+        // 按字符数算（和 Rust 的 chars().count() 一致）；超长时对话框不关、输入保留，不能保存后被清空
+        const n = [...s].length;
+        if (n > max) return `模板最多 ${max} 字，现在是 ${n} 字`;
         if (!s.trim() || s.trim() === def.trim()) return '';
         try {
           const c = await invoke('review_template', { template: s });
