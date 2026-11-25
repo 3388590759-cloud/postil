@@ -1,7 +1,8 @@
 """F4 批注端到端测试：新建（浮动工具栏、块的 💬 按钮、Ctrl+Alt+M、右键菜单）、四类对象、批注文件格式、
 线程与快捷键、解决和删除（Ctrl+Z 撤销）、修改建议（预览、应用、撤销）、批注文件被外部修改（监视刷新、格式有误不覆盖、
 更新版本只读）、并发写入（文件锁、按 ID 合并）、重新定位测试集（AI 改写后 ≥ 90%）、窄窗口收进批注列表（筛选、排序、
-Alt+↓ / Alt+↑）、按窗口记住批注栏开关、关闭重开与另存为复制批注。
+Alt+↓ / Alt+↑）、按窗口记住批注栏开关、关闭重开与另存为复制批注、交给 AI（复制为提示词、审阅文件双向同步、
+postil review）。
 
 用法：
   python -X utf8 tests/e2e/test_f4.py [--exe host/target/release/postil.exe] [--work <临时目录>]
@@ -18,6 +19,7 @@ import json
 import msvcrt
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1265,6 +1267,216 @@ def t_persist(app: Postil):
     return f"{len(before)} 条批注 + 上限/并发复制/未来版本保留"
 
 
+HANDOFF_MD = """# 迁移方案
+
+## 3.2 切换步骤
+
+切换窗口安排在周六凌晨，预计停机 30 分钟，期间只读服务可用。
+
+| 阶段 | 时长 |
+| --- | --- |
+| 准备 | 2 小时 |
+| 切换 | 30 分钟 |
+
+工期约 3 天。
+
+## 5 风险
+
+回滚可以在 5 分钟内完成。
+"""
+
+HID = {k: f"c_HAND00000000{k}" for k in range(1, 7)}
+MEM_TEXT_CLIP = "() => { window.__clip = []; window.__postil.useTextClipboard({ writeText: async (t) => { window.__clip.push(t); } }); }"
+
+
+def handoff_comments():
+    now = "2026-11-24T10:00:00+08:00"
+    me = {"name": "林工", "kind": "human"}
+
+    def c(n, kind, prio, scope, anchor, body, replace=None, status="open"):
+        return {
+            "id": HID[n], "kind": kind, "priority": prio, "status": status, "scope": scope, "anchor": anchor,
+            "suggestion": {"replace": replace} if kind == "suggestion" else None,
+            "resolution": {"by": me, "at": now} if status == "resolved" else None,
+            "thread": [{"id": f"m_HAND00000000{n}", "author": me, "at": now, "body": body}],
+            "createdAt": now, "updatedAt": now,
+        }
+
+    def rng(q, line, h):
+        return {"quote": q, "prefix": "", "suffix": "", "line": line, "endLine": line, "heading": h, "blockHash": None, "element": None}
+
+    return {"version": 1, "file": "交接.md", "comments": [
+        # 批注时记的行号是旧的（第 3 行）：交给 AI 的是现在的位置
+        c(1, "comment", "must", "range", rng("预计停机 30 分钟", 3, "3.2 切换步骤"), "停机时间没有依据，补充一次演练的实测数据。"),
+        c(2, "suggestion", None, "range", rng("约 3 天", 12, "3.2 切换步骤"), "", replace="72 小时"),
+        c(3, "question", "should", "range", rng("回滚可以在 5 分钟内完成", 16, "5 风险"), "这个时间的依据是什么？"),
+        c(4, "comment", None, "document", None, "整体篇幅压缩到现在的一半。"),
+        c(6, "comment", None, "range", rng("期间只读服务可用", 5, "3.2 切换步骤"), "已经处理过了", status="resolved"),
+    ]}
+
+
+def toast_text(page):
+    return page.evaluate("() => document.getElementById('toast').textContent")
+
+
+def review_cli(app: Postil, *args: str):
+    p = subprocess.run([str(app.exe), "review", *args], env=app.env(), capture_output=True, timeout=30, creationflags=0x08000000)
+    return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+
+
+@case("交给 AI：复制为提示词（Ctrl+Shift+C、批注栏按钮、模板）、审阅文件（生成、AI 勾选和处理说明同步回批注、解决/重开/删除写回）、postil review")
+def t_handoff(app: Postil):
+    page = MAIN["page"]
+    set_width(page, 1500)
+    p = write_text("交接.md", HANDOFF_MD)
+    write_side(p, handoff_comments())
+    open_doc(app, page, p)
+    wait_for(lambda: len(comps(page)) == 5 and all(c["located"] for c in comps(page) if c["scope"] != "document"), what="批注定位")
+    # 表格单元格的批注在页面里建（锚点带块指纹，和用户点单元格的 💬 一样）
+    HID[5] = page.evaluate("""() => {
+      const cm = window.__postil.cm();
+      const td = [...cm.v.content.querySelectorAll('td')].find((x) => x.textContent.trim() === '30 分钟');
+      return cm.add({ scope: 'element', anchor: cm.anchorForCell(td), body: '和正文写的一致吗？' });
+    }""")
+    wait_for(lambda: len(comps(page)) == 6 and all(c["located"] for c in comps(page) if c["scope"] != "document"), what="单元格批注定位")
+    blur(page)
+    page.evaluate(MEM_TEXT_CLIP)
+    clip = lambda: page.evaluate("() => window.__clip")  # noqa: E731
+    try:
+        # ① 复制为提示词：Ctrl+Shift+C
+        blur(page)
+        page.keyboard.press("Control+Shift+KeyC")
+        wait_for(lambda: len(clip()) == 1, what="提示词写进剪贴板")
+        t = clip()[0]
+        want = [
+            f"请根据下面的审阅意见修改文件 {p}。",
+            f"【必改】\n1. [{HID[1]}] 第 5 行（3.2 切换步骤）\n   原文：预计停机 30 分钟\n   意见：停机时间没有依据，补充一次演练的实测数据。",
+            f"【修改建议】\n2. [{HID[2]}] 第 12 行（3.2 切换步骤）：把「约 3 天」改为「72 小时」",
+            f"【提问】\n3. [{HID[3]}]（建议） 第 16 行（5 风险）：这个时间的依据是什么？\n   原文：回滚可以在 5 分钟内完成",
+            f"【其他意见】\n4. [{HID[5]}] 第 10 行（3.2 切换步骤） · 表格第 2 行第 2 列\n   原文：30 分钟\n   意见：和正文写的一致吗？",
+            f"【全文意见】\n- [{HID[4]}] 整体篇幅压缩到现在的一半。",
+        ]
+        for w in want:
+            assert w in t, f"提示词里缺少：\n{w}\n---- 实际 ----\n{t}"
+        assert HID[6] not in t and "MCP" not in t, t
+        assert "已复制提示词（5 条批注）" in toast_text(page), toast_text(page)
+        # 批注栏顶部的按钮：同样的内容
+        page.click(".doc.active .rail .ai-btn[data-ai='prompt']")
+        wait_for(lambda: len(clip()) == 2, what="按钮复制提示词")
+        assert clip()[1] == t
+        # 自定义模板（设置 comments.promptTemplate）
+        page.evaluate("(t) => window.__TAURI__.core.invoke('set_settings', { patch: { comments: { promptTemplate: t } } })", "改 {name}：{each all}{id};{/each}")
+        page.keyboard.press("Control+Shift+KeyC")
+        wait_for(lambda: len(clip()) == 3, what="按模板复制")
+        assert clip()[2] == "改 交接.md：" + "".join(f"{HID[k]};" for k in (1, 2, 3, 5, 4)), clip()[2]
+        # 单元格批注的“原文”是单元格的文字；位置是所在的那一行
+        # 模板对话框：有误时不保存并说明；恢复默认
+        page.evaluate("() => { window.__postil.run('promptTemplate'); }")
+        wait_for(lambda: (page.evaluate("() => window.__postil.dialog()") or {}).get("title") == "复制为提示词的模板", what="模板对话框")
+        assert page.evaluate("() => window.__postil.dialog().input") == "改 {name}：{each all}{id};{/each}"
+        page.evaluate("() => window.__postil.answer('ok', '{each all}{id}')")
+        wait_for(lambda: "缺少结尾" in (page.evaluate("() => window.__postil.dialog()") or {}).get("error", ""), what="模板错误提示")
+        page.evaluate("() => window.__postil.answer('reset')")
+        wait_for(lambda: page.evaluate("() => window.__postil.settings().comments.promptTemplate") == "", what="恢复默认模板")
+        assert json.loads((app.data_dir / "settings.json").read_text(encoding="utf-8"))["comments"]["promptTemplate"] == ""
+
+        # ② 审阅文件：批注栏的“审阅文件 ▾” → 生成
+        rp = Path(p).with_name("交接.review.md")
+        page.click(".doc.active .rail .ai-btn[data-ai='review']")
+        wait_for(lambda: page.evaluate("() => !!document.querySelector('#menu .menu-item')"), what="审阅文件菜单")
+        menu_click(page, "生成审阅文件")
+        wait_for(lambda: rp.exists(), what="生成审阅文件")
+        wait_for(lambda: "已生成 交接.review.md（5 条）" in toast_text(page), what="生成提示")
+        text = rp.read_text(encoding="utf-8")
+        assert text.startswith("---\npostil-review: 1\nfile: 交接.md\ngenerated: "), text[:120]
+        for w in [
+            f"## 必改\n\n- [ ] **{HID[1]}** · 第 5 行 · 3.2 切换步骤\n  > 预计停机 30 分钟\n",
+            f"- [ ] **{HID[2]}** · 第 12 行 · 3.2 切换步骤：把「约 3 天」改为「72 小时」",
+            f"- [ ] **{HID[5]}** · 第 10 行 · 3.2 切换步骤 · 表格第 2 行第 2 列",
+            f"## 全文意见\n\n- [ ] **{HID[4]}** 整体篇幅压缩到现在的一半。",
+        ]:
+            assert w in text, f"审阅文件里缺少：\n{w}\n---- 实际 ----\n{text}"
+        assert HID[6] not in text
+
+        # AI 处理：勾上 c1 并写两行处理说明；c3 只回答不勾
+        ai = text.replace(f"- [ ] **{HID[1]}**", f"- [x] **{HID[1]}**").replace(
+            "  停机时间没有依据，补充一次演练的实测数据。\n",
+            "  停机时间没有依据，补充一次演练的实测数据。\n\n  处理说明：已在 3.2 节补充演练记录，\n  实测 22 分钟。\n", 1)
+        ai = ai.replace("  这个时间的依据是什么？\n", "  这个时间的依据是什么？\n\n  处理说明：依据是 11 月 8 日的演练记录。\n", 1)
+        assert ai.count("处理说明：") == 2 + text.count("处理说明："), "测试替换没有生效"
+        t0 = time.perf_counter()
+        rp.write_text(ai, encoding="utf-8", newline="\n")
+        get = lambda k: next(c for c in comps(page) if c["id"] == HID[k])  # noqa: E731
+        wait_for(lambda: get(1)["status"] == "resolved" and get(3)["replies"] == 1, timeout=5, what="审阅文件同步回批注")
+        METRICS["审阅文件改动到批注更新（ms）"] = round((time.perf_counter() - t0) * 1000)
+        side = {c["id"]: c for c in read_side(p)["comments"]}
+        ai_name = {"name": "AI", "kind": "agent"}
+        assert side[HID[1]]["resolution"]["by"] == ai_name, side[HID[1]]
+        assert side[HID[1]]["thread"][-1]["author"] == ai_name and side[HID[1]]["thread"][-1]["body"] == "已在 3.2 节补充演练记录，\n实测 22 分钟。"
+        assert side[HID[3]]["status"] == "open" and side[HID[3]]["thread"][-1]["body"] == "依据是 11 月 8 日的演练记录。"
+        wait_for(lambda: "AI 通过审阅文件解决了 1 条，写了 2 条处理说明" in toast_text(page), what="同步提示")
+        # 审阅文件同步来的回复：作者“AI”不再重复标“AI”
+        ev(page, "cm.activate(a)", HID[3])
+        wait_for(lambda: page.evaluate("(id) => !!document.querySelector(`.doc.active .cmt-card[data-id='${id}'] .cmt-author.agent.bare`)", HID[3]), what="AI 回复的作者")
+        time.sleep(0.4)
+        assert rp.read_text(encoding="utf-8") == ai, "同步不应改动审阅文件"
+
+        # 在 Postil 里解决 / 重新打开 / 删除 / 撤销删除：只改审阅文件里对应条目那一行
+        def head(k):
+            return next((l for l in rp.read_text(encoding="utf-8").splitlines() if f"**{HID[k]}**" in l), None)
+
+        ev(page, "cm.resolve(a)", HID[3])
+        wait_for(lambda: head(3).startswith(f"- [x] **{HID[3]}**"), what="解决后勾上")
+        ev(page, "cm.reopen(a)", HID[1])
+        wait_for(lambda: head(1).startswith(f"- [ ] **{HID[1]}**"), what="重新打开后取消勾选")
+        assert "处理说明：已在 3.2 节补充演练记录，" in rp.read_text(encoding="utf-8"), "AI 写的内容不该被动"
+        ev(page, "cm.remove(a)", HID[2])
+        wait_for(lambda: "（已删除，不用处理）" in head(2) and head(2).startswith(f"- [x] ~~**{HID[2]}**"), what="删除后标记")
+        ev(page, "cm.undo()")
+        wait_for(lambda: head(2) == f"- [ ] **{HID[2]}** · 第 12 行 · 3.2 切换步骤：把「约 3 天」改为「72 小时」", what="撤销删除后恢复")
+        time.sleep(0.4)
+        assert get(1)["status"] == "open" and get(3)["status"] == "resolved", "写回审阅文件后不应再被同步改回去"
+        menu_items = None
+        page.click(".doc.active .rail .ai-btn[data-ai='review']")
+        wait_for(lambda: page.evaluate("() => !!document.querySelector('#menu .menu-item')"), what="审阅文件菜单")
+        menu_items = page.evaluate("() => [...document.querySelectorAll('#menu .menu-item, #menu .menu-label')].map((e) => e.textContent)")
+        page.keyboard.press("Escape")
+        assert any("AI 已处理 1/5" in m for m in menu_items) and any("更新审阅文件" in m for m in menu_items), menu_items
+
+        # 命令行（应用开着也能用）：提示词里只剩待处理的；--format review-md 重新生成
+        code, out, err = review_cli(app, p)
+        assert code == 0 and out.startswith(f"请根据下面的审阅意见修改文件 {p}。") and HID[1] in out and HID[3] not in out, (code, out, err)
+        code, out, err = review_cli(app, "--format", "review-md", p)
+        assert code == 0 and out.strip() == str(rp), (code, out, err)
+        text2 = rp.read_text(encoding="utf-8")
+        assert HID[3] not in text2 and f"- [ ] **{HID[1]}**" in text2 and "处理说明" not in text2.split("## 必改")[1], text2
+        code, out, err = review_cli(app, "--format", "pdf", p)
+        assert code == 2 and "不认识的格式" in err, (code, out, err)
+
+        # 同名文件不是 Postil 生成的：问过才覆盖
+        p2 = write_text("别人.md", "# 别人\n\n一段文字。\n")
+        d2 = handoff_comments()
+        d2["file"] = "别人.md"
+        d2["comments"] = [dict(d2["comments"][3])]
+        write_side(p2, d2)
+        foreign = Path(p2).with_name("别人.review.md")
+        foreign.write_text("# 我自己的笔记\n", encoding="utf-8")
+        open_doc(app, page, p2)
+        wait_for(lambda: len(comps(page)) == 1, what="打开第二份文档")
+        ev(page, "(cm.writeReview(), 0)")
+        wait_for(lambda: (page.evaluate("() => window.__postil.dialog()") or {}).get("title") == "同名文件已经存在", what="覆盖确认")
+        page.evaluate("() => window.__postil.answer('cancel')")
+        time.sleep(0.3)
+        assert foreign.read_text(encoding="utf-8") == "# 我自己的笔记\n"
+        ev(page, "(cm.writeReview(), 0)")
+        wait_for(lambda: (page.evaluate("() => window.__postil.dialog()") or {}).get("title") == "同名文件已经存在", what="覆盖确认")
+        page.evaluate("() => window.__postil.answer('overwrite')")
+        wait_for(lambda: foreign.read_text(encoding="utf-8").startswith("---\npostil-review: 1\nfile: 别人.md"), what="覆盖")
+    finally:
+        page.evaluate("() => window.__postil.useTextClipboard(null)")
+    return f"同步 {METRICS.get('审阅文件改动到批注更新（ms）')}ms"
+
+
 @case("日志里没有前端错误")
 def t_no_errors(app: Postil):
     log = app.log_text()
@@ -1289,7 +1501,7 @@ def main():
         t_create(app)
         if not app.alive():
             raise SystemExit("应用没有启动")
-        for t in (t_suggest, t_thread, t_external, t_lock, t_relocate, t_narrow, t_prefs, t_persist, t_no_errors):
+        for t in (t_suggest, t_thread, t_external, t_lock, t_relocate, t_narrow, t_prefs, t_persist, t_handoff, t_no_errors):
             if not app.alive():
                 raise SystemExit("应用意外退出")
             t(app)
