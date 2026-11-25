@@ -2,7 +2,7 @@
 线程与快捷键、解决和删除（Ctrl+Z 撤销）、修改建议（预览、应用、撤销）、批注文件被外部修改（监视刷新、格式有误不覆盖、
 更新版本只读）、并发写入（文件锁、按 ID 合并）、重新定位测试集（AI 改写后 ≥ 90%）、窄窗口收进批注列表（筛选、排序、
 Alt+↓ / Alt+↑）、按窗口记住批注栏开关、关闭重开与另存为复制批注、交给 AI（复制为提示词、审阅文件双向同步、
-postil review）。
+postil review，以及复制前先同步、同步失败不交出、只读审阅文件、只定位到标题、单元格挪动、模板长度等边界）。
 
 用法：
   python -X utf8 tests/e2e/test_f4.py [--exe host/target/release/postil.exe] [--work <临时目录>]
@@ -33,7 +33,7 @@ from driver import ROOT, Postil, wait_for  # noqa: E402
 RESULTS: list[tuple[str, bool, str]] = []
 METRICS: dict[str, object] = {}
 # 测试故意制造的错误在日志里留下的记录：最后检查日志时不算前端错误
-EXPECTED_LOG = ["修改批注失败", "批注文件格式有误", "更新版本的 Postil", "批注文件太大"]
+EXPECTED_LOG = ["修改批注失败", "批注文件格式有误", "更新版本的 Postil", "批注文件太大", "同步审阅文件失败"]
 WORK = Path(tempfile.gettempdir())
 MAIN = {"label": None, "page": None}
 
@@ -1319,6 +1319,14 @@ def toast_text(page):
     return page.evaluate("() => document.getElementById('toast').textContent")
 
 
+def wait_menu(page, title: str = ""):
+    """等这一次的菜单显示出来（关掉的菜单只是隐藏、旧节点还在；新菜单要等异步读取完才显示）"""
+    wait_for(lambda: page.evaluate("""(t) => {
+      const m = document.getElementById('menu');
+      return !m.hidden && !!m.querySelector('.menu-item') && (!t || [...m.querySelectorAll('.menu-label')].some((e) => e.textContent.includes(t)));
+    }""", title), what=f"菜单 {title}")
+
+
 def review_cli(app: Postil, *args: str):
     p = subprocess.run([str(app.exe), "review", *args], env=app.env(), capture_output=True, timeout=30, creationflags=0x08000000)
     return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
@@ -1383,7 +1391,7 @@ def t_handoff(app: Postil):
         # ② 审阅文件：批注栏的“审阅文件 ▾” → 生成
         rp = Path(p).with_name("交接.review.md")
         page.click(".doc.active .rail .ai-btn[data-ai='review']")
-        wait_for(lambda: page.evaluate("() => !!document.querySelector('#menu .menu-item')"), what="审阅文件菜单")
+        wait_menu(page)
         menu_click(page, "生成审阅文件")
         wait_for(lambda: rp.exists(), what="生成审阅文件")
         wait_for(lambda: "已生成 交接.review.md（5 条）" in toast_text(page), what="生成提示")
@@ -1438,7 +1446,7 @@ def t_handoff(app: Postil):
         assert get(1)["status"] == "open" and get(3)["status"] == "resolved", "写回审阅文件后不应再被同步改回去"
         menu_items = None
         page.click(".doc.active .rail .ai-btn[data-ai='review']")
-        wait_for(lambda: page.evaluate("() => !!document.querySelector('#menu .menu-item')"), what="审阅文件菜单")
+        wait_menu(page, "AI 已处理")
         menu_items = page.evaluate("() => [...document.querySelectorAll('#menu .menu-item, #menu .menu-label')].map((e) => e.textContent)")
         page.keyboard.press("Escape")
         assert any("AI 已处理 1/5" in m for m in menu_items) and any("更新审阅文件" in m for m in menu_items), menu_items
@@ -1477,6 +1485,190 @@ def t_handoff(app: Postil):
     return f"同步 {METRICS.get('审阅文件改动到批注更新（ms）')}ms"
 
 
+EDGE = {k: f"c_EDGE00000000{k}" for k in range(1, 6)}
+
+
+def edge_comment(cid: str, quote: str, line: int, heading: str, body: str):
+    now = "2026-11-25T10:00:00+08:00"
+    me = {"name": "林工", "kind": "human"}
+    return {
+        "id": cid, "kind": "comment", "priority": None, "status": "open", "scope": "range",
+        "anchor": {"quote": quote, "prefix": "", "suffix": "", "line": line, "endLine": line, "heading": heading, "blockHash": None, "element": None},
+        "suggestion": None, "resolution": None,
+        "thread": [{"id": "m_" + cid[2:], "author": me, "at": now, "body": body}],
+        "createdAt": now, "updatedAt": now,
+    }
+
+
+@case("交给 AI 的边界：复制前先同步、同步失败不交出、审阅文件只读时不能重新打开、同名草稿不动、只找到标题时说明引用的是旧原文、单元格挪动后的行列、模板长度上限")
+def t_handoff_edges(app: Postil):
+    """V0.4.2 review 03 04 08 09 10 12 15：各项分开检查，最后一起报告没过的"""
+    page = MAIN["page"]
+    set_width(page, 1500)
+    page.evaluate(MEM_TEXT_CLIP)
+    clip = lambda: page.evaluate("() => window.__clip")  # noqa: E731
+    bad: list[str] = []
+
+    def check(name, fn):
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001
+            bad.append(f"{name}：{type(e).__name__}: {e}")
+            traceback.print_exc(limit=2)
+
+    def status(path, cid):
+        return next(c for c in read_side(path)["comments"] if c["id"] == cid)
+
+    def shown(cid):
+        return next(c for c in comps(page) if c["id"] == cid)
+
+    p = write_text("立即.md", "# 立即\n\n第一段文字需要修改。\n\n第二段文字也要看看。\n\n第三段文字最后处理。\n")
+    write_side(p, {"version": 1, "file": "立即.md", "comments": [
+        edge_comment(EDGE[1], "第一段文字需要修改", 3, "立即", "改一下"),
+        edge_comment(EDGE[2], "第二段文字也要看看", 5, "立即", "看一下"),
+        edge_comment(EDGE[3], "第三段文字最后处理", 7, "立即", "最后"),
+    ]})
+    rp = Path(p).with_name("立即.review.md")
+    # 同目录里用户自己的同名草稿：生成审阅文件、写回勾选都不能动它们（04）
+    draft = Path(p).with_name("立即.review.md.tmp")
+    side_draft = sidecar(p).with_name("立即.md.comments.json.tmp")
+    draft.write_text("我的草稿", encoding="utf-8")
+    side_draft.write_text("另一份草稿", encoding="utf-8")
+    open_doc(app, page, p)
+    wait_for(lambda: len(comps(page)) == 3 and all(c["located"] for c in comps(page)), what="批注定位")
+    w = ev(page, "cm.writeReview()")
+    assert w and w["status"] == "written" and w["count"] == 3, w
+    text = rp.read_text(encoding="utf-8")
+    try:
+        def copy_right_after_check():
+            # 外部勾上一条，监视器还没来得及同步就复制提示词：不能再交办这一条（08）
+            n0 = len(clip())
+            rp.write_text(text.replace(f"- [ ] **{EDGE[1]}**", f"- [x] **{EDGE[1]}**"), encoding="utf-8", newline="\n")
+            r = ev(page, "cm.copyPrompt()")
+            assert r and r["count"] == 2, r
+            wait_for(lambda: len(clip()) == n0 + 1, what="提示词写进剪贴板")
+            assert EDGE[1] not in clip()[-1] and EDGE[2] in clip()[-1], clip()[-1]
+        check("08 外部勾选后立即复制提示词", copy_right_after_check)
+        wait_for(lambda: shown(EDGE[1])["status"] == "resolved", what="勾上的同步成已解决")
+
+        def cli_stops_when_sync_fails():
+            # 批注文件只读，同步写不进去：命令行不输出提示词，退出码非 0（09）
+            side = sidecar(p)
+            cur = rp.read_text(encoding="utf-8")
+            os.chmod(side, 0o444)
+            try:
+                rp.write_text(cur.replace(f"- [ ] **{EDGE[2]}**", f"- [x] **{EDGE[2]}**"), encoding="utf-8", newline="\n")
+                code, out, err = review_cli(app, p)
+                assert code == 1 and out == "" and "同步审阅文件失败" in err, (code, out, err)
+            finally:
+                os.chmod(side, 0o666)
+            code, out, err = review_cli(app, p)
+            assert code == 0 and EDGE[3] in out and EDGE[2] not in out and EDGE[1] not in out, (code, out, err)
+        check("09 命令行同步失败时不输出提示词", cli_stops_when_sync_fails)
+        wait_for(lambda: shown(EDGE[2])["status"] == "resolved", what="命令行同步后刷新")
+
+        def reopen_needs_writable_review():
+            # 审阅文件只读：重新打开失败并提示，刷新后仍是已解决，两份文件一致；恢复可写后可以重新打开（03）
+            before = rp.read_bytes()
+            assert f"- [x] **{EDGE[1]}**".encode() in before
+            os.chmod(rp, 0o444)
+            try:
+                ok = ev(page, "cm.reopen(a)", EDGE[1])
+                assert ok is False, ok
+                wait_for(lambda: "没有重新打开" in toast_text(page), what="重新打开失败的提示")
+                ev(page, "cm.load()")
+                time.sleep(0.5)
+                c1 = status(p, EDGE[1])
+                assert c1["status"] == "resolved" and shown(EDGE[1])["status"] == "resolved", c1
+                assert rp.read_bytes() == before
+            finally:
+                os.chmod(rp, 0o666)
+            assert ev(page, "cm.reopen(a)", EDGE[1]) is True
+            wait_for(lambda: f"- [ ] **{EDGE[1]}**" in rp.read_text(encoding="utf-8"), what="审阅文件取消勾选")
+            ev(page, "cm.load()")
+            time.sleep(0.5)
+            assert status(p, EDGE[1])["status"] == "open" and shown(EDGE[1])["status"] == "open"
+        check("03 审阅文件只读时重新打开", reopen_needs_writable_review)
+
+        def drafts_untouched():
+            assert draft.read_text(encoding="utf-8") == "我的草稿", draft.read_text(encoding="utf-8")
+            assert side_draft.read_text(encoding="utf-8") == "另一份草稿", side_draft.read_text(encoding="utf-8")
+            assert "我的草稿" not in text
+        check("04 同名临时草稿", drafts_untouched)
+
+        def heading_only_says_old_quote():
+            # 批注的整句删掉了，只能定位到所属的标题：说明引用的是批注时的原文（10）
+            p3 = write_text("删句.md", "## 原章节\n\n另一段完全不同的内容，写的是别的事情。\n")
+            write_side(p3, {"version": 1, "file": "删句.md", "comments": [edge_comment(EDGE[4], "这句话会被整句删掉", 3, "原章节", "这句要改")]})
+            open_doc(app, page, p3)
+            wait_for(lambda: len(comps(page)) == 1 and comps(page)[0]["id"] == EDGE[4], what="打开删句.md")
+            time.sleep(0.3)
+            loc = ev(page, "cm.aiLocs()[a]", EDGE[4])
+            assert loc and loc.get("changed") and loc.get("line") == 1 and not loc.get("quote"), loc
+            w = ev(page, "cm.writeReview()")
+            assert w and w["status"] == "written", w
+            t = Path(p3).with_name("删句.review.md").read_text(encoding="utf-8")
+            assert f"- [ ] **{EDGE[4]}** · 第 1 行 · 原章节\n  > 这句话会被整句删掉\n" in t, t
+            assert "注意：原文已变化，现在只能定位到所在的段落或标题；上面引用的是批注时的原文" in t, t
+        check("10 只定位到标题", heading_only_says_old_quote)
+
+        def moved_cell_label():
+            # 被批注的单元格从第 1 行第 1 列挪到第 2 行第 2 列：行号和行列都按现在的（12）
+            p4 = write_text("表格.md", "# 表\n\n| 名称 | 值 |\n| --- | --- |\n| 唯一的数值 | 甲 |\n| 乙 | 丙 |\n")
+            open_doc(app, page, p4)
+            wait_for(lambda: page.evaluate("() => [...window.__postil.cm().v.content.querySelectorAll('td')].length") == 4, what="表格渲染")
+            cid = page.evaluate("""() => {
+              const cm = window.__postil.cm();
+              const td = [...cm.v.content.querySelectorAll('td')].find((x) => x.textContent.trim() === '唯一的数值');
+              return cm.add({ scope: 'element', anchor: cm.anchorForCell(td), body: '核对这个值' });
+            }""")
+            wait_for(lambda: len(comps(page)) == 1 and comps(page)[0]["located"], what="单元格批注")
+            side = read_side(p4)
+            p5 = write_text("表格2.md", "# 表\n\n| 名称 | 值 |\n| --- | --- |\n| 甲 | 乙 |\n| 丙 | 唯一的数值 |\n")
+            side["file"] = "表格2.md"
+            write_side(p5, side)
+            open_doc(app, page, p5)
+            wait_for(lambda: len(comps(page)) == 1 and comps(page)[0]["located"], what="挪动后定位")
+            time.sleep(0.3)
+            loc = ev(page, "cm.aiLocs()[a]", cid)
+            assert loc and loc.get("line") == 6 and loc.get("target") == "表格第 2 行第 2 列", loc
+            w = ev(page, "cm.writeReview()")
+            assert w and w["status"] == "written", w
+            t = Path(p5).with_name("表格2.review.md").read_text(encoding="utf-8")
+            assert f"- [ ] **{cid}** · 第 6 行 · 表 · 表格第 2 行第 2 列\n" in t, t
+            n0 = len(clip())
+            ev(page, "cm.copyPrompt()")
+            wait_for(lambda: len(clip()) == n0 + 1, what="提示词写进剪贴板")
+            assert "第 6 行（表） · 表格第 2 行第 2 列" in clip()[-1], clip()[-1]
+        check("12 单元格挪动", moved_cell_label)
+
+        def template_length():
+            # 模板最多 20,000 字：多一个字时对话框不关、设置不变；正好 20,000 字可以保存；后端同样拒绝（15）
+            page.evaluate("() => { window.__postil.run('promptTemplate'); }")
+            wait_for(lambda: (page.evaluate("() => window.__postil.dialog()") or {}).get("title") == "复制为提示词的模板", what="模板对话框")
+            head = "改 {name}"
+            long = head + "字" * (20001 - len(head))
+            page.evaluate("(t) => window.__postil.answer('ok', t)", long)
+            wait_for(lambda: "最多 20000 字" in (page.evaluate("() => window.__postil.dialog()") or {}).get("error", ""), what="长度错误提示")
+            assert page.evaluate("() => window.__postil.settings().comments.promptTemplate") == ""
+            page.evaluate("(t) => window.__postil.answer('ok', t)", head + "字" * (20000 - len(head)))
+            wait_for(lambda: len(page.evaluate("() => window.__postil.settings().comments.promptTemplate")) == 20000, what="20,000 字可以保存")
+            e = page.evaluate("(t) => window.__TAURI__.core.invoke('set_settings', { patch: { comments: { promptTemplate: t } } }).then(() => 'ok', (e) => String(e))", long)
+            assert "没有保存" in e, e
+            assert len(page.evaluate("() => window.__postil.settings().comments.promptTemplate")) == 20000
+        check("15 模板长度", template_length)
+    finally:
+        if page.evaluate("() => window.__postil.dialog()"):
+            page.evaluate("() => window.__postil.answer('cancel')")
+        page.evaluate("() => window.__TAURI__.core.invoke('set_settings', { patch: { comments: { promptTemplate: '' } } })")
+        page.evaluate("() => window.__postil.useTextClipboard(null)")
+        for f in (sidecar(p), rp):
+            if f.exists():
+                os.chmod(f, 0o666)
+    assert not bad, "\n".join(bad)
+    return f"{7 - len(bad)}/7 项"
+
+
 @case("日志里没有前端错误")
 def t_no_errors(app: Postil):
     log = app.log_text()
@@ -1501,7 +1693,7 @@ def main():
         t_create(app)
         if not app.alive():
             raise SystemExit("应用没有启动")
-        for t in (t_suggest, t_thread, t_external, t_lock, t_relocate, t_narrow, t_prefs, t_persist, t_handoff, t_no_errors):
+        for t in (t_suggest, t_thread, t_external, t_lock, t_relocate, t_narrow, t_prefs, t_persist, t_handoff, t_handoff_edges, t_no_errors):
             if not app.alive():
                 raise SystemExit("应用意外退出")
             t(app)
