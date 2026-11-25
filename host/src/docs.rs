@@ -66,34 +66,88 @@ pub fn is_supported(path: &Path) -> bool {
     TYPES.iter().any(|t| t.0 == ext)
 }
 
-pub fn read_doc(path: &str, forced: Option<&str>) -> Result<DocData, String> {
-    let p = Path::new(path);
-    let meta = fs::metadata(p).map_err(|e| io_msg(&e))?;
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckRes {
+    /// unchanged：内容没变；changed：内容变了（include_doc 为真时带 doc）；deleted：文件已不在磁盘上
+    pub status: &'static str,
+    pub hash: Option<String>,
+    pub doc: Option<DocData>,
+}
+
+enum ReadErr {
+    NotFound,
+    Msg(String),
+}
+
+fn read_doc_bytes(p: &Path) -> Result<(Vec<u8>, u64), ReadErr> {
+    let meta = metadata_retry(p).map_err(|e| if e.kind() == io::ErrorKind::NotFound { ReadErr::NotFound } else { ReadErr::Msg(io_msg(&e)) })?;
     if meta.is_dir() {
-        return Err("这是一个文件夹".into());
+        return Err(ReadErr::Msg("这是一个文件夹".into()));
     }
     if meta.len() > MAX_BYTES {
-        return Err(format!("文件太大（{} MB），超过 {} MB 的上限", meta.len() / 1024 / 1024, MAX_BYTES / 1024 / 1024));
+        return Err(ReadErr::Msg(format!(
+            "文件太大（{} MB），超过 {} MB 的上限",
+            meta.len() / 1024 / 1024,
+            MAX_BYTES / 1024 / 1024
+        )));
     }
-    let bytes = read_retry(p).map_err(|e| io_msg(&e))?;
-    let d = decode(&bytes, forced);
+    let bytes = read_retry(p).map_err(|e| if e.kind() == io::ErrorKind::NotFound { ReadErr::NotFound } else { ReadErr::Msg(io_msg(&e)) })?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(ReadErr::Msg(format!(
+            "文件太大（{} MB），超过 {} MB 的上限",
+            bytes.len() as u64 / 1024 / 1024,
+            MAX_BYTES / 1024 / 1024
+        )));
+    }
+    let mtime = fs::metadata(p).map(|m| mtime_of(&m)).unwrap_or_else(|_| mtime_of(&meta));
+    Ok((bytes, mtime))
+}
+
+fn build_doc(path: &str, bytes: &[u8], mtime: u64, forced: Option<&str>) -> DocData {
+    let p = Path::new(path);
+    let d = decode(bytes, forced);
     let (kind, lang, readonly) = kind_of(p);
-    let mtime = mtime_of(&meta);
-    let hash = hash_bytes(&bytes);
-    Ok(DocData {
+    let hash = hash_bytes(bytes);
+    DocData {
         path: path.to_string(),
         eol: detect_eol(&d.text).into(),
         text: d.text,
         encoding: d.name,
         bom: d.bom,
         lossy: d.lossy,
-        size: meta.len(),
+        size: bytes.len() as u64,
         mtime,
         kind: kind.into(),
         lang: lang.into(),
         readonly,
         hash,
-    })
+    }
+}
+
+pub fn read_doc(path: &str, forced: Option<&str>) -> Result<DocData, String> {
+    let (bytes, mtime) = read_doc_bytes(Path::new(path)).map_err(|e| match e {
+        ReadErr::NotFound => "文件不存在".into(),
+        ReadErr::Msg(m) => m,
+    })?;
+    Ok(build_doc(path, &bytes, mtime, forced))
+}
+
+/// F6 外部变化检查：每次按路径重新读取并重试占用（12 次 × 50ms）；
+/// 指纹和 expect_hash 一致时直接返回 unchanged，不解码也不跨 IPC 传全文；
+/// include_doc 为 false（标签有未保存修改或已暂停自动重载）时只回报有没有变化，不传全文
+pub fn check_doc(path: &str, expect_hash: Option<&str>, forced: Option<&str>, include_doc: bool) -> Result<CheckRes, String> {
+    let (bytes, mtime) = match read_doc_bytes(Path::new(path)) {
+        Ok(x) => x,
+        Err(ReadErr::NotFound) => return Ok(CheckRes { status: "deleted", hash: None, doc: None }),
+        Err(ReadErr::Msg(m)) => return Err(m),
+    };
+    let hash = hash_bytes(&bytes);
+    if expect_hash.is_some_and(|h| h == hash) {
+        return Ok(CheckRes { status: "unchanged", hash: Some(hash), doc: None });
+    }
+    let doc = if include_doc { Some(build_doc(path, &bytes, mtime, forced)) } else { None };
+    Ok(CheckRes { status: "changed", hash: Some(hash), doc })
 }
 
 fn mtime_of(meta: &fs::Metadata) -> u64 {
@@ -105,20 +159,36 @@ pub fn hash_bytes(b: &[u8]) -> String {
     format!("{}-{:016x}", b.len(), crate::util::fnv64(b))
 }
 
+fn read_busy(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(32) | Some(33) | Some(5)) || e.kind() == io::ErrorKind::PermissionDenied
+}
+
+fn metadata_retry(p: &Path) -> io::Result<fs::Metadata> {
+    let mut last = None;
+    for _ in 0..12 {
+        match fs::metadata(p) {
+            Ok(m) => return Ok(m),
+            Err(e) if read_busy(&e) => {
+                last = Some(e);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap())
+}
+
 /// 文件被占用（例如 AI 工具正在写入）时有限次重试：12 次、间隔 50ms（F6-01）
 pub(crate) fn read_retry(p: &Path) -> std::io::Result<Vec<u8>> {
     let mut last = None;
     for _ in 0..12 {
         match fs::read(p) {
             Ok(b) => return Ok(b),
-            Err(e) => {
-                let busy = matches!(e.raw_os_error(), Some(32) | Some(33)) || e.kind() == std::io::ErrorKind::PermissionDenied;
-                if !busy {
-                    return Err(e);
-                }
+            Err(e) if read_busy(&e) => {
                 last = Some(e);
                 std::thread::sleep(Duration::from_millis(50));
             }
+            Err(e) => return Err(e),
         }
     }
     Err(last.unwrap())
@@ -842,5 +912,64 @@ mod tests {
         assert_eq!(kind_of(Path::new("flow.mmd")).0, "mermaid");
         assert_eq!(kind_of(Path::new("d.json")), ("code", "json", false));
         assert!(!is_supported(Path::new("a.exe")));
+    }
+
+    #[test]
+    fn check_doc_statuses() {
+        let d = tmp_dir("check");
+        let f = d.join("doc.md");
+        fs::write(&f, b"# v1\n").unwrap();
+        let s = f.to_string_lossy().to_string();
+        let h1 = hash_bytes(b"# v1\n");
+        // 未变化：不返回 doc
+        let r = check_doc(&s, Some(&h1), None, true).unwrap();
+        assert_eq!(r.status, "unchanged");
+        assert_eq!(r.hash.as_deref(), Some(h1.as_str()));
+        assert!(r.doc.is_none());
+        // 已变化：include_doc = false 只回报指纹；include_doc = true 返回完整 DocData
+        fs::write(&f, b"# v2\n").unwrap();
+        let h2 = hash_bytes(b"# v2\n");
+        let r = check_doc(&s, Some(&h1), None, false).unwrap();
+        assert_eq!(r.status, "changed");
+        assert_eq!(r.hash.as_deref(), Some(h2.as_str()));
+        assert!(r.doc.is_none());
+        let r = check_doc(&s, Some(&h1), None, true).unwrap();
+        assert_eq!(r.status, "changed");
+        let doc = r.doc.expect("应返回文档内容");
+        assert_eq!(doc.text, "# v2\n");
+        assert_eq!(doc.hash, h2);
+        assert_eq!(doc.size, 5);
+        // 已删除
+        fs::remove_file(&f).unwrap();
+        let r = check_doc(&s, Some(&h2), None, true).unwrap();
+        assert_eq!(r.status, "deleted");
+        assert!(r.hash.is_none() && r.doc.is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_retries_while_exclusively_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = tmp_dir("lock-retry");
+        let f = d.join("busy.md");
+        fs::write(&f, b"# initial\n").unwrap();
+        // 独占打开（share_mode = 0），约 180ms 后写入新内容并释放：read_retry（12 次 × 50ms）应自动重试成功
+        let f2 = f.clone();
+        let holder = std::thread::spawn(move || {
+            let mut fh = fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&f2).unwrap();
+            std::thread::sleep(Duration::from_millis(180));
+            use std::io::{Seek, SeekFrom};
+            fh.set_len(0).unwrap();
+            fh.seek(SeekFrom::Start(0)).unwrap();
+            fh.write_all(b"# unlocked\n").unwrap();
+            fh.flush().unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        let r = check_doc(&f.to_string_lossy(), Some(&hash_bytes(b"# initial\n")), None, true).unwrap();
+        holder.join().unwrap();
+        assert_eq!(r.status, "changed");
+        assert_eq!(r.doc.unwrap().text, "# unlocked\n");
+        let _ = fs::remove_dir_all(&d);
     }
 }

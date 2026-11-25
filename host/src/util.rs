@@ -116,11 +116,19 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     Err(last.unwrap())
 }
 
-/// 路径比较用的键：Windows 上不区分大小写、统一分隔符
+/// 路径比较用的键：Windows 上不区分大小写、统一分隔符、去掉 `\\?\` 扩展前缀
 pub fn path_key(p: &str) -> String {
     #[cfg(windows)]
     {
-        p.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+        let s = p.replace('/', "\\");
+        let s = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            s
+        };
+        s.trim_end_matches('\\').to_lowercase()
     }
     #[cfg(not(windows))]
     {
@@ -212,6 +220,10 @@ mod tests {
     #[test]
     fn keys() {
         #[cfg(windows)]
-        assert_eq!(path_key(r"C:\A\B.md"), path_key("c:/a/b.md"));
+        {
+            assert_eq!(path_key(r"C:\A\B.md"), path_key("c:/a/b.md"));
+            assert_eq!(path_key(r"\\?\C:\A\B.md"), path_key(r"C:\A\B.md"));
+            assert_eq!(path_key(r"\\?\UNC\srv\share\A.md"), path_key(r"\\srv\share\a.md"));
+        }
     }
 }

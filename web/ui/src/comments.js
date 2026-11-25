@@ -114,31 +114,37 @@ export class Comments {
   }
 
   // ---------- 读写 ----------
-  async load() {
-    const path = this.path;
-    if (!path) return;
-    const my = ++this.reqSeq;
-    let s;
-    try {
-      s = await invoke('comments_load', { path });
-    } catch (e) {
+  /** 读取旁路批注（与 apply 串行排队，避免监视触发的旧快照覆盖刚落盘的修改） */
+  load() {
+    const run = async () => {
+      const path = this.path;
+      if (!path || this.v.disposed) return;
+      const my = ++this.reqSeq;
+      let s;
+      try {
+        s = await invoke('comments_load', { path });
+      } catch (e) {
+        if (path !== this.path || this.v.disposed || my < this.accepted) return;
+        this.accepted = my;
+        this.error = String(e);
+        this.loaded = true;
+        this.list = [];
+        this.hash = null;
+        this.afterChange();
+        return;
+      }
       if (path !== this.path || this.v.disposed || my < this.accepted) return;
       this.accepted = my;
-      this.error = String(e);
+      const was = this.error;
+      this.error = null;
+      this.readonly = !!s.readonly;
       this.loaded = true;
-      this.list = [];
-      this.hash = null;
-      this.afterChange();
-      return;
-    }
-    if (path !== this.path || this.v.disposed || my < this.accepted) return;
-    this.accepted = my;
-    const was = this.error;
-    this.error = null;
-    this.readonly = !!s.readonly;
-    this.loaded = true;
-    if (s.hash === this.hash && !was) return;
-    this.setSnapshot(s);
+      if (s.hash === this.hash && !was) return;
+      this.setSnapshot(s);
+    };
+    const p = this.busy.then(run, run);
+    this.busy = p.catch(() => {});
+    return p;
   }
 
   setSnapshot(s) {
@@ -293,6 +299,7 @@ export class Comments {
   /** 放弃未保存的文档修改时，把本轮尚未落盘的“已应用修改建议”重新打开 */
   async discardApplied() {
     if (!this.applied.size) return;
+    await this.busy;
     const ops = [];
     const at = nowIso();
     for (const [id, resAt] of this.applied) {

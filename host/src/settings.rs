@@ -18,6 +18,10 @@ pub fn defaults() -> Value {
             "author": "",
             // 复制为提示词的模板（F5.1 ①、PRD §8.4）；空字符串表示默认模板（review.rs 的 DEFAULT_TEMPLATE）
             "promptTemplate": ""
+        },
+        "follow": {
+            // 文件被外部修改时静默自动重载（F6-02）
+            "autoReload": true
         }
     })
 }
@@ -78,6 +82,13 @@ pub fn sanitize(v: &mut Value) {
     cm.insert("author".into(), json!(author));
     let tpl = cm.get("promptTemplate").and_then(Value::as_str).filter(|s| s.chars().count() <= TEMPLATE_MAX).unwrap_or("").to_string();
     cm.insert("promptTemplate".into(), json!(tpl));
+    if !out["follow"].is_object() {
+        out["follow"] = def["follow"].clone();
+    }
+    let fl = out["follow"].as_object_mut().expect("follow 是对象");
+    if !fl.get("autoReload").is_some_and(Value::is_boolean) {
+        fl.insert("autoReload".into(), def["follow"]["autoReload"].clone());
+    }
     *v = out;
 }
 
@@ -134,5 +145,15 @@ mod tests {
         let e = check_patch(&json!({ "comments": { "promptTemplate": "模".repeat(TEMPLATE_MAX + 1) } })).unwrap_err();
         assert!(e.contains("最多 20000 字") && e.contains("没有保存"), "{e}");
         assert!(check_patch(&json!({ "editor": { "wordWrap": false } })).is_ok());
+        // 跟随：autoReload 布尔值，非法值回退 true
+        let mut f = json!({ "follow": { "autoReload": false } });
+        sanitize(&mut f);
+        assert_eq!(f["follow"]["autoReload"], json!(false));
+        let mut f = json!({ "follow": { "autoReload": "no" } });
+        sanitize(&mut f);
+        assert_eq!(f["follow"]["autoReload"], json!(true));
+        let mut f = json!({ "follow": 123 });
+        sanitize(&mut f);
+        assert_eq!(f["follow"]["autoReload"], json!(true));
     }
 }

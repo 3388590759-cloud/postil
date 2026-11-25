@@ -111,7 +111,127 @@ function updateCmtCount(v) {
   $('#cmt-btn').classList.toggle('has', !!(n && n.open));
 }
 
-const pathKey = (p) => String(p).replace(/\//g, '\\').toLowerCase();
+const pathKey = (p) => {
+  let s = String(p || '').replace(/\//g, '\\');
+  if (s.startsWith('\\\\?\\UNC\\')) s = '\\\\' + s.slice(8);
+  else if (s.startsWith('\\\\?\\')) s = s.slice(4);
+  return s.replace(/\\+$/, '').toLowerCase();
+};
+
+// ---------- AI 跟随（F6） ----------
+/** 每个已打开文档的监视方式：pathKey → native | poll | off */
+const watchModes = new Map();
+let lastAutoReload = true;
+
+function watchModeOf(path) {
+  return path ? (watchModes.get(pathKey(path)) || null) : null;
+}
+
+function applyWatchModes(modes) {
+  watchModes.clear();
+  if (modes && typeof modes === 'object') {
+    for (const [k, v] of Object.entries(modes)) watchModes.set(pathKey(k), v);
+  }
+  updateFollowStatus(activeView());
+}
+
+/** 磁盘上的文档发生了外部变化（Rust 200ms 防抖或轮询上报）：逐个匹配的标签检查并按需静默重载 */
+function docsChanged({ paths }) {
+  const keys = new Set((paths || []).map(pathKey));
+  for (const t of mgr.tabs) {
+    if (t.view && t.path && keys.has(pathKey(t.path))) t.view.checkExternal({ reason: 'watch' });
+  }
+}
+
+function updateFollowStatus(view) {
+  const b = $('#sb-follow');
+  if (!b) return;
+  b.classList.remove('sb-follow-on', 'sb-warn', 'sb-info');
+  if (!view || !view.data) {
+    b.textContent = '';
+    b.title = 'AI 跟随状态';
+    return;
+  }
+  const st = view.externalState;
+  const on = !settings.follow || settings.follow.autoReload !== false;
+  const mode = watchModeOf(view.tab.path);
+  if (st === 'deleted') {
+    b.textContent = '文件已删除';
+    b.classList.add('sb-warn');
+    b.title = '磁盘上的文件已被外部删除或移走：点击查看操作';
+  } else if (st === 'modified') {
+    b.textContent = '外部已修改';
+    b.classList.add('sb-warn');
+    b.title = '磁盘上的文件已被外部修改，当前有未保存的修改：点击处理或重载';
+  } else if (st === 'error') {
+    b.textContent = '读取受阻';
+    b.classList.add('sb-warn');
+    b.title = `外部修改后读取失败（${view.externalErr || '文件被占用'}）：点击重试`;
+  } else if (!on) {
+    b.textContent = st === 'pending' ? '有外部更新' : '跟随已暂停';
+    if (st === 'pending') b.classList.add('sb-info');
+    b.title = st === 'pending' ? '自动重载已暂停，磁盘上的文件已有更新：点击重载或恢复' : '自动重载已暂停：点击恢复或立即重载';
+  } else if (mode === 'poll') {
+    b.textContent = '轮询跟随';
+    b.classList.add('sb-follow-on');
+    b.title = 'AI 跟随中（轮询模式，用于网络盘或系统监视回退）：点击管理';
+  } else if (mode === 'off') {
+    b.textContent = '未监视';
+    b.title = '当前无法监视该文件所在的文件夹：点击手动重载';
+  } else {
+    b.textContent = '跟随中';
+    b.classList.add('sb-follow-on');
+    b.title = 'AI 跟随中（监视父目录，外部修改自动重载）：点击暂停或立即重载';
+  }
+}
+
+function toggleAutoReload() {
+  const next = !(settings.follow && settings.follow.autoReload !== false);
+  return setSettings({ follow: { autoReload: next } }).then(() => {
+    toast(next ? '已恢复自动重载' : '已暂停自动重载', { ms: 1800 });
+  }, (e) => toast(String(e), { error: true }));
+}
+
+async function manualReload(v) {
+  if (!v || !v.tab.path) return false;
+  if (v.dirty) {
+    const r = await choose({
+      title: '放弃修改并重新加载？',
+      message: `“${basename(v.tab.path)}”有未保存的修改。重新加载会丢弃这些修改，改用磁盘上的最新版本。`,
+      buttons: [{ id: 'go', label: '丢弃修改并重载', danger: true }, { id: 'cancel', label: '取消', primary: true }],
+      cancel: 'cancel',
+    });
+    if (r !== 'go' || v.disposed) return false;
+    await v.discard();
+  }
+  const changed = await v.checkExternal({ force: true, reason: 'manual' });
+  if (changed) toast('已重新加载', { ms: 1400 });
+  else if (!v.externalState) toast('已是最新版本', { ms: 1400 });
+  return changed;
+}
+
+function followMenu() {
+  const v = activeView();
+  if (!v || !v.data) return;
+  const mode = watchModeOf(v.tab.path);
+  const on = !settings.follow || settings.follow.autoReload !== false;
+  const modeDesc = mode === 'poll' ? '轮询监视（网络盘 / 回退）' : mode === 'off' ? '未监视（目录不可用）' : '父目录监视（200ms 防抖）';
+  let title = `AI 跟随：${modeDesc}`;
+  if (v.externalState === 'deleted') title = '文件已被外部删除或移走';
+  else if (v.externalState === 'modified') title = '文件已被外部修改（你有未保存的修改）';
+  else if (v.externalState === 'error') title = `读取受阻：${v.externalErr || '文件被占用'}`;
+  else if (!on) title = v.externalState === 'pending' ? '自动重载已暂停（磁盘上有更新）' : '自动重载已暂停';
+  const r = $('#sb-follow').getBoundingClientRect();
+  const items = [
+    { title },
+    { label: '自动重载', checked: on, action: () => toggleAutoReload() },
+    { label: '立即重新加载', action: () => manualReload(v) },
+  ];
+  if (v.dirty && (v.externalState === 'modified' || v.externalState === 'deleted')) {
+    items.push({ sep: true }, { label: '保存并处理冲突…', action: () => saveView(v) });
+  }
+  showMenu(items, { x: r.left, y: r.top - 4 });
+}
 
 /** 别的窗口、AI 或其他程序改了批注文件：对应的标签重新读取 */
 function commentsChanged({ paths }) {
@@ -163,7 +283,15 @@ function newComment() {
 }
 
 onSettings(() => {
-  for (const t of mgr.tabs) if (t.view) t.view.applySettings();
+  const autoNow = !settings.follow || settings.follow.autoReload !== false;
+  const resumed = !lastAutoReload && autoNow;
+  lastAutoReload = autoNow;
+  for (const t of mgr.tabs) {
+    if (!t.view) continue;
+    t.view.applySettings();
+    if (resumed && !t.view.dirty && (t.view.data || t.view.error)) t.view.checkExternal({ reason: 'resume' });
+  }
+  updateChrome(mgr.active());
 });
 
 let lastTitle = '';
@@ -197,6 +325,7 @@ function updateChrome(t) {
   $('#sb-words').textContent = !s ? '' : s.lines != null ? `${fmtInt(s.lines)} 行` : `${fmtInt(s.chars)} 字 · 约 ${s.minutes} 分钟`;
   $('#sb-zoom').textContent = d ? Math.round((tab.zoom || 1) * 100) + '%' : '';
   $('#cmt-btn').disabled = !d;
+  updateFollowStatus(view);
   updateCmtCount(view);
   updatePos(view);
 }
@@ -319,6 +448,8 @@ function runCommand(name) {
     case 'gotoLine': return gotoLine();
     case 'save': return save();
     case 'saveAs': return save({ as: true });
+    case 'reload': { const v = activeView(); return v ? manualReload(v) : null; }
+    case 'autoReload': return toggleAutoReload();
     case 'sidebar': return sidebar.toggle();
     case 'wordWrap': return setSettings({ editor: { wordWrap: !settings.editor.wordWrap } }).catch((e) => toast(String(e), { error: true }));
     case 'newComment': return newComment();
@@ -355,6 +486,7 @@ function mainMenu() {
     { sep: true },
     { label: '保存', kbd: 'Ctrl+S', disabled: !doc, action: () => runCommand('save') },
     { label: '另存为…', kbd: 'Ctrl+Shift+S', disabled: !doc, action: () => runCommand('saveAs') },
+    { label: '重新加载', disabled: !doc, action: () => runCommand('reload') },
     { sep: true },
     { label: '查找…', kbd: 'Ctrl+F', disabled: !doc, action: () => runCommand('find') },
     { label: '替换…', kbd: 'Ctrl+H', disabled: !src || v.data.readonly, action: () => { if (v.tab.mode === 'split') v.editor && v.editor.focus(); runCommand('replace'); } },
@@ -381,6 +513,9 @@ function mainMenu() {
     { label: '自动保存：关闭', checked: auto === 'off', action: () => setAutoSave('off') },
     { label: `自动保存：停止输入 ${settings.editor.autoSaveDelay / 1000} 秒后`, checked: auto === 'afterDelay', action: () => setAutoSave('afterDelay') },
     { label: '自动保存：窗口失去焦点时', checked: auto === 'onBlur', action: () => setAutoSave('onBlur') },
+    { sep: true },
+    { title: 'AI 跟随' },
+    { label: '自动重载', checked: !settings.follow || settings.follow.autoReload !== false, action: () => runCommand('autoReload') },
     { sep: true },
     { label: '设为默认打开方式…', action: () => runCommand('fileTypes') },
     { sep: true },
@@ -630,22 +765,28 @@ $('#sb-zoom').addEventListener('click', () => zoomBy(0));
 $('#sb-enc').addEventListener('click', encodingMenu);
 $('#sb-eol').addEventListener('click', eolMenu);
 $('#sb-pos').addEventListener('click', () => runCommand('gotoLine'));
+$('#sb-follow').addEventListener('click', followMenu);
 $('#sb-cmt').addEventListener('click', () => runCommand('commentList'));
 $('#cmt-btn').addEventListener('click', () => runCommand('rail'));
-// 回到窗口时重新读一下当前文档的批注（网盘同步、监视漏掉的变化）
-window.addEventListener('focus', () => { const v = activeView(); if (v && v.data) v.cmts.load(); });
+// 回到窗口时重新核对当前文档及批注（网盘同步、网络盘或系统监视漏掉的变化）
+window.addEventListener('focus', () => {
+  const v = activeView();
+  if (!v) return;
+  if (v.data) v.cmts.load();
+  if (v.data || v.error) v.checkExternal({ reason: 'focus' });
+});
 
 // ---------- 来自 Rust 的事件 ----------
 function dropOverlay(state) {
   $('#drop-overlay').hidden = state !== 'enter';
 }
 
-/** 别的窗口保存了同一文件：这里没有未保存修改的标签重新读取，内容保持一致 */
+/** 别的窗口保存了同一文件：这里没有未保存修改的标签按锚点块静默重载，有未保存修改的标出外部已修改 */
 function docSaved({ path }) {
-  const key = String(path).replace(/\//g, '\\').toLowerCase();
+  const key = pathKey(path);
   for (const t of mgr.tabs) {
-    if (!t.view || !t.view.data || t.view.dirty || t.view.saving) continue;
-    if (String(t.path).replace(/\//g, '\\').toLowerCase() === key) t.view.reload(t.encoding);
+    if (!t.view || !t.view.data || t.view.saving) continue;
+    if (pathKey(t.path) === key) t.view.checkExternal({ reason: 'peer-save' });
   }
 }
 
@@ -661,12 +802,16 @@ async function boot() {
     on('postil://close-request', async () => { await ready; mgr.confirmCloseWindow(); }),
     on('postil://settings', (p) => applySettings(p)),
     on('postil://doc-saved', async (p) => { await ready; docSaved(p); }),
+    on('postil://docs-changed', async (p) => { await ready; docsChanged(p); }),
+    on('postil://watch-status', async (p) => { await ready; applyWatchModes(p && p.modes); }),
     on('postil://comments', async (p) => { await ready; commentsChanged(p); }),
     on('postil://review', async (p) => { await ready; reviewSynced(p); }),
   ]);
   init = await invoke('init_window');
   cmtUi.user = init.user || '';
+  applyWatchModes(init.watchStatus);
   applySettings(init.settings);
+  lastAutoReload = !settings.follow || settings.follow.autoReload !== false;
   mgr.workspace = init.workspace || null;
   sidebar.restore(init.side);
   if (init.tabs.length) {
@@ -708,6 +853,8 @@ window.__postil = {
       renderMs: v ? v.renderMs : null, renderSeq: v ? v.renderSeq : null, gated: v ? v.gated : null,
       srcCursor: cur ? cur.line : null, srcCol: cur ? cur.col : null, size: v && v.data ? v.data.size : null,
       editor: !!(v && v.editor), dirty: !!(v && v.dirty), eolOverride: v ? v.eolOverride : null, hash: v && v.data ? v.data.hash : null,
+      reloadCount: v ? v.reloadCount : 0, reloadedAt: v ? v.reloadedAt : null, externalState: v ? v.externalState : null,
+      watchMode: t.path ? watchModeOf(t.path) : null,
     };
   },
   /** 当前标签的编辑器状态 */
@@ -752,6 +899,10 @@ window.__postil = {
   commentUi: () => ({ ...cmtUi }),
   /** 交给 AI：文字剪贴板换成内存出口（测试用，null 恢复系统剪贴板） */
   useTextClipboard,
+  /** AI 跟随诊断与控制（F6） */
+  watchModes: () => Object.fromEntries(watchModes),
+  reload: () => { const v = activeView(); return v ? manualReload(v) : null; },
+  checkExternal: (opts) => { const v = activeView(); return v ? v.checkExternal(opts) : null; },
 };
 
 boot().catch((e) => {

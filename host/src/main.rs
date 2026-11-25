@@ -141,6 +141,8 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::show_window,
             commands::report_window,
             commands::read_doc,
+            commands::check_doc,
+            commands::watch_status,
             commands::list_dir,
             commands::open_paths,
             commands::pick_and_open,
@@ -180,6 +182,9 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             let handle = app.handle().clone();
             let h2 = handle.clone();
             app.manage(watch::Watch::start(move |ch| {
+                if !ch.docs.is_empty() {
+                    wm::broadcast(&h2, wm::EV_DOCS_CHANGED, serde_json::json!({ "paths": ch.docs }), None);
+                }
                 if !ch.comments.is_empty() {
                     wm::broadcast(&h2, wm::EV_COMMENTS, serde_json::json!({ "paths": ch.comments }), None);
                 }

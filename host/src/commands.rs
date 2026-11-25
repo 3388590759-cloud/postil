@@ -30,6 +30,8 @@ pub struct InitData {
     settings: Value,
     /// 系统用户名：批注作者名的默认值（F4.1）
     user: String,
+    /// 各已打开文档当前的监视方式（path_key → native | poll | off）
+    watch_status: HashMap<String, crate::watch::WatchMode>,
 }
 
 /// 系统用户名（Windows 的 USERNAME，其他平台的 USER）
@@ -65,6 +67,7 @@ pub fn init_window<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>) -> R
         windows: n,
         settings: c.settings.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         user: system_user(),
+        watch_status: app.state::<Arc<Watch>>().watch_modes(),
     };
     drop(st);
     // 就绪前到达的提示：页面先注册监听再调用 init_window，这时发出去一定能收到
@@ -110,11 +113,13 @@ pub fn report_window<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, st
             w.side = Some(s);
         }
     }
-    // 批注文件的监视跟着打开的文档走
+    // 文档、批注和审阅文件的监视跟着打开的文档走
     let docs: Vec<String> = st.windows.iter().flat_map(|w| w.tabs.iter().filter_map(|t| t.path.clone())).collect();
     drop(st);
     c.touch();
-    app.state::<Arc<Watch>>().set_docs(docs);
+    if let Some(modes) = app.state::<Arc<Watch>>().set_docs(docs) {
+        wm::broadcast(&app, wm::EV_WATCH_STATUS, json!({ "modes": modes }), None);
+    }
 }
 
 #[tauri::command]
@@ -126,6 +131,30 @@ pub async fn read_doc<R: Runtime>(app: AppHandle<R>, path: String, encoding: Opt
     tauri::async_runtime::spawn_blocking(move || crate::docs::read_doc(&path, encoding.as_deref()))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// F6 外部变化检查：按路径重新读取并重试占用；指纹未变时直接返回 unchanged，不传全文
+#[tauri::command]
+pub async fn check_doc<R: Runtime>(
+    app: AppHandle<R>,
+    path: String,
+    expect_hash: Option<String>,
+    encoding: Option<String>,
+    include_doc: Option<bool>,
+) -> Result<crate::docs::CheckRes, String> {
+    if let Some(dir) = Path::new(&path).parent() {
+        let _ = app.asset_protocol_scope().allow_directory(dir, true);
+    }
+    let inc = include_doc.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || crate::docs::check_doc(&path, expect_hash.as_deref(), encoding.as_deref(), inc))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// 当前所有已打开文档的监视方式（path_key → native | poll | off）
+#[tauri::command]
+pub fn watch_status<R: Runtime>(app: AppHandle<R>) -> HashMap<String, crate::watch::WatchMode> {
+    app.state::<Arc<Watch>>().watch_modes()
 }
 
 #[tauri::command]
@@ -571,6 +600,8 @@ pub fn debug_state<R: Runtime>(app: AppHandle<R>) -> Value {
         "closed": st.closed.len(),
         "files": st.files.len(),
         "watched": app.state::<Arc<Watch>>().watched(),
+        "polled": app.state::<Arc<Watch>>().polled(),
+        "watchModes": app.state::<Arc<Watch>>().watch_modes(),
     })
 }
 

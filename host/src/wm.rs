@@ -28,6 +28,10 @@ pub const EV_DOC_SAVED: &str = "postil://doc-saved";
 pub const EV_COMMENTS: &str = "postil://comments";
 /// AI 通过审阅文件处理了批注（F5.1 ②）：当前标签是这份文档的窗口提示一下
 pub const EV_REVIEW: &str = "postil://review";
+/// 已打开的文档在磁盘上发生了外部变化（F6-01）：没有未保存修改的标签自动重载，有未保存修改的提示外部变化
+pub const EV_DOCS_CHANGED: &str = "postil://docs-changed";
+/// 文档监视方式发生变化（系统监视 / 轮询 / 未监视）：更新状态栏的跟随状态（F1-08、F6-01）
+pub const EV_WATCH_STATUS: &str = "postil://watch-status";
 
 const DEFAULT_W: f64 = 1120.0;
 const DEFAULT_H: f64 = 800.0;

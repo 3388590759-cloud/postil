@@ -54,6 +54,7 @@ pub fn sidecar_path(doc: &Path) -> Option<PathBuf> {
 }
 
 /// 批注文件 → 文档；不是批注文件时返回 None
+#[cfg(test)]
 pub fn doc_of_sidecar(p: &Path) -> Option<PathBuf> {
     let name = p.file_name()?.to_str()?;
     let doc = name.strip_suffix(SUFFIX).filter(|n| !n.is_empty())?;

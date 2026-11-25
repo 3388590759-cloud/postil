@@ -4,6 +4,7 @@ import { invoke } from './ipc.js';
 
 export const settings = {
   editor: { wordWrap: true, autoSave: 'off', autoSaveDelay: 1000 },
+  follow: { autoReload: true },
 };
 
 const subs = new Set();

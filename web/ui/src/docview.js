@@ -3,7 +3,7 @@
 // 源码编辑（F3）：编辑器按需创建，未保存状态、保存、编码与换行转换、崩溃恢复备份、分屏同步；
 // 批注（F4）：每个视图一个 Comments（comments.js），批注栏放在阅读视图里
 import { invoke, log } from './ipc.js';
-import { el, esc, dirname, debounce, toast, visibleText, linkTip } from './util.js';
+import { el, esc, basename, dirname, debounce, toast, visibleText, linkTip } from './util.js';
 import { renderDocument, toLocalPath, splitHash, slugify } from './render.js';
 import { renderMermaidBlocks } from './mermaid.js';
 import { LineMap, flash } from './linemap.js';
@@ -13,6 +13,8 @@ import { SplitSync } from './sync.js';
 import { saveView } from './save.js';
 import { settings } from './settings.js';
 import { Comments } from './comments.js';
+import { choose } from './dialog.js';
+import { captureAnchor, restoreAnchor, captureSourceAnchor, restoreSourceAnchor } from './follow.js';
 
 const { morphdom } = window.PostilV;
 
@@ -138,6 +140,25 @@ export class DocView {
     this.stats = null;
     /** 切走标签前的位置，切回来时恢复 */
     this.hidePos = null;
+    /** 切走标签前捕获的锚点块与源码行：后台自动重载后切回时按锚点恢复位置（F6-02） */
+    this.hideAnchor = null;
+    this.hideSrcAnchor = null;
+    this.pendingAnchorRestore = false;
+    /** 自动重载后暂存的锚点块：懒渲染的 Mermaid 图随后撑开高度时仍保持位置，用户滚动后清除 */
+    this.reloadAnchor = null;
+    /** 顶部提示条当前类型：backup（崩溃恢复，优先级更高） | external（外部修改 / 删除） */
+    this.bannerKind = null;
+    /** 外部文件状态（F6）：null 正常 · modified 有未保存修改且磁盘已变 · deleted 文件已删 · pending 自动重载已暂停且磁盘有更新 · error 读取受阻 */
+    this.externalState = null;
+    this.externalHash = null;
+    this.externalErr = null;
+    this.externalDismissed = null;
+    /** 外部检查串行队列与序号，防并发乱序 */
+    this.reloading = false;
+    this.reloadQueued = null;
+    this.reloadSeq = 0;
+    this.reloadCount = 0;
+    this.reloadedAt = null;
     /** 超过 LARGE_DOC 时先不渲染；用户点“仍然渲染”后置 true */
     this.gated = false;
     this.forceRender = false;
@@ -159,7 +180,7 @@ export class DocView {
       this.drawNear();
     }, { root: this.read, rootMargin: '100% 0px' });
 
-    const touch = () => { this.userTouched = true; };
+    const touch = () => { this.userTouched = true; this.reloadAnchor = null; };
     for (const p of [this.read, this.src]) {
       // 编辑器的滚动容器在 .pane-source 里面，滚动事件不冒泡，源码一侧用捕获阶段收
       const capture = p === this.src;
@@ -186,7 +207,7 @@ export class DocView {
   visible() { return this.el.classList.contains('active'); }
 
   /** 程序发起的跳转（目录、查找、锚点）：之后图表绘制完成时不再按旧行号重新定位 */
-  touch() { this.userTouched = true; }
+  touch() { this.userTouched = true; this.reloadAnchor = null; }
 
   ensureLoaded() {
     if (!this.loading) this.loading = this.load();
@@ -194,6 +215,7 @@ export class DocView {
   }
 
   async load() {
+    this.reloadSeq++;
     const t0 = performance.now();
     const had = !!this.data && !this.error;
     const first = !this.data && !this.error;
@@ -208,6 +230,7 @@ export class DocView {
     if (this.data) {
       this.baseHash = this.data.hash;
       this.eolOverride = null;
+      this.clearExternalState();
       // 重新读取（换编码重新解码、别的窗口保存了同一文件）：编辑器内容整体换成新读到的
       if (this.editor) this.editor.reset(this.data.text);
       this.updateDirty();
@@ -237,7 +260,7 @@ export class DocView {
   }
 
   /**
-   * 内容被整体换掉（F6 的外部修改）：作为新的基准，停止变化 REFRESH_MS 后增量刷新阅读视图（F2-01）。
+   * 内容被整体换掉（外部直接替换或测试驱动）：作为新的基准，停止变化 REFRESH_MS 后增量刷新阅读视图（F2-01）。
    * 只比对、替换变化的节点，阅读位置和没变的图表保持不动。用户自己的编辑走编辑器，不经过这里
    */
   setText(text) {
@@ -251,6 +274,204 @@ export class DocView {
       this.updateDirty();
     }
     this.refreshSoon();
+  }
+
+  // ---------- AI 跟随：外部变化检查与静默自动重载（F6-01、F6-02） ----------
+  clearExternalState() {
+    this.externalState = null;
+    this.externalHash = null;
+    this.externalErr = null;
+    this.externalDismissed = null;
+    this.hideExternalBanner();
+  }
+
+  /**
+   * 检查磁盘上的文件有没有被外部修改或删除（由文件监视、窗口重新获得焦点、恢复自动重载或手动重载触发）。
+   * - 无未保存修改且开启自动重载（或 force = true）：静默增量重载，按锚点块保持阅读位置（F6-02）
+   * - 有未保存修改：绝不覆盖用户输入，记录外部状态并显示非阻塞提示条
+   * - 文件被删除：保留屏幕上的当前内容，状态栏与提示条标出“文件已删除”；文件重建后自动恢复
+   */
+  async checkExternal({ force = false, reason = 'watch' } = {}) {
+    if (this.disposed || !this.tab.path) return false;
+    // 后台标签还没做过首次加载：等切过去时 ensureLoaded 直接读最新版
+    if (!this.data && !this.error) return false;
+    // 本窗口正在保存：等保存落盘后再核对，避免把自己的 ReplaceFileW 误判成外部修改
+    if (this.saving) {
+      this.saving.finally(() => { if (!this.disposed) this.checkExternal({ force, reason }); });
+      return false;
+    }
+    if (this.reloading) {
+      this.reloadQueued = { force: !!(this.reloadQueued && this.reloadQueued.force) || force, reason };
+      return false;
+    }
+    this.reloading = true;
+    const mySeq = ++this.reloadSeq;
+    const path = this.tab.path;
+    const autoOn = !settings.follow || settings.follow.autoReload !== false;
+    const canReload = force || (!this.dirty && autoOn);
+    const expectHash = !this.data ? null : (this.dirty ? this.baseHash : this.data.hash);
+    let updated = false;
+    try {
+      const res = await invoke('check_doc', {
+        path,
+        expectHash,
+        encoding: this.tab.encoding || null,
+        includeDoc: canReload,
+      });
+      if (this.disposed || this.tab.path !== path || mySeq !== this.reloadSeq) return false;
+      // 读取期间用户开始保存：放弃本轮结果，保存完成后再核对
+      if (this.saving) {
+        this.reloadQueued = { force, reason };
+        return false;
+      }
+      if (res.status === 'unchanged') {
+        if (this.externalState) {
+          this.clearExternalState();
+          this.hooks.status(this);
+        }
+        return false;
+      }
+      if (res.status === 'deleted') {
+        this.externalState = 'deleted';
+        this.externalHash = null;
+        this.externalErr = null;
+        if (this.externalDismissed !== 'deleted') this.showExternalBanner();
+        this.hooks.status(this);
+        return false;
+      }
+      if (res.status === 'changed') {
+        // 关键竞态保护：check_doc 异步等待期间用户开始打字（dirty 变 true）或暂停了自动重载，绝不覆盖
+        const nowAuto = !settings.follow || settings.follow.autoReload !== false;
+        if (this.dirty && !force) {
+          this.externalState = 'modified';
+          this.externalHash = res.hash || null;
+          this.externalErr = null;
+          if (!this.externalDismissed || this.externalDismissed !== this.externalHash) this.showExternalBanner();
+          this.hooks.status(this);
+          return false;
+        }
+        if (!force && !nowAuto) {
+          this.externalState = 'pending';
+          this.externalHash = res.hash || null;
+          this.externalErr = null;
+          this.hooks.status(this);
+          return false;
+        }
+        if (res.doc) {
+          this.applyExternalDoc(res.doc);
+          updated = true;
+        } else {
+          // 理论上 includeDoc=false 仅用于 dirty/paused；若状态刚变回可重载，补读一次
+          this.reloadQueued = { force, reason };
+        }
+      }
+    } catch (e) {
+      if (this.disposed || this.tab.path !== path || mySeq !== this.reloadSeq) return false;
+      const msg = String(e);
+      log('error', `外部重载失败（${path}）：${msg}`);
+      // 保留当前显示的正文，不清空成错误页
+      if (this.data) {
+        this.externalState = 'error';
+        this.externalErr = msg;
+        this.hooks.status(this);
+      }
+      if (force) toast(`重新加载失败：${msg}`, { error: true, ms: 5000 });
+    } finally {
+      this.reloading = false;
+      const next = this.reloadQueued;
+      this.reloadQueued = null;
+      if (next && !this.disposed) this.checkExternal(next);
+    }
+    return updated;
+  }
+
+  /** 应用外部新版本：无未保存修改时静默增量更新，按锚点块保持阅读位置（F6-02） */
+  applyExternalDoc(doc) {
+    const hadData = !!this.data && !this.error;
+    const vis = this.visible();
+    const anchor = vis && hadData && this.tab.mode !== 'source' && !this.gated ? captureAnchor(this) : null;
+    const srcAnchor = vis && this.editor && this.tab.mode !== 'read' ? captureSourceAnchor(this.editor) : null;
+
+    this.clearExternalState();
+    this.data = doc;
+    this.error = null;
+    this.baseHash = doc.hash;
+    this.eolOverride = null;
+
+    if (this.editor) {
+      // 外部重载清空旧版本的撤销历史，避免按 Ctrl+Z 把弃用或重写前的编辑混回新内容
+      this.editor.cfg.kind = doc.kind;
+      this.editor.cfg.lang = doc.lang;
+      this.editor.cfg.readOnly = !!doc.readonly;
+      this.editor.reset(doc.text, { preserveScroll: false });
+      if (srcAnchor) restoreSourceAnchor(this.editor, srcAnchor);
+      this.updateDirty();
+    }
+
+    if (!hadData) {
+      this.render();
+      this.cmts.load();
+    } else if (this.gated && doc.size <= LARGE_DOC) {
+      this.gated = false;
+      this.render();
+    } else if (!this.gated && doc.size > LARGE_DOC && !this.forceRender) {
+      this.render();
+    } else if (this.gated) {
+      this.content.replaceChildren(this.gateEl());
+      this.computeStats();
+      this.stale = false;
+    } else if (this.tab.mode === 'source' && doc.text.length > DEFER_HIDDEN_RENDER) {
+      this.stale = true;
+      this.computeStats();
+      this.hooks.rendered && this.hooks.rendered(this);
+    } else {
+      this.update({ anchor });
+    }
+
+    if (!vis) {
+      // 后台标签重载后，旧的像素滚动位置失效，切回时改按 beforeHide 捕获的锚点恢复
+      this.hidePos = null;
+      this.pendingAnchorRestore = true;
+    }
+    this.reloadCount++;
+    this.reloadedAt = Date.now();
+    this.el.dataset.loaded = '1';
+    this.hooks.status(this);
+  }
+
+  showExternalBanner() {
+    // 崩溃恢复提示条优先级更高，不覆盖它
+    if (this.pendingBackup) return;
+    const name = basename(this.tab.path);
+    if (this.externalState === 'modified') {
+      this.showBanner(
+        `“${name}”已被其他程序修改，你有未保存的修改。`,
+        [
+          { act: 'save', label: '保存处理冲突' },
+          { act: 'reload', label: '放弃修改并重载' },
+          { act: 'dismiss', label: '忽略' },
+        ],
+        'external',
+      );
+    } else if (this.externalState === 'deleted') {
+      this.showBanner(
+        this.dirty
+          ? `“${name}”已被外部删除或移走，你有未保存的修改。`
+          : `“${name}”已被外部删除或移走，当前显示的是删除前的内容。`,
+        [
+          this.dirty ? { act: 'save', label: '保存处理' } : { act: 'saveas', label: '另存为…' },
+          { act: 'dismiss', label: '忽略' },
+        ],
+        'external',
+      );
+    }
+  }
+
+  hideExternalBanner() {
+    if (this.bannerKind === 'external') {
+      this.banner.hidden = true;
+      this.bannerKind = null;
+    }
   }
 
   // ---------- 渲染 ----------
@@ -304,8 +525,8 @@ export class DocView {
     if (anchorEl && this.visible()) setTimeout(() => this.flashAnchor(anchorEl), 60);
   }
 
-  /** 增量渲染：新内容和页面逐节点比对（morphdom），只改变化的部分 */
-  update() {
+  /** 增量渲染：新内容和页面逐节点比对（morphdom），只改变化的部分；anchor 存在时按锚点块保持阅读位置（F6-02） */
+  update({ anchor = null } = {}) {
     this.cancelRefresh();
     if (!this.data || this.error) { this.render(); return; }
     // 大文档没有渲染：只更新字数统计，不要因为编辑重新定位
@@ -322,7 +543,17 @@ export class DocView {
     this.stale = false;
     this.renderMs = performance.now() - t0;
     this.afterContent();
-    this.sync.realign();
+    if (anchor) {
+      restoreAnchor(this, anchor);
+      this.tab.line = this.currentLine();
+      this.targetLine = this.tab.line;
+      this.reloadAnchor = anchor;
+      this.userTouched = true;
+      this.sync.cursorMoved();
+      this.hooks.changed(this, false);
+    } else {
+      this.sync.realign();
+    }
     // 一次刷新的全部耗时（含字数统计、目录），输入时据此缩短等待
     this.refreshCost = performance.now() - t0;
   }
@@ -356,8 +587,12 @@ export class DocView {
     renderMermaidBlocks(this.near, appearance.theme, appearance.scheme).then(() => {
       this.map.invalidate();
       this.markTables();
-      // 图表绘制完成后高度变化：用户还没动过就按行号重新定位一次
-      if (!this.userTouched && this.visible() && this.tab.mode !== 'source') this.map.scrollToLine(this.targetLine);
+      // 图表绘制完成后高度变化：外部自动重载后按锚点块保持位置；首次打开用户还没动过时按行号重新定位
+      if (this.reloadAnchor && this.visible() && this.tab.mode !== 'source') {
+        restoreAnchor(this, this.reloadAnchor);
+        this.tab.line = this.currentLine();
+        this.targetLine = this.tab.line;
+      } else if (!this.userTouched && this.visible() && this.tab.mode !== 'source') this.map.scrollToLine(this.targetLine);
       else this.sync.realign();
       if (!this.disposed) this.cmts.rail.diagramsDrawn();
     });
@@ -458,6 +693,10 @@ export class DocView {
     this.dirty = d;
     if (!d) this.dropBackup();
     this.hooks.dirty && this.hooks.dirty(this);
+    // 撤销全部修改回到干净状态后，如果之前记录过外部修改且允许自动重载，立刻同步到磁盘最新版本
+    if (!d && this.externalState === 'modified' && (!settings.follow || settings.follow.autoReload !== false)) {
+      queueMicrotask(() => { if (!this.disposed && !this.dirty && this.externalState === 'modified') this.checkExternal({ reason: 'clean' }); });
+    }
   }
 
   /** 编辑器设置变了（自动换行） */
@@ -511,6 +750,8 @@ export class DocView {
     this.eolOverride = null;
     this.baseHash = res.hash;
     this.autoPaused = false;
+    this.reloadSeq++;
+    this.clearExternalState();
     this.endSave(true);
     // 编码转换后，按文件记住的“手动指定编码”跟着改，下次打开不会按旧编码解码
     if (this.tab.encoding && this.tab.encoding !== res.encoding) this.tab.encoding = res.encoding;
@@ -665,7 +906,8 @@ export class DocView {
     this.hooks.status(this);
   }
 
-  showBanner(msg, acts) {
+  showBanner(msg, acts, kind = 'backup') {
+    this.bannerKind = kind;
     this.banner.replaceChildren(el('span', 'doc-banner-msg', { text: msg }));
     for (const a of acts) this.banner.append(el('button', 'doc-banner-btn', { type: 'button', 'data-act': a.act, text: a.label }));
     this.banner.hidden = false;
@@ -673,9 +915,43 @@ export class DocView {
 
   async onBanner(e) {
     const act = e.target.closest('[data-act]')?.dataset.act;
+    if (!act) return;
+    if (this.bannerKind === 'external') {
+      if (act === 'dismiss') {
+        this.externalDismissed = this.externalHash || this.externalState;
+        this.hideExternalBanner();
+        return;
+      }
+      if (act === 'save') {
+        this.hideExternalBanner();
+        await saveView(this);
+        return;
+      }
+      if (act === 'saveas') {
+        this.hideExternalBanner();
+        await saveView(this, { as: true });
+        return;
+      }
+      if (act === 'reload') {
+        if (this.dirty) {
+          const r = await choose({
+            title: '放弃修改并重新加载？',
+            message: `“${basename(this.tab.path)}”有未保存的修改。重新加载会丢弃这些修改，改用磁盘上的最新版本。`,
+            buttons: [{ id: 'go', label: '丢弃修改并重载', danger: true }, { id: 'cancel', label: '取消', primary: true }],
+            cancel: 'cancel',
+          });
+          if (r !== 'go' || this.disposed) return;
+          await this.discard();
+        }
+        this.hideExternalBanner();
+        await this.checkExternal({ force: true, reason: 'manual' });
+      }
+      return;
+    }
     const b = this.pendingBackup;
-    if (!act || !b) return;
+    if (!b) return;
     this.banner.hidden = true;
+    this.bannerKind = null;
     this.pendingBackup = null;
     if (act === 'restore') {
       await this.applyBackup(b);
@@ -685,6 +961,7 @@ export class DocView {
       await invoke('backup_remove', { id: b.id }).catch(() => {});
       if (this.dirty && !this.disposed) { this.backupVer = null; this.writeBackup(); }
     }
+    if (!this.disposed && (this.externalState === 'modified' || this.externalState === 'deleted')) this.showExternalBanner();
   }
 
   // ---------- 源码视图的光标与滚动 ----------
@@ -812,20 +1089,40 @@ export class DocView {
     return true;
   }
 
-  /** 切换标签时：隐藏前记住位置，显示后原样恢复 */
+  /** 切换标签时：隐藏前记住位置和锚点块，显示后原样恢复（后台被外部修改过则按锚点恢复） */
   beforeHide() {
     // 切走标签：还没弹出的大图不再弹出，已经打开的一起关闭
     clearTimeout(this.lbTimer);
     closeLightboxOf(this);
     if (this.data) this.tab.line = this.currentLine();
     this.hidePos = { read: this.read.scrollTop, src: this.editor && this.tab.mode !== 'read' ? this.editor.topLine() : null };
+    this.hideAnchor = this.tab.mode !== 'source' ? captureAnchor(this) : null;
+    this.hideSrcAnchor = this.editor && this.tab.mode !== 'read' ? captureSourceAnchor(this.editor) : null;
     linkTip(null);
     this.cmts.hidden();
   }
 
   afterShow() {
     this.map.invalidate();
-    if (this.hidePos) {
+    if (this.pendingAnchorRestore) {
+      this.pendingAnchorRestore = false;
+      if (this.tab.mode !== 'source' && this.stale) this.update();
+      if (this.tab.mode !== 'source' && this.hideAnchor) {
+        restoreAnchor(this, this.hideAnchor);
+        this.tab.line = this.currentLine();
+        this.targetLine = this.tab.line;
+        this.reloadAnchor = this.hideAnchor;
+        this.userTouched = true;
+      } else if (this.data) {
+        this.scrollToLine(this.tab.line || 0);
+      }
+      if (this.editor && this.tab.mode !== 'read' && this.hideSrcAnchor) {
+        restoreSourceAnchor(this.editor, this.hideSrcAnchor);
+      }
+      this.hideAnchor = null;
+      this.hideSrcAnchor = null;
+      this.hidePos = null;
+    } else if (this.hidePos) {
       this.read.scrollTop = this.hidePos.read;
       if (this.editor && this.hidePos.src != null) this.editor.scrollToLine(this.hidePos.src);
       this.targetLine = this.tab.line || 0;
@@ -1030,6 +1327,9 @@ export class DocView {
 
   dispose() {
     this.disposed = true;
+    this.reloadSeq++;
+    this.reloadQueued = null;
+    this.reloadAnchor = null;
     this.saveLine.cancel();
     this.cancelRefresh();
     clearTimeout(this.lbTimer);

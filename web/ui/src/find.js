@@ -189,6 +189,7 @@ export class FindBar {
       return;
     }
     if (target === 'doc' && (this.rootOf(v) !== this.root || (v && v.renderSeq !== this.seq))) this.search({ keep: true });
+    if (target === 'editor' && v && v.editor && this.query && !v.editor.findOpen()) this.search({ keep: true });
   }
 
   /** 编辑器里的内容变了：重新计数（高亮由编辑器自己更新） */

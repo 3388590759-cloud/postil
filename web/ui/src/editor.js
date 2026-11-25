@@ -142,7 +142,14 @@ export class SourceEditor {
     this.pending = null;
     /** 跟踪中的替换区间（应用修改建议后供撤销定位） */
     this.marks = new Set();
+    /** 区分用户手动滚动与 CodeMirror 自身重测导致的 scrollTop 微调 */
+    this.scrollGen = 0;
+    this.userScrollSeq = 0;
     this.view = new CM.EditorView({ parent: o.parent, state: this.makeState(o.text) });
+    const bump = () => { this.userScrollSeq++; };
+    for (const ev of ['wheel', 'pointerdown', 'keydown', 'touchstart']) {
+      this.view.scrollDOM.addEventListener(ev, bump, { passive: true });
+    }
     this.markSaved();
   }
 
@@ -312,15 +319,16 @@ export class SourceEditor {
     return true;
   }
 
-  /** 重新读取文件后（换编码重新解码）：内容整体换掉，清空撤销记录，作为新的基准 */
-  reset(text) {
+  /** 重新读取文件后（换编码重新解码、外部自动重载）：内容整体换掉，清空旧版本撤销记录，作为新的基准 */
+  reset(text, { preserveScroll = true } = {}) {
     for (const m of this.marks) m.touched = true;
     this.marks.clear();
-    const top = this.topLine();
+    const top = preserveScroll ? this.topLine() : 0;
+    this.scrollGen++;
     this.view.setState(this.makeState(text));
     this.version++;
     this.markSaved();
-    this.scrollToLine(top);
+    if (preserveScroll) this.scrollToLine(top);
   }
 
   // ---------- 光标与滚动（行号从 0 开始） ----------
@@ -341,6 +349,7 @@ export class SourceEditor {
     const l = doc.line(Math.max(1, Math.min(doc.lines, Math.floor(line) + 1)));
     const pos = l.from + Math.max(0, Math.min(col | 0, l.length));
     const effects = [];
+    if (scroll) this.scrollGen++;
     if (scroll === 'third') effects.push(CM.EditorView.scrollIntoView(pos, { y: 'start', yMargin: Math.round(v.scrollDOM.clientHeight / 3) }));
     else if (scroll === 'nearest') effects.push(CM.EditorView.scrollIntoView(pos, { y: 'nearest', yMargin: 48 }));
     if (flash) effects.push(K.flashEffect.of(l.from));
@@ -365,8 +374,8 @@ export class SourceEditor {
   }
 
   /**
-   * 滚到第 line 行（可以带小数）在视口顶部。行高按编辑器的估算，远处没量过的行（自动换行时）可能有偏差，
-   * settle 时等编辑器量过之后再校正一次
+   * 滚到第 line 行（可以带小数）在视口顶部。行高在 setState 后或远处未测量行（自动换行时）最初只是估算，
+   * settle 时通过 CodeMirror 的 requestMeasure 在真实测量完成后校正，用户交互后立即停止
    */
   scrollToLine(line, { settle = true } = {}) {
     const v = this.view;
@@ -377,22 +386,30 @@ export class SourceEditor {
     const doc = v.state.doc;
     const n = Math.max(0, Math.min(doc.lines - 1, Math.floor(line)));
     const f = line >= doc.lines ? 0 : Math.max(0, Math.min(0.999, line - n));
-    const place = () => {
-      const b = v.lineBlockAt(doc.line(n + 1).from);
+    const gen = ++this.scrollGen;
+    const userSeq = this.userScrollSeq;
+    const computeY = () => {
+      const curDoc = v.state.doc;
+      const ln = Math.max(0, Math.min(curDoc.lines - 1, n));
+      const b = v.lineBlockAt(curDoc.line(ln + 1).from);
       const docTop = v.documentTop - sd.getBoundingClientRect().top + sd.scrollTop;
-      sd.scrollTop = Math.max(0, docTop + b.top + f * b.height);
-      return sd.scrollTop;
+      return Math.max(0, docTop + b.top + f * b.height);
     };
-    const set = place();
+    sd.scrollTop = computeY();
     if (!settle) return;
-    let frames = 0;
-    const fix = () => {
-      // 用户已经动过就不再校正
-      if (!this.view || Math.abs(sd.scrollTop - set) > 1) return;
-      if (++frames < 2) { requestAnimationFrame(fix); return; }
-      place();
+    const adjust = (left) => {
+      if (!this.view || this.scrollGen !== gen || this.userScrollSeq !== userSeq) return;
+      v.requestMeasure({
+        read: () => computeY(),
+        write: (y) => {
+          if (!this.view || this.scrollGen !== gen || this.userScrollSeq !== userSeq) return;
+          const diff = Math.abs(sd.scrollTop - y);
+          if (diff > 0.5) sd.scrollTop = y;
+          if (left > 1) requestAnimationFrame(() => adjust(left - 1));
+        },
+      });
     };
-    requestAnimationFrame(fix);
+    requestAnimationFrame(() => adjust(2));
   }
 
   get scrollTop() { return this.view.scrollDOM.scrollTop; }
@@ -441,6 +458,7 @@ export class SourceEditor {
 
   replaceSelection(text, userEvent = 'input.paste') {
     if (this.cfg.readOnly) return;
+    this.scrollGen++;
     this.view.dispatch(this.view.state.replaceSelection(String(text)), { userEvent, scrollIntoView: true });
   }
 
@@ -490,6 +508,7 @@ export class SourceEditor {
     let r = q.getCursor(s, pos).next();
     if (r.done) r = q.getCursor(s, 0).next();
     if (r.done) return false;
+    this.scrollGen++;
     this.view.dispatch({ selection: { anchor: r.value.from, head: r.value.to }, effects: CM.EditorView.scrollIntoView(r.value.from, { y: 'center' }), userEvent: 'select.search' });
     return true;
   }
@@ -501,7 +520,10 @@ export class SourceEditor {
     return h <= 0 ? 0 : v.lineBlockAtHeight(h).from;
   }
 
-  findStep(dir) { return dir < 0 ? CM.findPrevious(this.view) : CM.findNext(this.view); }
+  findStep(dir) {
+    this.scrollGen++;
+    return dir < 0 ? CM.findPrevious(this.view) : CM.findNext(this.view);
+  }
 
   /** 匹配数（最多 FIND_LIMIT）和当前选中的是第几个 */
   matchInfo() {
