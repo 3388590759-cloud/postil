@@ -4,7 +4,7 @@
 
 Postil 是一个跨平台的 Markdown 阅读器，带源码编辑、分屏预览和页边批注；批注可以一键交给 Claude Code、Codex 等 AI 工具修改。基于 Tauri 2（Rust + 系统 WebView），完全离线，不收集任何数据，GPL-3.0 开源。
 
-当前处于开发阶段，正朝 PRD 里的 0.5 内测版推进（当前版本号见 `VERSION`）。已完成 F1 应用框架（多窗口多标签、单实例、会话恢复、按文件记住模式和阅读位置、文件关联、命令行、拖放、状态栏）、F2 阅读视图（完整渲染、增量刷新、目录、页内查找、看大图、双击跳源码、大文档）、F3 源码编辑与分屏（CodeMirror 6 编辑器、保存前检查外部修改、原样保留编码与换行、编码与换行转换、崩溃恢复、分屏同步滚动、查找替换、自动保存）、F4 批注（选中的文字、整块、全文、图表元素（表格单元格、Mermaid 节点和连线）四类对象，线程、解决和删除，修改建议一键应用，右侧批注栏和左侧批注列表，批注存在同目录的 `.postil/` 里，多个程序同时写也不会互相覆盖）与交给 AI 的两种方式（复制为提示词 `Ctrl+Shift+C`、审阅文件 `<文件名>.review.md` 双向同步、`postil review`），以及 F6 AI 跟随的 0.5 自动重载部分（监视父目录、200ms 防抖、兼容原子写入 / 先删后建 / 独占重试 / 网络盘轮询回退、无未保存修改时静默自动重载并按锚点块保持阅读位置、状态栏跟随状态与控制）。各模块进度见 [PRD §4.2 功能范围矩阵](docs/需求/Postil-PRD.md#42-功能范围矩阵)。
+当前处于开发阶段，正朝 PRD 里的 0.5 内测版推进（当前版本号见 `VERSION`）。已完成 F1 应用框架（多窗口多标签、单实例、会话恢复、按文件记住模式和阅读位置、文件关联、命令行、拖放、状态栏）、F2 阅读视图（完整渲染、增量刷新、目录、页内查找、看大图、双击跳源码、大文档）、F3 源码编辑与分屏（CodeMirror 6 编辑器、保存前检查外部修改、原样保留编码与换行、编码与换行转换、崩溃恢复、分屏同步滚动、查找替换、自动保存）、F4 批注（选中的文字、整块、全文、图表元素（表格单元格、Mermaid 节点和连线）四类对象，线程、解决和删除，修改建议一键应用，右侧批注栏和左侧批注列表，批注存在同目录的 `.postil/` 里，多个程序同时写也不会互相覆盖）与交给 AI 的两种方式（复制为提示词 `Ctrl+Shift+C`、审阅文件 `<文件名>.review.md` 双向同步、`postil review`）、F6 AI 跟随的 0.5 自动重载部分（监视父目录、200ms 防抖、兼容原子写入 / 先删后建 / 独占重试 / 网络盘轮询回退、无未保存修改时静默自动重载并按锚点块保持阅读位置、状态栏跟随状态与控制），以及 F8 导出的现有五种能力（复制为富文本、复制当前章节/全文为长图 `Ctrl+Shift+I` 与导出长图 PNG、单文件离线 HTML、带书签 PDF、打印 `Ctrl+P`，默认不带批注）。各模块进度见 [PRD §4.2 功能范围矩阵](docs/需求/Postil-PRD.md#42-功能范围矩阵)。
 
 ## 目录结构
 
@@ -25,7 +25,7 @@ Postil 是一个跨平台的 Markdown 阅读器，带源码编辑、分屏预览
 1. **准备**：Windows 10 1809+，已装 WebView2 Runtime（Windows 11 自带）；开发需要 Rust（stable，MSVC 工具链）和 Node.js 20+。
 2. **构建**：`node tools/build.mjs`，产物是 `host/target/release/postil.exe`。只改了前端也要重新构建，页面资源编译进 exe。`node tools/pack.mjs` 打便携版 zip 到 `release/`。
 3. **运行**：`postil.exe 报告.md`。应用已运行时再打开文件会交给已有窗口；`postil review 报告.md` 输出交给 AI 的提示词（`--format review-md` 生成审阅文件）；`postil --help` 查看全部命令行参数。
-4. **验证**：`cd host && cargo test`（单元测试）；`python -X utf8 tests/e2e/test_f1.py`、`test_f2.py`、`test_f3.py`、`test_f4.py`、`test_f6.py`（端到端测试，需要 `pip install playwright`）。
+4. **验证**：`cd host && cargo test`（单元测试）；`python -X utf8 tests/e2e/test_f1.py`、`test_f2.py`、`test_f3.py`、`test_f4.py`、`test_f6.py`、`test_f8.py`（端到端测试，需要 `pip install playwright`）。
 
 ## 数据与隐私
 

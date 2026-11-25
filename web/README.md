@@ -5,7 +5,7 @@
 ## 开发与构建
 
 - 安装依赖：`npm ci`（只用于生成第三方库，运行时不需要 npm）
-- 生成第三方库：在仓库根目录运行 `node tools/fetch-vendor.mjs`，输出 `ui/vendor/`（gitignore），包括 `postil-vendor.js`（markdown-it 及插件、KaTeX、highlight.js、DOMPurify、morphdom）、按需加载的 `mermaid.min.js` 和 `cm/editor.js`（CodeMirror 6，ES 模块 + 代码分割，各语言解析器在 `cm/chunks/` 里按需加载）、KaTeX 字体和第三方许可证 `ui/vendor/LICENSES/`
+- 生成第三方库：在仓库根目录运行 `node tools/fetch-vendor.mjs`，输出 `ui/vendor/`（gitignore），包括 `postil-vendor.js`（markdown-it 及插件、KaTeX、highlight.js、DOMPurify、morphdom、html-to-image）、按需加载的 `mermaid.min.js` 和 `cm/editor.js`（CodeMirror 6，ES 模块 + 代码分割，各语言解析器在 `cm/chunks/` 里按需加载）、KaTeX 字体和第三方许可证 `ui/vendor/LICENSES/`
 - 第三方许可证按实际打包输入自动收集：`postil-vendor.js`、`cm/editor.js` 取 esbuild 的输入，预编译的 `mermaid.min.js` 取它 source map 里的包；找不到包或许可证就报错退出。mermaid 打包进去、但本地没装的包（目前是 `fastdom`、`js-yaml`）按同版本列在 `devDependencies` 里，只用来提供许可证原文
 - 页面资源在 Rust 构建时嵌进 exe：改了 `ui/` 里的文件后重新运行 `node tools/build.mjs`
 
@@ -28,10 +28,11 @@
 | `ui/src/rail.js`、`cards.js` | 右侧批注栏：显示条件、卡片和正文对齐、正文里的标记（CSS Custom Highlight、类名、修改建议的预览）；卡片（批注栏和列表共用）与键盘操作 |
 | `ui/src/composer.js`、`commentlist.js` | 新建批注：划选浮动工具栏、块的 💬 按钮、`Ctrl+Alt+M`、输入框；左侧栏的批注列表（筛选、排序、分组） |
 | `ui/src/handoff.js` | 交给 AI：批注栏和批注列表顶部的“复制为提示词”“审阅文件 ▾”、审阅文件菜单、提示词模板对话框（提示词和审阅文件由 Rust 生成，批注的当前位置由 `Comments.aiLocs()` 给出） |
+| `ui/src/export.js` | 导出与打印（F8-01）：复制为富文本（选区/全文、Mermaid/KaTeX 转 2 倍 PNG、本地图片内联）、复制/导出长图（当前章节/全文、CDP 固定视口分片截取）、导出单文件离线 HTML（含样式、KaTeX woff2、图片、静态目录与看大图脚本）、导出带书签 PDF、打印；统一浅色准备、排除批注与界面并原样恢复 |
 | `ui/src/find.js` | 查找栏：阅读视图里查找（大小写、正则，用 CSS Custom Highlight API 标出匹配，不改动文档 DOM）；源码编辑器里查找替换（CodeMirror 搜索，正则替换） |
 | `ui/src/lightbox.js` | 看大图：图片和 Mermaid 图的缩放、拖动、定位源码、复制为 PNG |
 | `ui/src/startpage.js` | 起始页：打开文件、最近打开、工作区文件 |
 | `ui/src/render.js`、`mermaid.js`、`linemap.js` | 从 MdReader 0.2 迁移的渲染核心：Markdown → 安全 HTML（块带源码起止行号）、Mermaid（按需加载、缓存）、源码行号与页面位置映射（位置缓存 + 二分查找） |
 | `ui/src/ipc.js`、`menu.js`、`util.js` | 与 Rust 通信、弹出菜单、小工具 |
-| `ui/themes/` | `base.css` 正文排版、`report.css` 0.5 默认主题、`app.css` 应用外壳 |
+| `ui/themes/` | `base.css` 正文排版、`report.css` 0.5 默认主题、`app.css` 应用外壳、`print.css` 打印与 PDF 分页样式 |
 | `vendor-src/entry.mjs`、`editor.mjs` | 第三方库打包入口（阅读视图用的库、CodeMirror 编辑器） |
