@@ -1,8 +1,10 @@
 // AI 跟随（F6-02）：静默自动重载时按“锚点块”保持阅读位置（不按像素、也不按原始行号）。
-// - 阅读视图：重载前记下视口顶部处的最内层内容块（id / data-key / 指纹 / 正文片段 / 前后块上下文 / 距视口顶部的偏移）
-//   以及紧邻的备用块和所属标题；morphdom 更新后按 唯一键 → 精确指纹（上下文消歧）→ 双字组相似度 → 备用块 → 所属标题 的顺序找回，
-//   把该块放回原来的屏幕纵向位置。即使 AI 在视口上方插入或删除了大量段落、表格或图表，用户正在看的那一段也纹丝不动。
-// - 源码视图：记下视口顶部行的文本和前后行上下文，替换文本后按内容找回同一行，避免顶部增删行造成跳动。
+// - 阅读视图：重载前记下视口顶部处的最内层内容块（data-key / 指纹 / 正文片段 / 前后块上下文 / 距视口顶部的偏移，
+//   落在代码块内部时还有是第几行代码）以及紧邻的备用块和所属标题。
+//   找回时先按新旧全文的公共前后缀换算行号（lineShift）：外部改动通常只有一处，改动范围以外的块直接按新行号取，
+//   不用遍历全部正文块；落在改动范围内时再按 唯一键 → 精确指纹（上下文消歧）→ 双字组相似度 → 备用块 → 所属标题 的顺序找回，
+//   把该块放回原来的屏幕纵向位置。标题和脚注的 id 按出现次序编号、前面增删同名标题后会变，不作为匹配依据。
+// - 源码视图：记下视口顶部行的文本和前后行上下文，替换文本后按内容找回同一行（顶行被改写时按上下两行），避免顶部增删行造成跳动。
 import { hash, visibleText } from './util.js';
 
 const SKIP_TEXT = '.ln, .code-head, .katex-mathml, .callout-title .ct-en, .cmt-ins, .mermaid-svg, script, style';
@@ -11,6 +13,52 @@ const FUZZY_MIN = 0.45;
 const TEXT_MAX = 240;
 
 const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+
+/** s[from, to) 里的换行个数 */
+function countNl(s, from = 0, to = s.length) {
+  let n = 0;
+  for (let i = s.indexOf('\n', from); i >= 0 && i < to; i = s.indexOf('\n', i + 1)) n++;
+  return n;
+}
+
+/**
+ * 新旧全文按整行比较公共前缀和后缀：旧文第 [0, head) 行与新文同号的行相同，旧文第 tail 行起与新文第 tail + delta 行起相同，
+ * 两者之间是改动范围。外部改动通常只有一处，范围以外的行号可以直接换算。按 \n 计行，CRLF 与渲染时的行号一致
+ */
+export function lineShift(a, b) {
+  a = String(a ?? '');
+  b = String(b ?? '');
+  if (a === b) return { head: Infinity, tail: Infinity, delta: 0 };
+  const n = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < n && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+  let j = 0;
+  while (j < n - i && a.charCodeAt(a.length - 1 - j) === b.charCodeAt(b.length - 1 - j)) j++;
+  // 整行落在公共前缀里才算相同；旧文整篇是新文的开头、且新文在这里换行时，旧文最后一行也相同
+  let head = countNl(a, 0, i);
+  if (i === a.length && (i === b.length || b.charCodeAt(i) === 10)) head++;
+  // 公共后缀里第一个换行之后的行，连同它前面的换行都落在后缀里，才算完整相同；
+  // 旧文整篇落在后缀里、新文在它前面换行时，从第 0 行起都相同
+  const s = a.length - j;
+  let tail;
+  if (s === 0 && (j === b.length || b.charCodeAt(b.length - j - 1) === 10)) tail = 0;
+  else {
+    const p = a.indexOf('\n', s);
+    tail = p < 0 ? Infinity : countNl(a, 0, p) + 1;
+  }
+  return { head, tail, delta: countNl(b) - countNl(a) };
+}
+
+/** 旧文第 line 行在新文里的行号；落在改动范围内时返回 -1 */
+export function mapLine(s, line) {
+  if (!s || !(line >= 0)) return -1;
+  if (line < s.head) return line;
+  if (line >= s.tail) return line + s.delta;
+  return -1;
+}
+
+/** 非 Markdown 文件整篇包一层代码围栏渲染（render.js renderDocument）：data-line 比文档行号多 1 */
+const fenceOffset = (view) => (view.data && view.data.kind !== 'markdown' ? 1 : 0);
 
 function blockClass(el) {
   const cl = el.classList;
@@ -68,17 +116,38 @@ function headingAbove(content, el) {
   };
 }
 
-function describe(items, idx, sr) {
+/** 视口顶部落在代码块内部（块顶在视口上方）：是第几行代码、在这一行里的比例。代码块不换行、行高固定 */
+function codeLineAt(el, sr) {
+  const pre = el.querySelector('pre');
+  if (!pre) return null;
+  const cs = getComputedStyle(pre);
+  const lh = parseFloat(cs.lineHeight);
+  const y = sr.top - pre.getBoundingClientRect().top - (parseFloat(cs.paddingTop) || 0);
+  if (!(lh > 0) || y < 0) return null;
+  return { idx: Math.floor(y / lh), frac: (y % lh) / lh };
+}
+
+/**
+ * fo：data-line 与文档行号之差（fenceOffset）。light：块在改动范围之外、恢复时按行号直接取，
+ * 不扫描前面的同类块算出现序号、也不取前后文（几千行的表格里这两步最费时）
+ */
+function describe(items, idx, sr, fo = 0, light = false) {
   const { el, r } = items[idx];
   const tag = el.tagName;
   const cls = blockClass(el);
-  const id = el.id || null;
   const key = el.getAttribute('data-key') || null;
+  const line = Number(el.getAttribute('data-line')) || 0;
+  const code = cls === 'code-block' && r.top < sr.top ? codeLineAt(el, sr) : null;
+  // 视口顶部那一行的文档行号：代码块内部是那一行代码，否则是块的起始行
+  const docLine = code ? line - fo + 1 + code.idx : line - fo;
+  const base = { tag, cls, key, line, docLine, code, offset: r.top - sr.top, height: r.height,
+    ratio: r.height > 1 ? Math.max(0, Math.min(1, (sr.top - r.top) / r.height)) : 0 };
+  if (light) return base;
   const text = blockText(el);
   const fp = blockFp(el, text);
-  // 已经有唯一 key 或 id 时不必扫描前面的同类块
+  // 已经有唯一 key 时不必扫描前面的同类块
   let occ = 0;
-  if (!key && !id) {
+  if (!key) {
     for (let i = 0; i < idx; i++) {
       const o = items[i].el;
       if (o.tagName !== tag || blockClass(o) !== cls) continue;
@@ -90,19 +159,12 @@ function describe(items, idx, sr) {
     }
   }
   return {
-    tag,
-    cls,
-    id,
-    key,
+    ...base,
     fp,
     text: text.slice(0, TEXT_MAX),
     prevText: idx > 0 ? blockText(items[idx - 1].el).slice(0, 120) : '',
     nextText: idx + 1 < items.length ? blockText(items[idx + 1].el).slice(0, 120) : '',
-    line: Number(el.getAttribute('data-line')) || 0,
     occ,
-    offset: r.top - sr.top,
-    height: r.height,
-    ratio: r.height > 1 ? Math.max(0, Math.min(1, (sr.top - r.top) / r.height)) : 0,
   };
 }
 
@@ -128,21 +190,32 @@ function dice(a, b) {
   return (2 * inter) / (a.length - 1 + b.length - 1);
 }
 
-/** 捕获当前阅读视图视口顶部的锚点块（以及紧邻的备用块和所属标题） */
-export function captureAnchor(view) {
+/**
+ * 捕获当前阅读视图视口顶部的锚点块（以及紧邻的备用块和所属标题）。
+ * next：即将载入的新全文（外部重载时传入）。视口顶部那一行不在改动范围内时只记必要字段（slim），恢复时按行号换算直接取块；
+ * 不传时（切走标签）完整捕获并记下当时的全文 base，恢复时再按那时的全文换算
+ */
+export function captureAnchor(view, next = null) {
   if (!view || !view.data || view.error || view.gated || !view.content.firstChild) return null;
   const scroller = view.read;
   const sr = scroller.getBoundingClientRect();
   if (!sr.height) return null;
   if (scroller.scrollTop <= 2) return { atTop: true, fallbackLine: 0 };
+  const fo = fenceOffset(view);
+  const base = view.data.text;
   const items = visibleLeaves(view.content);
-  if (!items.length) return { atTop: false, primary: null, backups: [], heading: null, fallbackLine: view.currentLine() };
+  if (!items.length) return { atTop: false, primary: null, backups: [], heading: null, fallbackLine: view.currentLine(), base, fo };
   let idx = items.findIndex(({ r }) => r.bottom > sr.top + 2);
   if (idx < 0) idx = items.length - 1;
-  const primary = describe(items, idx, sr);
+  const shift = next == null ? null : lineShift(base, next);
+  if (shift) {
+    const p = describe(items, idx, sr, fo, true);
+    if (mapLine(shift, p.docLine) >= 0) return { atTop: false, primary: p, backups: [], heading: null, fallbackLine: view.currentLine(), shift, fo, slim: true };
+  }
+  const primary = describe(items, idx, sr, fo);
   const backups = [];
   for (const j of [idx + 1, idx + 2, idx - 1]) {
-    if (j >= 0 && j < items.length) backups.push(describe(items, j, sr));
+    if (j >= 0 && j < items.length) backups.push(describe(items, j, sr, fo));
   }
   return {
     atTop: false,
@@ -150,21 +223,19 @@ export function captureAnchor(view) {
     backups,
     heading: headingAbove(view.content, items[idx].el),
     fallbackLine: view.currentLine(),
+    base,
+    shift,
+    fo,
   };
 }
 
 /** 在新渲染的叶子块列表里查找与 item 对应的块 */
 function findBlock(cands, item) {
   if (!item || !cands.length) return null;
-  // 1. 唯一 key（Mermaid）或标题 id
+  // 1. Mermaid 的 key（源码哈希 + 第几次出现）。标题、脚注的 id 按出现次序编号，前面增删同名标题后会指向另一个，不用
   if (item.key) {
     const hit = cands.find((c) => c.key === item.key);
     if (hit) return hit;
-  }
-  if (item.id) {
-    const hits = cands.filter((c) => c.id === item.id);
-    if (hits.length === 1) return hits[0];
-    if (hits.length > 1) return pickBest(hits, cands, item);
   }
   // 2. 同类型 + 完全相同的指纹（重复块按前后文、出现序号、行号距离消歧）
   const exact = cands.filter((c) => c.tag === item.tag && c.cls === item.cls && c.fp === item.fp);
@@ -213,6 +284,22 @@ function pickBest(hits, cands, item) {
   return best;
 }
 
+/** 视口顶部原本是代码块里的某一行（at 为它在新文里的 data-line 坐标）：放回新代码块里的同一行 */
+function placeCode(view, p, at) {
+  const blk = view.map.elementForLine(at)?.closest('.code-block');
+  if (!blk || !view.content.contains(blk)) return false;
+  const start = Number(blk.getAttribute('data-line'));
+  const end = Number(blk.getAttribute('data-line-end'));
+  const pre = blk.querySelector('pre');
+  if (!pre) return false;
+  const cs = getComputedStyle(pre);
+  const lh = parseFloat(cs.lineHeight);
+  const i = at - start - 1;
+  if (!(lh > 0) || i < 0 || (end > start && at >= end)) return false;
+  view.read.scrollTop = Math.max(0, view.map.top(pre) + (parseFloat(cs.paddingTop) || 0) + (i + p.code.frac) * lh);
+  return true;
+}
+
 /** 按捕获的锚点恢复阅读视图的滚动位置；返回是否命中了锚点块 */
 export function restoreAnchor(view, anchor) {
   if (!view || !anchor) return false;
@@ -239,15 +326,36 @@ export function restoreAnchor(view, anchor) {
     return true;
   };
 
-  // 快路径：primary 有唯一的 data-key 或 id 时直接定位，大文档无需遍历全部块
   const p = anchor.primary;
+  const fo = anchor.fo || 0;
+  // 1. 行号换算：锚点在改动范围之外时直接按新行号取块（大文档无需遍历全部块）。放在 key 之前：Mermaid 的 key 也含出现次序
+  let sh = anchor.shift;
+  if (!sh && anchor.base != null && view.data) sh = anchor.shift = lineShift(anchor.base, view.data.text);
+  const at = p && sh ? mapLine(sh, p.docLine) : -1;
+  if (at >= 0) {
+    if (p.code) {
+      if (placeCode(view, p, at + fo)) return true;
+    } else {
+      // 新行号上同类型的叶子块：指纹不同只说明块的后半段改了，起始行仍是原来那一行
+      for (const e of view.content.querySelectorAll(`[data-line="${at + fo}"]`)) {
+        if (e.tagName !== p.tag || blockClass(e) !== p.cls || e.closest('.mermaid-src') || e.querySelector('[data-line]')) continue;
+        if (e.getBoundingClientRect().height || e.getClientRects().length) return placeEl(e, p);
+      }
+      if (anchor.slim) {
+        view.read.scrollTop = Math.max(0, view.map.lineToY(at + fo) - Math.max(0, p.offset));
+        return true;
+      }
+    }
+  }
+  if (anchor.slim) {
+    view.map.scrollToLine(at >= 0 ? at + fo : (anchor.fallbackLine || 0));
+    return false;
+  }
+
+  // 2. 快路径：primary 有唯一的 data-key 时直接定位
   if (p && p.key) {
     const hit = view.content.querySelector(`[data-key="${CSS.escape(p.key)}"]`);
     if (hit && (hit.getBoundingClientRect().height || hit.getClientRects().length)) return placeEl(hit, p);
-  }
-  if (p && p.id) {
-    const hits = view.content.querySelectorAll(`[id="${CSS.escape(p.id)}"]`);
-    if (hits.length === 1 && (hits[0].getBoundingClientRect().height || hits[0].getClientRects().length)) return placeEl(hits[0], p);
   }
 
   const leaves = visibleLeaves(view.content);
@@ -281,11 +389,18 @@ export function restoreAnchor(view, anchor) {
     const hit = findBlock(cands, b);
     if (hit) return placeEl(hit.el, b);
   }
-  // 回退：按所属标题 + 相对行偏移
+  // 回退：按所属标题 + 相对行偏移。标题按文字找，同名的取行号离原标题（换算后）最近的
   if (anchor.heading) {
-    const hs = Array.from(view.content.querySelectorAll(HEADING));
-    const h = (anchor.heading.id && hs.find((x) => x.id === anchor.heading.id))
-      || hs.find((x) => norm(visibleText(x, SKIP_TEXT)).slice(0, TEXT_MAX) === anchor.heading.text);
+    const want = anchor.heading.line;
+    const mapped = sh ? mapLine(sh, want - fo) : -1;
+    const near = mapped >= 0 ? mapped + fo : want;
+    let h = null;
+    let dist = Infinity;
+    for (const x of view.content.querySelectorAll(HEADING)) {
+      if (norm(visibleText(x, SKIP_TEXT)).slice(0, TEXT_MAX) !== anchor.heading.text) continue;
+      const d = Math.abs((Number(x.getAttribute('data-line')) || 0) - near);
+      if (d < dist) { dist = d; h = x; }
+    }
     if (h) {
       const hl = Number(h.getAttribute('data-line')) || 0;
       const delta = Math.max(0, (anchor.fallbackLine || 0) - anchor.heading.line);
@@ -330,13 +445,26 @@ export function restoreSourceAnchor(editor, anchor) {
   const hi = maxLines > 50000 ? Math.min(maxLines, anchor.line + 1 + 4000) : maxLines;
   let best = -1;
   let bestScore = -Infinity;
-  for (let n = lo; n <= hi; n++) {
-    if (doc.line(n).text !== anchor.text) continue;
-    let score = 0;
-    if (anchor.prev !== null && n > 1 && doc.line(n - 1).text === anchor.prev) score += 3;
-    if (anchor.next !== null && n < maxLines && doc.line(n + 1).text === anchor.next) score += 3;
+  // 前后两行至少有一行不是空行，只靠上下文时才有分辨力
+  const ctx = !!(anchor.prev || anchor.next);
+  // 顺序取行、三行滑动窗口：每行只取一次文字
+  let prevT = lo > 1 ? doc.line(lo - 1).text : null;
+  const it = doc.iterLines(lo, Math.min(maxLines, hi + 1) + 1);
+  it.next();
+  let cur = it.done ? null : it.value;
+  for (let n = lo; n <= hi && cur !== null; n++) {
+    it.next();
+    const nextT = it.done ? null : it.value;
+    const same = cur === anchor.text;
+    const pm = anchor.prev !== null && prevT === anchor.prev;
+    const nm = anchor.next !== null && nextT === anchor.next;
+    prevT = cur;
+    cur = nextT;
+    // 顶行本身被改写（同时上方增删了行）：前后两行都还在，也算同一行
+    if (!same && !(ctx && pm && nm)) continue;
     // 空行只靠上下文匹配，避免跳到任意空行
-    if (!anchor.text && score === 0) continue;
+    if (same && !anchor.text && !pm && !nm) continue;
+    let score = (same ? 4 : 0) + (pm ? 3 : 0) + (nm ? 3 : 0);
     score -= Math.min(2, Math.abs(n - 1 - anchor.line) / 500);
     if (score > bestScore) {
       bestScore = score;

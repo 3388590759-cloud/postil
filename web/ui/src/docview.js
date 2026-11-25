@@ -290,18 +290,24 @@ export class DocView {
    * - 无未保存修改且开启自动重载（或 force = true）：静默增量重载，按锚点块保持阅读位置（F6-02）
    * - 有未保存修改：绝不覆盖用户输入，记录外部状态并显示非阻塞提示条
    * - 文件被删除：保留屏幕上的当前内容，状态栏与提示条标出“文件已删除”；文件重建后自动恢复
+   * @param force   手动重载：自动重载暂停时也重载。不表示可以覆盖输入
+   * @param discard 用户已确认丢弃发起时的未保存修改：读到磁盘正文之后才丢弃，读不到时草稿保留
+   * @param ver     发起时的编辑器版本：排队、等保存落盘后再执行时原样带上，之后的输入不算在确认丢弃的范围内
    */
-  async checkExternal({ force = false, reason = 'watch' } = {}) {
+  async checkExternal({ force = false, discard = false, reason = 'watch', ver = null } = {}) {
     if (this.disposed || !this.tab.path) return false;
     // 后台标签还没做过首次加载：等切过去时 ensureLoaded 直接读最新版
     if (!this.data && !this.error) return false;
+    const ver0 = ver ?? (this.editor ? this.editor.version : 0);
+    const req = { force, discard, reason, ver: ver0 };
     // 本窗口正在保存：等保存落盘后再核对，避免把自己的 ReplaceFileW 误判成外部修改
     if (this.saving) {
-      this.saving.finally(() => { if (!this.disposed) this.checkExternal({ force, reason }); });
+      this.saving.finally(() => { if (!this.disposed) this.checkExternal(req); });
       return false;
     }
     if (this.reloading) {
-      this.reloadQueued = { force: !!(this.reloadQueued && this.reloadQueued.force) || force, reason };
+      const q = this.reloadQueued;
+      this.reloadQueued = q ? { reason, force: q.force || force, discard: q.discard || discard, ver: Math.min(q.ver, ver0) } : req;
       return false;
     }
     this.reloading = true;
@@ -309,7 +315,8 @@ export class DocView {
     const path = this.tab.path;
     const autoOn = !settings.follow || settings.follow.autoReload !== false;
     const canReload = force || (!this.dirty && autoOn);
-    const expectHash = !this.data ? null : (this.dirty ? this.baseHash : this.data.hash);
+    // 丢弃本地修改时不带指纹：磁盘没变也要读回全文，才能把编辑器恢复成磁盘内容
+    const expectHash = discard || !this.data ? null : (this.dirty ? this.baseHash : this.data.hash);
     let updated = false;
     try {
       const res = await invoke('check_doc', {
@@ -321,9 +328,11 @@ export class DocView {
       if (this.disposed || this.tab.path !== path || mySeq !== this.reloadSeq) return false;
       // 读取期间用户开始保存：放弃本轮结果，保存完成后再核对
       if (this.saving) {
-        this.reloadQueued = { force, reason };
+        this.reloadQueued = req;
         return false;
       }
+      // 发起读取之后又有输入：这些输入不在确认丢弃的范围内，不能被磁盘内容覆盖
+      const typed = (this.editor ? this.editor.version : 0) !== ver0;
       if (res.status === 'unchanged') {
         if (this.externalState) {
           this.clearExternalState();
@@ -337,32 +346,40 @@ export class DocView {
         this.externalErr = null;
         if (this.externalDismissed !== 'deleted') this.showExternalBanner();
         this.hooks.status(this);
+        // 要丢弃的修改还没丢：文件不在了，草稿和备份都留着，保存时可以重新创建
+        if (discard) toast('磁盘上已经没有这个文件，未保存的修改已保留：可以保存来重新创建，或另存为', { error: true, ms: 5000 });
         return false;
       }
       if (res.status === 'changed') {
-        // 关键竞态保护：check_doc 异步等待期间用户开始打字（dirty 变 true）或暂停了自动重载，绝不覆盖
+        // 关键竞态保护：有未保存修改时，只有用户确认丢弃、且确认之后没有新输入才替换；
+        // check_doc 异步等待期间用户开始打字（手动重载也一样）或暂停了自动重载，绝不覆盖
         const nowAuto = !settings.follow || settings.follow.autoReload !== false;
-        if (this.dirty && !force) {
+        if (this.dirty && (!discard || typed)) {
           this.externalState = 'modified';
           this.externalHash = res.hash || null;
           this.externalErr = null;
           if (!this.externalDismissed || this.externalDismissed !== this.externalHash) this.showExternalBanner();
           this.hooks.status(this);
+          if (force) toast('重新加载期间有新的输入，已保留，没有重新加载', { ms: 4000 });
           return false;
         }
         if (!force && !nowAuto) {
           this.externalState = 'pending';
           this.externalHash = res.hash || null;
           this.externalErr = null;
+          // 能走到这里说明没有未保存修改、磁盘上也有可读的新版本：删除和冲突提示都已失效
+          this.hideExternalBanner();
           this.hooks.status(this);
           return false;
         }
         if (res.doc) {
           this.applyExternalDoc(res.doc);
           updated = true;
+          // 编辑器已换成磁盘内容、备份已删：剩下重开本轮已应用但没落盘的修改建议
+          if (discard) await this.discard();
         } else {
           // 理论上 includeDoc=false 仅用于 dirty/paused；若状态刚变回可重载，补读一次
-          this.reloadQueued = { force, reason };
+          this.reloadQueued = req;
         }
       }
     } catch (e) {
@@ -389,7 +406,8 @@ export class DocView {
   applyExternalDoc(doc) {
     const hadData = !!this.data && !this.error;
     const vis = this.visible();
-    const anchor = vis && hadData && this.tab.mode !== 'source' && !this.gated ? captureAnchor(this) : null;
+    // 传入新全文：视口顶部块在改动范围之外时按行号换算找回，不必遍历全部正文块
+    const anchor = vis && hadData && this.tab.mode !== 'source' && !this.gated ? captureAnchor(this, doc.text) : null;
     const srcAnchor = vis && this.editor && this.tab.mode !== 'read' ? captureSourceAnchor(this.editor) : null;
 
     this.clearExternalState();
@@ -397,15 +415,18 @@ export class DocView {
     this.error = null;
     this.baseHash = doc.hash;
     this.eolOverride = null;
+    // 编辑基准已和磁盘一致：冲突时暂停的自动保存恢复
+    this.autoPaused = false;
 
     if (this.editor) {
-      // 外部重载清空旧版本的撤销历史，避免按 Ctrl+Z 把弃用或重写前的编辑混回新内容
+      // 外部重载清空旧版本的撤销历史，避免按 Ctrl+Z 把弃用或重写前的编辑混回新内容；光标和选区留在原来那段文字上
       this.editor.cfg.kind = doc.kind;
       this.editor.cfg.lang = doc.lang;
       this.editor.cfg.readOnly = !!doc.readonly;
-      this.editor.reset(doc.text, { preserveScroll: false });
+      this.editor.reset(doc.text, { preserveScroll: false, keepSelection: true });
       if (srcAnchor) restoreSourceAnchor(this.editor, srcAnchor);
       this.updateDirty();
+      this.hooks.cursor && this.hooks.cursor(this);
     }
 
     if (!hadData) {
@@ -693,8 +714,9 @@ export class DocView {
     this.dirty = d;
     if (!d) this.dropBackup();
     this.hooks.dirty && this.hooks.dirty(this);
-    // 撤销全部修改回到干净状态后，如果之前记录过外部修改且允许自动重载，立刻同步到磁盘最新版本
-    if (!d && this.externalState === 'modified' && (!settings.follow || settings.follow.autoReload !== false)) {
+    // 撤销全部修改回到干净状态后，如果之前记录过外部修改，立刻重新核对：
+    // 开启自动重载时同步到磁盘最新版本，暂停时转为“有外部更新”（不重载）
+    if (!d && this.externalState === 'modified') {
       queueMicrotask(() => { if (!this.disposed && !this.dirty && this.externalState === 'modified') this.checkExternal({ reason: 'clean' }); });
     }
   }
@@ -933,6 +955,7 @@ export class DocView {
         return;
       }
       if (act === 'reload') {
+        let discard = false;
         if (this.dirty) {
           const r = await choose({
             title: '放弃修改并重新加载？',
@@ -941,10 +964,11 @@ export class DocView {
             cancel: 'cancel',
           });
           if (r !== 'go' || this.disposed) return;
-          await this.discard();
+          discard = true;
         }
         this.hideExternalBanner();
-        await this.checkExternal({ force: true, reason: 'manual' });
+        // 读到磁盘正文之后才丢弃：文件不在或读不出时草稿保留、仍可保存
+        await this.checkExternal({ force: true, discard, reason: 'manual' });
       }
       return;
     }
@@ -1184,8 +1208,8 @@ export class DocView {
       this.stats = { lines: n };
       return;
     }
-    // 没渲染的大文档按源码粗略统计
-    const text = this.gated ? this.text() : visibleText(this.content, STATS_SKIP);
+    // 没渲染的大文档、只看源码时还没刷新的阅读视图（stale）：按源码粗略统计
+    const text = this.gated || this.stale ? this.text() : visibleText(this.content, STATS_SKIP);
     const cjk = (text.match(CJK_RE) || []).length;
     const words = (text.replace(CJK_RE, ' ').match(WORD_RE) || []).length;
     this.stats = { chars: cjk + words, minutes: Math.max(1, Math.round(cjk / 400 + words / 200)) };

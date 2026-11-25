@@ -182,6 +182,10 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             let handle = app.handle().clone();
             let h2 = handle.clone();
             app.manage(watch::Watch::start(move |ch| {
+                // 监视方式变了（轮询中目录恢复、系统监视的目录被换掉）：和 report_window 一样广播给所有窗口
+                if let Some(modes) = &ch.modes {
+                    wm::broadcast(&h2, wm::EV_WATCH_STATUS, serde_json::json!({ "modes": modes }), None);
+                }
                 if !ch.docs.is_empty() {
                     wm::broadcast(&h2, wm::EV_DOCS_CHANGED, serde_json::json!({ "paths": ch.docs }), None);
                 }

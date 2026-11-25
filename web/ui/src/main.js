@@ -194,6 +194,7 @@ function toggleAutoReload() {
 
 async function manualReload(v) {
   if (!v || !v.tab.path) return false;
+  let discard = false;
   if (v.dirty) {
     const r = await choose({
       title: '放弃修改并重新加载？',
@@ -202,9 +203,10 @@ async function manualReload(v) {
       cancel: 'cancel',
     });
     if (r !== 'go' || v.disposed) return false;
-    await v.discard();
+    // 读到磁盘正文之后才丢弃：文件不在或读不出时草稿保留、仍可保存
+    discard = true;
   }
-  const changed = await v.checkExternal({ force: true, reason: 'manual' });
+  const changed = await v.checkExternal({ force: true, discard, reason: 'manual' });
   if (changed) toast('已重新加载', { ms: 1400 });
   else if (!v.externalState) toast('已是最新版本', { ms: 1400 });
   return changed;

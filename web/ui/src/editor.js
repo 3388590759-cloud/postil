@@ -103,6 +103,16 @@ function zoomTheme(z) {
   return CM.EditorView.theme({ '&': { fontSize: `${Math.round(FONT_PX * (z || 1) * 100) / 100}px` } });
 }
 
+/** 两段文字公共前后缀之间的差异（to 是旧文里的位置）：替换文字、外部重载时映射选区都用它 */
+function diffRange(cur, next) {
+  const n = Math.min(cur.length, next.length);
+  let a = 0;
+  while (a < n && cur.charCodeAt(a) === next.charCodeAt(a)) a++;
+  let b = 0;
+  while (b < n - a && cur.charCodeAt(cur.length - 1 - b) === next.charCodeAt(next.length - 1 - b)) b++;
+  return { from: a, to: cur.length - b, insert: next.slice(a, next.length - b) };
+}
+
 function languageFor(kind, lang) {
   if (kind === 'markdown') {
     // 代码块按语言高亮（@codemirror/language-data 按需加载各语言）；开头的 front matter 按 YAML 高亮
@@ -153,7 +163,8 @@ export class SourceEditor {
     this.markSaved();
   }
 
-  makeState(text) {
+  /** selection：外部重载后映射到新文档的选区（可选） */
+  makeState(text, selection) {
     const c = CM;
     const ext = [
       c.lineNumbers(), c.highlightActiveLineGutter(), c.highlightSpecialChars(), c.history(), c.drawSelection(), c.dropCursor(),
@@ -170,7 +181,7 @@ export class SourceEditor {
       c.EditorView.contentAttributes.of({ 'aria-label': '源码' }),
       c.EditorView.updateListener.of((u) => this.onUpdate(u)),
     ];
-    return c.EditorState.create({ doc: String(text ?? ''), extensions: ext });
+    return c.EditorState.create({ doc: String(text ?? ''), selection, extensions: ext });
   }
 
   onUpdate(u) {
@@ -291,13 +302,8 @@ export class SourceEditor {
     const next = String(text).replace(/\r\n?/g, '\n');
     const cur = this.text();
     if (cur === next) return false;
-    const n = Math.min(cur.length, next.length);
-    let a = 0;
-    while (a < n && cur.charCodeAt(a) === next.charCodeAt(a)) a++;
-    let b = 0;
-    while (b < n - a && cur.charCodeAt(cur.length - 1 - b) === next.charCodeAt(next.length - 1 - b)) b++;
     this.view.dispatch({
-      changes: { from: a, to: cur.length - b, insert: next.slice(a, next.length - b) },
+      changes: diffRange(cur, next),
       annotations: history ? [] : [CM.Transaction.addToHistory.of(false)],
       userEvent: 'input.replace',
     });
@@ -319,13 +325,22 @@ export class SourceEditor {
     return true;
   }
 
-  /** 重新读取文件后（换编码重新解码、外部自动重载）：内容整体换掉，清空旧版本撤销记录，作为新的基准 */
-  reset(text, { preserveScroll = true } = {}) {
+  /**
+   * 重新读取文件后（换编码重新解码、外部自动重载）：内容整体换掉，清空旧版本撤销记录，作为新的基准。
+   * keepSelection：光标和选区按新旧全文的公共前后缀映射到新文档，留在原来那段文字上（改动区间内的落到改动处）
+   */
+  reset(text, { preserveScroll = true, keepSelection = false } = {}) {
     for (const m of this.marks) m.touched = true;
     this.marks.clear();
     const top = preserveScroll ? this.topLine() : 0;
+    let selection;
+    if (keepSelection) {
+      const cur = this.text();
+      const next = String(text ?? '').replace(/\r\n?/g, '\n');
+      selection = this.view.state.selection.map(CM.ChangeSet.of(diffRange(cur, next), cur.length));
+    }
     this.scrollGen++;
-    this.view.setState(this.makeState(text));
+    this.view.setState(this.makeState(text, selection));
     this.version++;
     this.markSaved();
     if (preserveScroll) this.scrollToLine(top);

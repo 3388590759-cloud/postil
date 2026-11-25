@@ -54,6 +54,19 @@ pub fn broadcast<R: Runtime, S: Serialize + Clone>(app: &AppHandle<R>, ev: &str,
     }
 }
 
+/// 文档、批注和审阅文件的监视跟着所有窗口里打开的文档走：标签变化（report_window）和窗口关闭时调用。
+/// 被关掉的窗口不会再上报，其他窗口不操作也不会上报，所以关窗口时要在这里重算
+pub fn sync_watch<R: Runtime>(app: &AppHandle<R>) {
+    let docs: Vec<String> = {
+        let c = core(app);
+        let st = c.lock();
+        st.windows.iter().flat_map(|w| w.tabs.iter().filter_map(|t| t.path.clone())).collect()
+    };
+    if let Some(modes) = app.state::<Arc<crate::watch::Watch>>().set_docs(docs) {
+        broadcast(app, EV_WATCH_STATUS, json!({ "modes": modes }), None);
+    }
+}
+
 /// 窗口还没就绪（页面没注册监听）时先存着，init_window 时补发
 pub fn toast<R: Runtime>(app: &AppHandle<R>, label: &str, msg: &str, error: bool) {
     {
@@ -633,6 +646,8 @@ pub fn on_window_event<R: Runtime>(window: &tauri::Window<R>, event: &WindowEven
             }
             drop(st);
             core.touch();
+            // 只在这个窗口里打开的文档不再监视（最后一个窗口关闭时它还留在列表里，什么也不变）
+            sync_watch(app);
         }
         WindowEvent::Destroyed => {
             let mut st = core.lock();
@@ -641,6 +656,7 @@ pub fn on_window_event<R: Runtime>(window: &tauri::Window<R>, event: &WindowEven
             }
             drop(st);
             core.touch();
+            sync_watch(app);
         }
         WindowEvent::DragDrop(dd) => {
             use tauri::DragDropEvent;

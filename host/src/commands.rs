@@ -113,13 +113,10 @@ pub fn report_window<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, st
             w.side = Some(s);
         }
     }
-    // 文档、批注和审阅文件的监视跟着打开的文档走
-    let docs: Vec<String> = st.windows.iter().flat_map(|w| w.tabs.iter().filter_map(|t| t.path.clone())).collect();
     drop(st);
     c.touch();
-    if let Some(modes) = app.state::<Arc<Watch>>().set_docs(docs) {
-        wm::broadcast(&app, wm::EV_WATCH_STATUS, json!({ "modes": modes }), None);
-    }
+    // 文档、批注和审阅文件的监视跟着打开的文档走
+    wm::sync_watch(&app);
 }
 
 #[tauri::command]

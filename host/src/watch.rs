@@ -8,7 +8,10 @@
 //! - **按目标独立防抖**：文档变化 200ms 防抖（PRD F6-01），批注/审阅文件 150ms 防抖；连续高频写入
 //!   合并成一次通知，同时设 1500ms 最长等待上限，流式持续写入期间也会定期刷新。
 //! - **网络盘与回退轮询**：UNC 路径、`DRIVE_REMOTE` 映射盘，以及系统监视启动或添加目录失败（或目录暂不可用）时
-//!   自动走轻量元数据轮询（默认 1500ms），并汇报每个文档的监视方式（`native` / `poll` / `off`）供状态栏展示。
+//!   自动走轻量元数据轮询（默认 1500ms；小文件每 3 轮另算一次内容哈希，元数据不变的替换也能发现），
+//!   并汇报每个文档的监视方式（`native` / `poll` / `off`）供状态栏展示；轮询中恢复系统监视时随通知带出新的监视方式。
+//! - **目录被换掉**：系统监视的句柄跟着目录对象走，父目录改名后在原路径重建时收不到事件。
+//!   每秒核对一次目录身份（卷序列号 + 文件索引），变了或目录不在了就注销重建，并补查打开着的文档。
 use crate::comments;
 use crate::review;
 use crate::util::{fnv64, path_key};
@@ -32,6 +35,10 @@ const DEFAULT_POLL: Duration = Duration::from_millis(1500);
 /// 轮询时文件刚刚修改过（2 秒内）且不大，再算一次内容哈希，防同时间戳同长度的覆盖漏检
 const RECENT_HASH_WINDOW: Duration = Duration::from_secs(2);
 const POLL_HASH_MAX: u64 = 256 * 1024;
+/// 轮询时每隔这么多轮为小文件算一次内容哈希：大小和修改时间都没变的替换（同步工具保留了修改时间），最迟这么多轮后发现
+const FULL_HASH_EVERY: u64 = 3;
+/// 监视线程核对系统监视目录身份的间隔
+const DIR_CHECK: Duration = Duration::from_secs(1);
 
 /// 某个已打开文档的监视方式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -45,20 +52,24 @@ pub enum WatchMode {
     Off,
 }
 
-/// 一次通知：文档变了、批注文件变了、审阅文件变了（各自按路径去重）
+/// 一次通知：文档变了、批注文件变了、审阅文件变了（各自按路径去重）；监视方式变了时带上全量映射
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Changed {
     pub docs: Vec<String>,
     pub comments: Vec<String>,
     pub reviews: Vec<String>,
+    pub modes: Option<HashMap<String, WatchMode>>,
 }
 
 impl Changed {
     fn is_empty(&self) -> bool {
-        self.docs.is_empty() && self.comments.is_empty() && self.reviews.is_empty()
+        self.docs.is_empty() && self.comments.is_empty() && self.reviews.is_empty() && self.modes.is_none()
     }
 
     fn merge(&mut self, o: Changed) {
+        if o.modes.is_some() {
+            self.modes = o.modes;
+        }
         for (to, from) in [(&mut self.docs, o.docs), (&mut self.comments, o.comments), (&mut self.reviews, o.reviews)] {
             for d in from {
                 if !to.iter().any(|x| path_key(x) == path_key(&d)) {
@@ -126,11 +137,14 @@ enum PollSnap {
     Present { len: u64, mtime_ns: u128, hash: Option<u64> },
 }
 
+/// 目录身份：Windows 为（卷序列号, 文件索引），其他系统为 (dev, ino)。目录改名后在原路径重建时会变
+type DirId = (u64, u64);
+
 #[derive(Default)]
 struct Inner {
     watcher: Option<RecommendedWatcher>,
-    /// 正在用系统 watcher 监视的文件夹：dir_path_key → PathBuf（Windows 上不区分大小写去重）
-    dirs: HashMap<String, PathBuf>,
+    /// 正在用系统 watcher 监视的文件夹：dir_path_key → (PathBuf, 注册时的目录身份)（Windows 上不区分大小写去重）
+    dirs: HashMap<String, (PathBuf, Option<DirId>)>,
     /// 正在轮询监视的文件夹（网络盘、系统监视失败或目录暂不可用）：dir_path_key → PathBuf
     poll_dirs: HashMap<String, PathBuf>,
     /// 仅因暂不可用或临时失败而回退到轮询的目录（非网络盘），后续可尝试恢复为系统监视
@@ -147,6 +161,8 @@ struct Inner {
     doc_modes: HashMap<String, WatchMode>,
     /// 轮询状态：文件路径键 → 上次快照
     poll_snaps: HashMap<String, PollSnap>,
+    /// 已经轮询了多少轮（每 FULL_HASH_EVERY 轮为小文件算一次内容哈希）
+    poll_round: u64,
 }
 
 struct Pending {
@@ -203,7 +219,46 @@ fn mtime_nanos(meta: &fs::Metadata) -> u128 {
     meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0)
 }
 
-fn snap_file(p: &Path, want_hash_if_recent: bool) -> PollSnap {
+/// 目录身份（见 DirId）；打不开时为 None。只读属性、读写删全共享打开，不妨碍别人改名或删除目录
+#[cfg(windows)]
+fn dir_id(d: &Path) -> Option<DirId> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    let wide: Vec<u16> = d.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY：wide 以 0 结尾、调用期间有效；句柄在本函数内关闭；info 是普通的 C 结构体，全零是合法的初值
+    unsafe {
+        let h = CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        );
+        if h == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        let ok = GetFileInformationByHandle(h, &mut info) != 0;
+        CloseHandle(h);
+        let dir = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        (ok && dir).then(|| (info.dwVolumeSerialNumber as u64, ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64))
+    }
+}
+
+#[cfg(not(windows))]
+fn dir_id(d: &Path) -> Option<DirId> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(d).ok().filter(|m| m.is_dir()).map(|m| (m.dev(), m.ino()))
+}
+
+/// full_hash：这一轮必算内容哈希（首次快照、每 FULL_HASH_EVERY 轮）；否则只为 2 秒内改过的小文件算
+fn snap_file(p: &Path, full_hash: bool) -> PollSnap {
     let meta = match fs::metadata(p) {
         Ok(m) if !m.is_dir() => m,
         _ => return PollSnap::Missing,
@@ -211,19 +266,31 @@ fn snap_file(p: &Path, want_hash_if_recent: bool) -> PollSnap {
     let len = meta.len();
     let mtime_ns = mtime_nanos(&meta);
     let mut hash = None;
-    if want_hash_if_recent && len <= POLL_HASH_MAX {
+    if len <= POLL_HASH_MAX {
         let recent = meta
             .modified()
             .ok()
             .and_then(|t| SystemTime::now().duration_since(t).ok().or_else(|| t.duration_since(SystemTime::now()).ok()))
             .is_some_and(|d| d <= RECENT_HASH_WINDOW);
-        if recent {
+        if full_hash || recent {
             if let Ok(b) = fs::read(p) {
                 hash = Some(fnv64(&b));
             }
         }
     }
     PollSnap::Present { len, mtime_ns, hash }
+}
+
+/// 这一轮没算哈希，大小和修改时间也没变：沿用上一份哈希，下一次算哈希时才有可比的对象
+fn carry_hash(prev: Option<&PollSnap>, cur: PollSnap) -> PollSnap {
+    match (prev, cur) {
+        (Some(PollSnap::Present { len: l, mtime_ns: m, hash: Some(h) }), PollSnap::Present { len, mtime_ns, hash: None })
+            if *l == len && *m == mtime_ns =>
+        {
+            PollSnap::Present { len, mtime_ns, hash: Some(*h) }
+        }
+        (_, c) => c,
+    }
 }
 
 fn snap_changed(prev: &PollSnap, cur: &PollSnap) -> bool {
@@ -333,6 +400,7 @@ impl Watch {
                 let mut p_cmts: HashMap<String, Pending> = HashMap::new();
                 let mut p_revs: HashMap<String, Pending> = HashMap::new();
                 let mut next_poll: Option<Instant> = None;
+                let mut next_check: Option<Instant> = None;
                 loop {
                     let Some(w) = weak.upgrade() else { return };
                     let now = Instant::now();
@@ -343,11 +411,14 @@ impl Watch {
                     } else {
                         next_poll = None;
                     }
+                    // 有系统监视的目录：每秒核对一次它们还是不是注册时的那个目录
+                    if w.watched() > 0 {
+                        next_check.get_or_insert(now + DIR_CHECK);
+                    } else {
+                        next_check = None;
+                    }
                     let due = earliest_due([&p_docs, &p_cmts, &p_revs]);
-                    let wake = match (due, next_poll) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    };
+                    let wake = [due, next_poll, next_check].into_iter().flatten().min();
                     drop(w);
 
                     let msg = match wake {
@@ -410,7 +481,12 @@ impl Watch {
                         docs: drain_due(&mut p_docs, now),
                         comments: drain_due(&mut p_cmts, now),
                         reviews: drain_due(&mut p_revs, now),
+                        modes: None,
                     };
+                    if next_check.is_some_and(|t| t <= now) {
+                        out.merge(w.check_dirs());
+                        next_check = None;
+                    }
                     if next_poll.is_some_and(|t| t <= now) {
                         out.merge(w.poll_once());
                         next_poll = if w.has_poll() { Some(Instant::now() + poll_interval) } else { None };
@@ -458,6 +534,7 @@ impl Watch {
         let mut g = self.lock();
         let prev_modes = g.doc_modes.clone();
         let prev_poll_empty = g.poll_dirs.is_empty();
+        let prev_native_empty = g.dirs.is_empty();
 
         g.alias_to_docs.clear();
         g.review_to_docs.clear();
@@ -536,7 +613,7 @@ impl Watch {
 
         let Inner { watcher, dirs, poll_dirs, retry_native, .. } = &mut *g;
         if let Some(w) = watcher.as_mut() {
-            for (k, d) in dirs.iter() {
+            for (k, (d, _)) in dirs.iter() {
                 if !want_native.contains_key(k) {
                     let _ = w.unwatch(d);
                 }
@@ -548,7 +625,8 @@ impl Watch {
                 }
                 match w.watch(&d, RecursiveMode::NonRecursive) {
                     Ok(()) => {
-                        dirs.insert(k, d);
+                        let id = dir_id(&d);
+                        dirs.insert(k, (d, id));
                     }
                     Err(e) => {
                         crate::log_err!("无法系统监视 {}（改用轮询）：{e}", d.display());
@@ -605,10 +683,12 @@ impl Watch {
         g.poll_snaps.retain(|k, _| keep_snaps.contains(k));
 
         let poll_started = prev_poll_empty && !g.poll_dirs.is_empty();
+        let native_started = prev_native_empty && !g.dirs.is_empty();
         let changed = g.doc_modes != prev_modes;
         let out = if changed { Some(g.doc_modes.clone()) } else { None };
         drop(g);
-        if poll_started {
+        // 监视线程可能正停在不带超时的 recv() 上：叫醒它，开始轮询 / 核对目录身份
+        if poll_started || native_started {
             let _ = self.tx.send(Msg::Wake);
         }
         out
@@ -662,13 +742,44 @@ impl Watch {
     fn all_open(&self) -> Changed {
         let g = self.lock();
         let all: Vec<String> = g.docs.values().cloned().collect();
-        Changed { docs: all.clone(), comments: all.clone(), reviews: all }
+        Changed { docs: all.clone(), comments: all.clone(), reviews: all, modes: None }
+    }
+
+    /// 系统监视的目录被换掉（父目录改名后在原路径重建）或已不在：注销旧注册，按现状重新监视
+    /// （原路径上有目录就重新注册，没有就转轮询、等它回来），补查打开着的文档
+    fn check_dirs(&self) -> Changed {
+        let list: Vec<(String, PathBuf, DirId)> = {
+            let g = self.lock();
+            g.dirs.iter().filter_map(|(k, (d, id))| id.map(|id| (k.clone(), d.clone(), id))).collect()
+        };
+        // 目录 I/O 在锁外；注册时取不到身份的目录不核对，免得每秒重建一次
+        let stale: Vec<(String, PathBuf)> =
+            list.into_iter().filter(|(_, d, id)| dir_id(d) != Some(*id)).map(|(k, d, _)| (k, d)).collect();
+        if stale.is_empty() {
+            return Changed::default();
+        }
+        {
+            let mut g = self.lock();
+            let Inner { watcher, dirs, .. } = &mut *g;
+            for (k, d) in &stale {
+                crate::log_info!("监视的文件夹已被换掉或移走，重新监视：{}", d.display());
+                if dirs.remove(k).is_some() {
+                    if let Some(w) = watcher.as_mut() {
+                        let _ = w.unwatch(d);
+                    }
+                }
+            }
+        }
+        let modes = self.resync();
+        Changed { modes, ..self.all_open() }
     }
 
     /// 轮询一次所有处于轮询模式的文档（及其批注/审阅文件）；文件 I/O 在锁外执行，避免慢网络盘阻塞 report_window
     fn poll_once(&self) -> Changed {
-        let (targets, can_retry) = {
-            let g = self.lock();
+        let (targets, can_retry, full) = {
+            let mut g = self.lock();
+            g.poll_round += 1;
+            let full = g.poll_round % FULL_HASH_EVERY == 0;
             let t: Vec<String> = g
                 .docs
                 .iter()
@@ -676,16 +787,16 @@ impl Watch {
                 .map(|(_, v)| v.clone())
                 .collect();
             let retry = g.watcher.is_some() && g.retry_native.values().any(|d| d.is_dir());
-            (t, retry)
+            (t, retry, full)
         };
         let mut probed: Vec<(String, String, PollSnap, Option<(String, PollSnap)>, Option<(String, PollSnap)>)> = Vec::with_capacity(targets.len());
-        for doc in targets {
-            let p = Path::new(&doc);
-            let dk = path_key(&doc);
-            let ds = snap_file(p, true);
-            let ss = comments::sidecar_path(p).map(|s| (path_key(&s.to_string_lossy()), snap_file(&s, true)));
-            let rs = review::review_path(p).map(|r| (path_key(&r.to_string_lossy()), snap_file(&r, true)));
-            probed.push((doc, dk, ds, ss, rs));
+        for doc in &targets {
+            let p = Path::new(doc);
+            let dk = path_key(doc);
+            let ds = snap_file(p, full);
+            let ss = comments::sidecar_path(p).map(|s| (path_key(&s.to_string_lossy()), snap_file(&s, full)));
+            let rs = review::review_path(p).map(|r| (path_key(&r.to_string_lossy()), snap_file(&r, full)));
+            probed.push((doc.clone(), dk, ds, ss, rs));
         }
         let mut out = Changed::default();
         if !probed.is_empty() {
@@ -698,23 +809,34 @@ impl Watch {
                 if g.poll_snaps.get(&dk).is_some_and(|prev| snap_changed(prev, &ds)) {
                     add_unique(&mut out.docs, &doc);
                 }
+                let ds = carry_hash(g.poll_snaps.get(&dk), ds);
                 g.poll_snaps.insert(dk, ds);
                 if let Some((sk, cur)) = ss {
                     if g.poll_snaps.get(&sk).is_some_and(|prev| snap_changed(prev, &cur)) {
                         add_unique(&mut out.comments, &doc);
                     }
+                    let cur = carry_hash(g.poll_snaps.get(&sk), cur);
                     g.poll_snaps.insert(sk, cur);
                 }
                 if let Some((rk, cur)) = rs {
                     if g.poll_snaps.get(&rk).is_some_and(|prev| snap_changed(prev, &cur)) {
                         add_unique(&mut out.reviews, &doc);
                     }
+                    let cur = carry_hash(g.poll_snaps.get(&rk), cur);
                     g.poll_snaps.insert(rk, cur);
                 }
             }
         }
         if can_retry {
-            self.resync();
+            if let Some(m) = self.resync() {
+                // 切回系统监视的文档补查一次：目录回来到注册成功之间写入的内容收不到事件
+                for doc in &targets {
+                    if m.get(&path_key(doc)) == Some(&WatchMode::Native) {
+                        add_unique(&mut out.docs, doc);
+                    }
+                }
+                out.modes = Some(m);
+            }
         }
         out
     }
@@ -775,7 +897,7 @@ mod tests {
         // 审阅文件：报告.review.md 变了 → 通知 报告.md；别的 .review.md 不通知
         fs::write(d.join("报告.review.md"), "x").unwrap();
         let got = rx.recv_timeout(Duration::from_secs(5)).expect("应收到审阅文件的通知");
-        assert_eq!(got, Changed { docs: vec![], comments: vec![], reviews: vec![doc.to_string_lossy().to_string()] });
+        assert_eq!(got, Changed { docs: vec![], comments: vec![], reviews: vec![doc.to_string_lossy().to_string()], modes: None });
         while rx.recv_timeout(Duration::from_millis(300)).is_ok() {}
         fs::write(d.join("别的.review.md"), "x").unwrap();
         assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
@@ -915,6 +1037,129 @@ mod tests {
         assert_eq!(got.docs, vec![doc_s.clone()]);
         w.set_docs(Vec::<String>::new());
         assert_eq!(w.polled(), 0);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// 在 within 内等到第一个满足 f 的通知
+    fn recv_until(rx: &mpsc::Receiver<Changed>, within: Duration, f: impl Fn(&Changed) -> bool) -> Option<Changed> {
+        let end = Instant::now() + within;
+        loop {
+            let left = end.checked_duration_since(Instant::now())?;
+            match rx.recv_timeout(left) {
+                Ok(c) if f(&c) => return Some(c),
+                Ok(_) => continue,
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn wait_mode(w: &Watch, key: &str, mode: WatchMode, within: Duration) -> bool {
+        let end = Instant::now() + within;
+        while Instant::now() < end {
+            if w.watch_modes().get(key) == Some(&mode) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn reregisters_replaced_parent_dir() {
+        let d = tmp_dir("replace");
+        let sub = d.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let doc = sub.join("doc.md");
+        fs::write(&doc, "# v1\n").unwrap();
+        let doc_s = doc.to_string_lossy().to_string();
+        let dk = path_key(&doc_s);
+        let (tx, rx) = mpsc::channel();
+        let w = Watch::start_with(WatchOpts { poll_interval: Duration::from_millis(100), ..Default::default() }, move |ch| {
+            let _ = tx.send(ch);
+        });
+        w.set_docs([doc_s.clone()]);
+        assert_eq!(w.watch_modes().get(&dk), Some(&WatchMode::Native));
+        std::thread::sleep(Duration::from_millis(150));
+        while rx.try_recv().is_ok() {}
+
+        // 父目录改名：系统监视的句柄跟着改名后的目录走。1 秒内发现原路径上的目录不在了，转轮询并补查
+        let old = d.join("sub-old");
+        fs::rename(&sub, &old).unwrap();
+        recv_until(&rx, Duration::from_secs(3), |c| c.docs.contains(&doc_s)).expect("父目录改名后应补查文档");
+        assert!(wait_mode(&w, &dk, WatchMode::Poll, Duration::from_secs(1)), "目录不在时应转为轮询");
+
+        // 原路径重建目录和文档：通知文档变化，恢复系统监视，并带出新的监视方式
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(&doc, "# v2\n").unwrap();
+        recv_until(&rx, Duration::from_secs(3), |c| c.docs.contains(&doc_s)).expect("重建后应通知");
+        assert!(wait_mode(&w, &dk, WatchMode::Native, Duration::from_secs(3)), "目录回来后应恢复系统监视");
+        std::thread::sleep(Duration::from_millis(300));
+        while rx.try_recv().is_ok() {}
+
+        // 再写一次：重新注册的系统监视收得到
+        let t0 = Instant::now();
+        fs::write(&doc, "# v3\n").unwrap();
+        recv_until(&rx, Duration::from_secs(1), |c| c.docs.contains(&doc_s)).expect("重新注册后应收到系统监视的通知");
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        while rx.recv_timeout(Duration::from_millis(300)).is_ok() {}
+
+        // 改名后的旧目录已不再监视
+        fs::write(old.join("doc.md"), "# 旧目录\n").unwrap();
+        assert!(recv_until(&rx, Duration::from_millis(1500), |c| !c.docs.is_empty()).is_none(), "旧目录里的写入不应通知");
+        w.set_docs(Vec::<String>::new());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn poll_detects_same_meta_replace() {
+        let d = tmp_dir("poll-meta");
+        let doc = d.join("同步.md");
+        fs::write(&doc, "AAA").unwrap();
+        // 同步工具保留源文件的修改时间：一分钟前
+        let old = SystemTime::now() - Duration::from_secs(60);
+        fs::File::options().write(true).open(&doc).unwrap().set_modified(old).unwrap();
+        let doc_s = doc.to_string_lossy().to_string();
+        let (tx, rx) = mpsc::channel();
+        let w = Watch::start_with(
+            WatchOpts { poll_interval: Duration::from_millis(80), force_poll: true, poll_dir: None, disable_native: true },
+            move |ch| {
+                let _ = tx.send(ch);
+            },
+        );
+        w.set_docs([doc_s.clone()]);
+        assert!(rx.recv_timeout(Duration::from_millis(400)).is_err(), "打开时不误报（包括算哈希的轮次）");
+        // 大小和修改时间都相同的文件改名替换
+        let tmp = d.join(".同步.md.sync.tmp");
+        fs::write(&tmp, "BBB").unwrap();
+        fs::File::options().write(true).open(&tmp).unwrap().set_modified(old).unwrap();
+        fs::rename(&tmp, &doc).unwrap();
+        let got = rx.recv_timeout(Duration::from_millis(3 * 80 + 500)).expect("元数据不变的替换应在 3 轮内发现");
+        assert_eq!(got.docs, vec![doc_s.clone()]);
+        assert!(rx.recv_timeout(Duration::from_millis(1000)).is_err(), "只通知一次");
+        w.set_docs(Vec::<String>::new());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn poll_retry_reports_mode_change() {
+        let d = tmp_dir("retry");
+        let sub = d.join("later");
+        let doc = sub.join("doc.md");
+        let doc_s = doc.to_string_lossy().to_string();
+        let dk = path_key(&doc_s);
+        let (tx, rx) = mpsc::channel();
+        let w = Watch::start_with(WatchOpts { poll_interval: Duration::from_millis(100), ..Default::default() }, move |ch| {
+            let _ = tx.send(ch);
+        });
+        // 会话恢复时目录还不在：先轮询，等它回来
+        let modes = w.set_docs([doc_s.clone()]).expect("应报告监视方式");
+        assert_eq!(modes.get(&dk), Some(&WatchMode::Poll));
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(&doc, "# 回来\n").unwrap();
+        let got = recv_until(&rx, Duration::from_secs(2), |c| c.modes.is_some()).expect("恢复系统监视时应带出监视方式");
+        assert_eq!(got.modes.as_ref().and_then(|m| m.get(&dk)), Some(&WatchMode::Native));
+        assert!(got.docs.contains(&doc_s), "切回系统监视的文档应补查一次");
+        w.set_docs(Vec::<String>::new());
         let _ = fs::remove_dir_all(&d);
     }
 
