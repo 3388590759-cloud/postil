@@ -20,6 +20,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -30,7 +31,7 @@ from driver import ROOT, Postil, wait_for  # noqa: E402
 RESULTS: list[tuple[str, bool, str]] = []
 METRICS: dict[str, object] = {}
 # 测试故意制造的错误在日志里留下的记录：最后检查日志时不算前端错误
-EXPECTED_LOG = ["修改批注失败", "批注文件格式有误", "更新版本的 Postil"]
+EXPECTED_LOG = ["修改批注失败", "批注文件格式有误", "更新版本的 Postil", "批注文件太大"]
 WORK = Path(tempfile.gettempdir())
 MAIN = {"label": None, "page": None}
 
@@ -491,7 +492,186 @@ def t_suggest(app: Postil):
     assert ev(page, "v.text()") == src0 and not ev(page, "v.dirty")
     page.evaluate("(id) => window.__postil.cm().remove(id)", sid)
     wait_for(lambda: all(x["id"] != sid for x in read_side(p)["comments"]), what="删掉测试用的建议")
-    return "预览、应用、撤销、跨格式拒绝"
+
+    def close_active_tab(discard=False):
+        tid = page.evaluate("() => window.__postil.mgr.active().id")
+        page.evaluate("(id) => { window.__postil.close(id); }", tid)
+        if discard:
+            wait_for(lambda: bool(page.evaluate("() => window.__postil.dialog()")), what="关闭确认框")
+            page.evaluate("() => window.__postil.answer('discard')")
+        wait_for(lambda: all(t["id"] != tid for t in Postil.snapshot(page)["tabs"]), what="关闭临时标签")
+
+    def wait_render(seq0):
+        wait_for(lambda: ev(page, "v.renderSeq") > seq0 and ev(page, "cm.relocRaf === 0"), what="阅读视图刷新并重新定位")
+
+    try:
+        # 01 链接显示文字建议：不能改到链接地址，也不能吞掉 ](地址)
+        p_link = write_text("link-suggest.md", "[**Road**map](Roadmap.md)\n\n[Roadmap](Roadmap.md)\n\n[**Road**map](Roadmap.md) and Roadmap\n\n[Other](Roadmap.md)\n")
+        open_doc(app, page, p_link)
+        select_text(page, "Roadmap", nth=0)
+        page.keyboard.press("Control+Alt+KeyM")
+        l1 = submit(page, "", kind="suggestion", replace="Plan")
+        seq0 = ev(page, "v.renderSeq")
+        assert page.evaluate("(id) => window.__postil.cm().applySuggestion(id)", l1) is True
+        lines = ev(page, "ed.text()").split("\n")
+        assert lines[0] == "[Plan](Roadmap.md)", lines[0]
+        assert next(x for x in read_side(p_link)["comments"] if x["id"] == l1)["status"] == "resolved"
+        wait_render(seq0)
+        # 第二段纯显示文字与地址同名
+        select_text(page, "Roadmap", nth=0)
+        page.keyboard.press("Control+Alt+KeyM")
+        l2 = submit(page, "", kind="suggestion", replace="Plan")
+        seq0 = ev(page, "v.renderSeq")
+        assert page.evaluate("(id) => window.__postil.cm().applySuggestion(id)", l2) is True
+        assert ev(page, "ed.text()").split("\n")[2] == "[Plan](Roadmap.md)"
+        wait_render(seq0)
+        # 第三段可见文字出现两处：拒绝自动应用，保留原文和 open
+        select_text(page, "Roadmap", nth=0)
+        page.keyboard.press("Control+Alt+KeyM")
+        l3 = submit(page, "", kind="suggestion", replace="Plan")
+        before_l3 = ev(page, "ed.text()")
+        assert page.evaluate("(id) => window.__postil.cm().applySuggestion(id)", l3) is False
+        assert ev(page, "ed.text()") == before_l3
+        assert next(x for x in read_side(p_link)["comments"] if x["id"] == l3)["status"] == "open"
+        # 第四段只有链接地址含 Roadmap：拒绝自动应用，不改地址
+        side_l = read_side(p_link)
+        now_iso = "2026-11-24T10:00:00+08:00"
+        side_l["comments"].append({
+            "id": "c_URLONLY00001", "kind": "suggestion", "priority": None, "status": "open", "scope": "range",
+            "anchor": {"quote": "Roadmap", "prefix": "", "suffix": "", "line": 7, "endLine": 7, "heading": None, "blockHash": None, "element": None},
+            "suggestion": {"replace": "Plan"}, "resolution": None,
+            "thread": [{"id": "m_URLONLY00001", "author": {"name": "tester", "kind": "human"}, "at": now_iso, "body": ""}],
+            "createdAt": now_iso, "updatedAt": now_iso,
+        })
+        write_side(p_link, side_l)
+        wait_for(lambda: any(c["id"] == "c_URLONLY00001" for c in comps(page)), what="加载仅地址同名建议")
+        assert page.evaluate("() => window.__postil.cm().applySuggestion('c_URLONLY00001')") is False
+        assert ev(page, "ed.text()").split("\n")[6] == "[Other](Roadmap.md)"
+        close_active_tab(discard=True)
+
+        # 02 重复文字超过 1,000 次：第 1,010 段的 mark 应准确高亮并改在第 1,010 段
+        many_text = "\n\n".join(f"Item {i:04d}, mark." for i in range(1, 1011)) + "\n"
+        p_many = write_text("many-marks.md", many_text)
+        open_doc(app, page, p_many)
+        m_id = page.evaluate("""async () => {
+          const cm = window.__postil.cm();
+          const idx = cm.index();
+          const pos = idx.text.indexOf('Item 1010, mark.');
+          const a = pos + 'Item 1010, '.length;
+          const r = cm.anchorForRange(idx.range(a, a + 4));
+          return cm.add({ scope: 'range', kind: 'suggestion', anchor: r.anchor, replace: 'done', body: '' });
+        }""")
+        assert m_id
+        st_m = next(c for c in comps(page) if c["id"] == m_id)
+        assert st_m["located"] and st_m["at"] == 2018 and st_m["text"] == "mark", st_m
+        assert page.evaluate("(id) => window.__postil.cm().applySuggestion(id)", m_id) is True
+        mlines = ev(page, "ed.text()").split("\n")
+        assert mlines[2018] == "Item 1010, done.", mlines[2018]
+        assert mlines[18] == "Item 0010, mark.", mlines[18]
+        close_active_tab(discard=True)
+
+        # 03 删除型建议撤销：原区间之前插入/删除应恢复到正确位置；原区间再编辑应拒恢复并保留提示
+        p_del = write_text("del-undo.md", "red blue green\n")
+        open_doc(app, page, p_del)
+        select_text(page, "blue")
+        page.keyboard.press("Control+Alt+KeyM")
+        d_id = submit(page, "", kind="suggestion", replace="")
+        assert page.evaluate("(id) => window.__postil.cm().applySuggestion(id)", d_id) is True
+        assert ev(page, "ed.text()") == "red  green\n"
+        ev(page, "ed.applyChange(0, 0, 'Intro: ')")
+        assert ev(page, "ed.text()") == "Intro: red  green\n"
+        assert page.evaluate("() => window.__postil.cm().undo()") is True
+        assert ev(page, "ed.text()") == "Intro: red blue green\n"
+        wait_for(lambda: next(x for x in read_side(p_del)["comments"] if x["id"] == d_id)["status"] == "open", what="撤销删除建议后重开")
+        # 之前删除文字
+        seq0 = ev(page, "v.renderSeq")
+        ev(page, "ed.applyChange(0, 7, '')")
+        wait_render(seq0)
+        assert page.evaluate("(id) => window.__postil.cm().applySuggestion(id)", d_id) is True
+        assert ev(page, "ed.text()") == "red  green\n"
+        ev(page, "ed.applyChange(0, 3, '')")
+        assert ev(page, "ed.text()") == "  green\n"
+        assert page.evaluate("() => window.__postil.cm().undo()") is True
+        assert ev(page, "ed.text()") == " blue green\n"
+        # 原删除点再编辑（删去相邻空格）：不插回文字，且提示不被“已撤销”覆盖
+        seq0 = ev(page, "v.renderSeq")
+        ev(page, "ed.applyChange(0, 0, 'red')")
+        wait_render(seq0)
+        assert page.evaluate("(id) => window.__postil.cm().applySuggestion(id)", d_id) is True
+        assert ev(page, "ed.text()") == "red  green\n"
+        ev(page, "ed.applyChange(3, 4, '')")
+        assert ev(page, "ed.text()") == "red green\n"
+        assert page.evaluate("() => window.__postil.cm().undo()") is True
+        assert ev(page, "ed.text()") == "red green\n"
+        toast_txt = page.evaluate("() => document.getElementById('toast').textContent")
+        assert "没有恢复" in toast_txt, toast_txt
+        close_active_tab(discard=True)
+
+        # 06 应用建议后放弃保存 vs 保存：重开文档后原文与解决状态须一致
+        p_disc = write_text("discard-save.md", "Target sentence.\n")
+        open_doc(app, page, p_disc)
+        select_text(page, "Target")
+        page.keyboard.press("Control+Alt+KeyM")
+        ds_id = submit(page, "", kind="suggestion", replace="Updated")
+        assert page.evaluate("(id) => window.__postil.cm().applySuggestion(id)", ds_id) is True
+        assert ev(page, "ed.text()") == "Updated sentence.\n" and ev(page, "v.dirty")
+        close_active_tab(discard=True)
+        assert Path(p_disc).read_text(encoding="utf-8") == "Target sentence.\n"
+        ds_c = next(x for x in read_side(p_disc)["comments"] if x["id"] == ds_id)
+        assert ds_c["status"] == "open" and ds_c["resolution"] is None, ds_c
+        # 重开再应用并保存：磁盘与解决记录相符
+        open_doc(app, page, p_disc)
+        wait_for(lambda: state(page)["counts"]["open"] == 1 and state(page)["counts"]["resolved"] == 0 and any(c["id"] == ds_id and c["located"] for c in comps(page)), what="重开后批注为待处理")
+        assert page.evaluate("(id) => window.__postil.cm().applySuggestion(id)", ds_id) is True
+        assert page.evaluate("() => window.__postil.save()") is True
+        wait_for(lambda: not ev(page, "v.dirty"), what="保存应用后的修改")
+        close_active_tab(discard=False)
+        open_doc(app, page, p_disc)
+        assert Path(p_disc).read_text(encoding="utf-8") == "Updated sentence.\n"
+        wait_for(lambda: state(page)["counts"]["open"] == 0 and state(page)["counts"]["resolved"] == 1, what="保存后重开为已解决")
+        ds_c = next(x for x in read_side(p_disc)["comments"] if x["id"] == ds_id)
+        assert ds_c["resolution"]["note"] == "已应用修改建议", ds_c
+        close_active_tab(discard=False)
+
+        # 07 批注文件只读（已知只读 + 提交期写入失败）：应用不能改正文，不能出成功提示
+        p_ro = write_text("ro-apply.md", "Target sentence.\n")
+        open_doc(app, page, p_ro)
+        select_text(page, "Target")
+        page.keyboard.press("Control+Alt+KeyM")
+        ro_id = submit(page, "", kind="suggestion", replace="Changed")
+        v1_raw = read_side(p_ro)
+        v2_raw = json.loads(json.dumps(v1_raw))
+        v2_raw["version"] = 2
+        write_side(p_ro, v2_raw)
+        wait_for(lambda: state(page)["readonly"], timeout=5, what="旁路进入只读")
+        assert page.evaluate("(id) => window.__postil.cm().applySuggestion(id)", ro_id) is False
+        assert ev(page, "v.text()") == "Target sentence.\n" and not ev(page, "v.dirty")
+        assert "已应用修改建议" not in page.evaluate("() => document.getElementById('toast').textContent")
+        assert read_side(p_ro)["comments"][0]["status"] == "open"
+        # 提交期写入失败（页面尚未感知变为 v2）
+        write_side(p_ro, v1_raw)
+        wait_for(lambda: not state(page)["readonly"], timeout=5, what="旁路恢复可写")
+        write_side(p_ro, v2_raw)
+        assert page.evaluate("(id) => window.__postil.cm().applySuggestion(id)", ro_id) is False
+        assert ev(page, "v.text()") == "Target sentence.\n" and not ev(page, "v.dirty")
+        assert "已应用修改建议" not in page.evaluate("() => document.getElementById('toast').textContent")
+        assert read_side(p_ro)["comments"][0]["status"] == "open"
+        close_active_tab(discard=False)
+    finally:
+        # 无论中途是否失败，都回到 review.md 供后续用例独立运行
+        page.evaluate("""async () => {
+          while (window.__postil.dialog()) window.__postil.answer('cancel');
+          const mgr = window.__postil.mgr;
+          for (const t of mgr.tabs.slice()) {
+            if (!t.path || !t.path.endsWith('review.md')) {
+              if (t.view) t.view.dirty = false;
+              await mgr.close(t.id, { record: false, ask: false });
+            }
+          }
+        }""")
+        open_doc(app, page, p)
+        wait_for(lambda: state(page)["path"].endswith("review.md"), what="回到 review.md")
+    return "预览、应用、撤销、跨格式、链接、千次重复、删除撤销、放弃保存、只读拦截"
 
 
 @case("线程与快捷键：R 回复、Ctrl+Enter 提交、Esc 取消、编辑、E 解决、Delete 删除、Ctrl+Z 撤销")
@@ -551,8 +731,29 @@ def t_thread(app: Postil):
     wait_for(lambda: get()["status"] == "resolved", what="再次解决")
     page.click("#toast .toast-act")
     wait_for(lambda: get()["status"] == "open", what="提示条上的撤销")
+    # 08 撤销写入失败：不提示成功、保留撤销记录，恢复可写后重试成功
+    page.focus(card)
+    page.keyboard.press("e")
+    wait_for(lambda: get()["status"] == "resolved", what="准备只读撤销测试")
+    v1_snap = read_side(p)
+    v2_snap = json.loads(json.dumps(v1_snap))
+    v2_snap["version"] = 2
+    try:
+        write_side(p, v2_snap)
+        wait_for(lambda: state(page)["readonly"], timeout=5, what="只读状态")
+        assert page.evaluate("() => window.__postil.cm().undo()") is False
+        assert "已撤销：解决" not in page.evaluate("() => document.getElementById('toast').textContent")
+        assert page.evaluate("() => window.__postil.cm().canUndo()") is True
+        assert get()["status"] == "resolved"
+    finally:
+        write_side(p, v1_snap)
+        wait_for(lambda: not state(page)["readonly"], timeout=5, what="恢复可写")
+    blur(page)
+    page.keyboard.press("Control+z")
+    wait_for(lambda: get()["status"] == "open", what="恢复可写后重试撤销成功")
+    assert "已撤销：解决" in page.evaluate("() => document.getElementById('toast').textContent")
     check_rail_layout(page)
-    return "回复、编辑、解决、删除与撤销"
+    return "回复、编辑、解决、删除、撤销与只读失败保留撤销栈"
 
 
 @case("批注文件被外部修改：监视后自动刷新（AI 写的批注带 AI 标记、找不到的进“失去定位”）；格式有误不覆盖；更新版本只能查看")
@@ -630,7 +831,40 @@ def t_external(app: Postil):
     assert "更新版本" in r, r
     write_side(p, good)
     wait_for(lambda: not state(page)["readonly"], timeout=5, what="恢复可写")
-    return "外部新增、解决、失去定位、重新指定位置、格式有误、只读"
+    # 12 同目录持续生成其他文件时，外部批注修改仍应及时刷新（不饿死）
+    stop_noise = threading.Event()
+    noise_dir = Path(p).parent
+
+    def make_noise():
+        k = 0
+        while not stop_noise.is_set():
+            (noise_dir / f"noise-{k % 6}.tmp").write_text(str(k), encoding="utf-8")
+            k += 1
+            time.sleep(0.025)
+
+    nt = threading.Thread(target=make_noise, daemon=True)
+    nt.start()
+    try:
+        time.sleep(0.15)
+        data = read_side(p)
+        data["comments"].append({
+            "id": "c_NOISE0000001", "kind": "comment", "priority": None, "status": "open", "scope": "document",
+            "anchor": None, "suggestion": None, "resolution": None,
+            "thread": [{"id": "m_NOISE0000001", "author": agent, "at": now, "body": "目录活动期间的外部批注"}],
+            "createdAt": now, "updatedAt": now,
+        })
+        t_noise = time.perf_counter()
+        write_side(p, data)
+        wait_for(lambda: any(c["id"] == "c_NOISE0000001" for c in comps(page)), timeout=1.5, what="目录活动期间刷新外部批注")
+        METRICS["目录持续活动时外部批注刷新（ms）"] = round((time.perf_counter() - t_noise) * 1000)
+    finally:
+        stop_noise.set()
+        nt.join(timeout=2)
+        for nf in noise_dir.glob("noise-*.tmp"):
+            nf.unlink(missing_ok=True)
+    write_side(p, good)
+    wait_for(lambda: all(c["id"] != "c_NOISE0000001" for c in comps(page)), timeout=5, what="清理噪音测试批注")
+    return "外部新增、解决、失去定位、重新指定位置、格式有误、只读、目录活动期及时刷新"
 
 
 @case("并发写入：别的程序持有文件锁时等待，按 ID 合并，不丢别人的修改")
@@ -680,7 +914,79 @@ def t_lock(app: Postil):
     assert merged["priority"] is None and merged["updatedAt"] == other["updatedAt"], merged
     page.evaluate("() => window.__postil.cm().remove('c_OTHER0000001')")
     wait_for(lambda: all(c["id"] != "c_OTHER0000001" for c in read_side(p)["comments"]), what="清理")
-    return "等锁、合并"
+
+    # 04 “删除所有已解决”：持锁期间同事重开并加回复的不应被删，仍已解决被删的撤销应找回新回复
+    data = read_side(p)
+    res_now = "2026-11-24T11:10:00+08:00"
+    for cid_x, body_x in [("c_DEL_REOPEN01", "会被同事重开"), ("c_DEL_KEEP0001", "仍已解决且有新回复")]:
+        data["comments"].append({
+            "id": cid_x, "kind": "comment", "priority": None, "status": "resolved", "scope": "document", "anchor": None,
+            "suggestion": None, "resolution": {"by": {"name": "我", "kind": "human"}, "at": res_now},
+            "thread": [{"id": f"m_{cid_x}", "author": {"name": "我", "kind": "human"}, "at": res_now, "body": body_x}],
+            "createdAt": res_now, "updatedAt": res_now,
+        })
+    write_side(p, data)
+    wait_for(lambda: all(any(c["id"] == x and c["status"] == "resolved" for c in comps(page)) for x in ("c_DEL_REOPEN01", "c_DEL_KEEP0001")), timeout=5, what="加载两条已解决测试批注")
+    fd = os.open(str(lock), os.O_RDWR | os.O_CREAT)
+    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    try:
+        page.evaluate("() => { window.__delRes = null; window.__postil.cm().deleteResolved().then((n) => { window.__delRes = n; }); }")
+        time.sleep(0.15)
+        data = read_side(p)
+        for c in data["comments"]:
+            if c["id"] == "c_DEL_REOPEN01":
+                c["status"] = "open"
+                c["resolution"] = None
+                c["updatedAt"] = "2026-11-24T11:15:00+08:00"
+                c["thread"].append({"id": "m_REOPEN_NEW", "author": {"name": "同事", "kind": "human"}, "at": "2026-11-24T11:15:00+08:00", "body": "请再核对一下"})
+            elif c["id"] == "c_DEL_KEEP0001":
+                c["updatedAt"] = "2026-11-24T11:16:00+08:00"
+                c["thread"].append({"id": "m_KEEP_NEW", "author": {"name": "同事", "kind": "human"}, "at": "2026-11-24T11:16:00+08:00", "body": "补充记录"})
+        write_side(p, data)
+        time.sleep(0.25)
+    finally:
+        os.lseek(fd, 0, 0)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        os.close(fd)
+    wait_for(lambda: page.evaluate("() => window.__delRes") is not None, timeout=6, what="清理已解决完成")
+    side = read_side(p)
+    reopened = next((c for c in side["comments"] if c["id"] == "c_DEL_REOPEN01"), None)
+    assert reopened is not None and reopened["status"] == "open" and any(m["body"] == "请再核对一下" for m in reopened["thread"]), reopened
+    assert all(c["id"] != "c_DEL_KEEP0001" for c in side["comments"]), "仍为已解决的批注应被删除"
+    # 撤销批量清理：应恢复带同事新回复的 c_DEL_KEEP0001
+    assert page.evaluate("() => window.__postil.cm().undo()") is True
+    restored = next((c for c in read_side(p)["comments"] if c["id"] == "c_DEL_KEEP0001"), None)
+    assert restored is not None and any(m["body"] == "补充记录" for m in restored["thread"]), restored
+    page.evaluate("() => window.__postil.cm().apply([{ op: 'delete', id: 'c_DEL_REOPEN01' }, { op: 'delete', id: 'c_DEL_KEEP0001' }])")
+    wait_for(lambda: all(c["id"] not in ("c_DEL_REOPEN01", "c_DEL_KEEP0001") for c in read_side(p)["comments"]), what="清理 04 测试批注")
+
+    # 05 合并同条批注：较新回复不覆盖另一份里已编辑的消息正文（双顺序验证）
+    for idx_ord, (first_k, second_k) in enumerate([("a", "b"), ("b", "a")]):
+        mid_c = f"c_MERGE_ED000{idx_ord}"
+        ver_a = {
+            "id": mid_c, "kind": "comment", "priority": None, "status": "open", "scope": "document", "anchor": None,
+            "suggestion": None, "resolution": None,
+            "thread": [{"id": f"m_{mid_c}", "author": {"name": "A", "kind": "human"}, "at": "2026-11-24T10:00:00+08:00", "body": "A 编辑后的正文", "editedAt": "2026-11-24T10:05:00+08:00"}],
+            "createdAt": "2026-11-24T10:00:00+08:00", "updatedAt": "2026-11-24T10:05:00+08:00",
+        }
+        ver_b = {
+            "id": mid_c, "kind": "comment", "priority": None, "status": "open", "scope": "document", "anchor": None,
+            "suggestion": None, "resolution": None,
+            "thread": [
+                {"id": f"m_{mid_c}", "author": {"name": "A", "kind": "human"}, "at": "2026-11-24T10:00:00+08:00", "body": "原始正文"},
+                {"id": f"m_r_{mid_c}", "author": {"name": "B", "kind": "human"}, "at": "2026-11-24T10:10:00+08:00", "body": "B 的回复"},
+            ],
+            "createdAt": "2026-11-24T10:00:00+08:00", "updatedAt": "2026-11-24T10:10:00+08:00",
+        }
+        pair = {"a": ver_a, "b": ver_b}
+        page.evaluate("([p, c]) => window.__TAURI__.core.invoke('comments_apply', { path: p, ops: [{ op: 'upsert', comment: c }] })", [p, pair[first_k]])
+        page.evaluate("([p, c]) => window.__TAURI__.core.invoke('comments_apply', { path: p, ops: [{ op: 'upsert', comment: c }] })", [p, pair[second_k]])
+        mc = next(c for c in read_side(p)["comments"] if c["id"] == mid_c)
+        assert mc["thread"][0]["body"] == "A 编辑后的正文" and mc["thread"][0].get("editedAt") == "2026-11-24T10:05:00+08:00", mc
+        assert len(mc["thread"]) == 2 and mc["thread"][1]["body"] == "B 的回复", mc
+        page.evaluate("([p, id]) => window.__TAURI__.core.invoke('comments_apply', { path: p, ops: [{ op: 'delete', id }] })", [p, mid_c])
+    wait_for(lambda: all(not c["id"].startswith("c_MERGE_ED") for c in read_side(p)["comments"]), what="清理 05 测试批注")
+    return "等锁、合并、条件删除与编辑保留"
 
 
 @case("重新定位测试集：AI 改写批注所在段落的部分字句后，≥ 90% 的批注仍能定位到原文")
@@ -766,10 +1072,33 @@ def t_narrow(app: Postil):
     assert items and all(status[i] == "resolved" for i in items), items
     page.click("#sidebar .cl-bar [data-act='filter']")
     menu_click(page, "待处理")
-    # 排序：按时间（最新的在前）
+    # 排序：按时间（最新的在前）— 13 跨时区比较实际时刻（03:00Z 晚于 10:00+08:00）
+    data_tz = read_side(p)
+    data_tz["comments"].extend([
+        {
+            "id": "c_TZ_EARLY0001", "kind": "comment", "priority": None, "status": "open", "scope": "range",
+            "anchor": {"quote": "第一段", "prefix": "", "suffix": "", "line": 5, "endLine": 5, "heading": "背景", "blockHash": None, "element": None},
+            "suggestion": None, "resolution": None,
+            "thread": [{"id": "m_TZ_EARLY0001", "author": {"name": "甲", "kind": "human"}, "at": "2026-11-24T10:00:00+08:00", "body": "早一小时"}],
+            "createdAt": "2026-11-24T10:00:00+08:00", "updatedAt": "2026-11-24T10:00:00+08:00",
+        },
+        {
+            "id": "c_TZ_LATE00001", "kind": "comment", "priority": None, "status": "open", "scope": "range",
+            "anchor": {"quote": "评审结论", "prefix": "", "suffix": "", "line": 22, "endLine": 22, "heading": "结论", "blockHash": None, "element": None},
+            "suggestion": None, "resolution": None,
+            "thread": [{"id": "m_TZ_LATE00001", "author": {"name": "乙", "kind": "human"}, "at": "2026-11-24T03:00:00Z", "body": "晚一小时"}],
+            "createdAt": "2026-11-24T03:00:00Z", "updatedAt": "2026-11-24T03:00:00Z",
+        },
+    ])
+    write_side(p, data_tz)
+    wait_for(lambda: all(any(c["id"] == x and c["located"] for c in comps(page)) for x in ("c_TZ_EARLY0001", "c_TZ_LATE00001")), timeout=5, what="加载跨时区测试批注")
     page.click("#sidebar .cl-bar [data-act='sort']")
     assert page.evaluate("() => window.__postil.sidebar().comments.filter.sort") == "time"
+    tz_items = page.evaluate("() => window.__postil.sidebar().comments.items")
+    assert tz_items.index("c_TZ_LATE00001") < tz_items.index("c_TZ_EARLY0001"), tz_items
     page.click("#sidebar .cl-bar [data-act='sort']")
+    page.evaluate("() => window.__postil.cm().apply([{ op: 'delete', id: 'c_TZ_EARLY0001' }, { op: 'delete', id: 'c_TZ_LATE00001' }])")
+    wait_for(lambda: all(c["id"] not in ("c_TZ_EARLY0001", "c_TZ_LATE00001") for c in comps(page)), what="清理跨时区测试批注")
     # Alt+↓ / Alt+↑：按位置依次跳到下一条 / 上一条
     blur(page)
     page.evaluate("() => window.__postil.cm().activate(null, { scroll: false })")
@@ -853,7 +1182,87 @@ def t_persist(app: Postil):
     page.evaluate("() => { const cm = window.__postil.cm(); return cm.apply(cm.list.map((c) => ({ op: 'delete', id: c.id }))); }")
     wait_for(lambda: not sidecar(to).exists(), what="批注全部删掉后删除批注文件")
     assert read_side(p) is not None
-    return f"{len(before)} 条批注"
+
+    # 09 写盘前校验 16 MiB 上限：越界拒绝并保留原文件
+    p_big = write_text("big-limit.md", "hi\n")
+    big_side = sidecar(p_big)
+    big_side.parent.mkdir(exist_ok=True)
+    big_obj = {
+        "schema": "https://postil.dev/schema/comments-v1.json", "version": 1, "file": "big-limit.md",
+        "comments": [{
+            "id": "c_BIG000000001", "kind": "comment", "priority": None, "status": "open", "scope": "document",
+            "anchor": None, "suggestion": None, "resolution": None,
+            "thread": [{"id": "m_BIG000000001", "author": {"name": "t", "kind": "human"}, "at": "2026-11-24T10:00:00+08:00", "body": ""}],
+            "createdAt": "2026-11-24T10:00:00+08:00", "updatedAt": "2026-11-24T10:00:00+08:00",
+        }],
+    }
+    base_sz = len((json.dumps(big_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    big_obj["comments"][0]["thread"][0]["body"] = "a" * (16 * 1024 * 1024 - base_sz - 100)
+    big_bytes = (json.dumps(big_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    big_side.write_bytes(big_bytes)
+    assert page.evaluate("(p) => window.__TAURI__.core.invoke('comments_load', { path: p }).then((s) => s.comments.length)", p_big) == 1
+    big_err = page.evaluate("""(p) => window.__TAURI__.core.invoke('comments_apply', {
+      path: p,
+      ops: [{ op: 'reply', id: 'c_BIG000000001', message: { id: 'm_BIG_OVER', author: { name: 't', kind: 'human' }, at: '2026-11-24T10:01:00+08:00', body: '越界回复内容' } }]
+    }).then(() => 'ok', (e) => String(e))""", p_big)
+    assert "批注文件太大" in big_err, big_err
+    assert big_side.read_bytes() == big_bytes, "超限写入失败应原样保留原文件"
+    big_side.unlink(missing_ok=True)
+
+    # 10 comments_copy 并发写入目标：目标锁内复查，遇到并发创建原样保留目标不混入
+    p_csrc = write_text("copy-src.md", "src\n")
+    p_cdst = write_text("copy-dst.md", "dst\n")
+    write_side(p_csrc, {
+        "schema": "https://postil.dev/schema/comments-v1.json", "version": 1, "file": "copy-src.md",
+        "comments": [{
+            "id": "c_CSRC00000001", "kind": "comment", "priority": None, "status": "open", "scope": "document",
+            "anchor": None, "suggestion": None, "resolution": None,
+            "thread": [{"id": "m_CSRC00000001", "author": {"name": "s", "kind": "human"}, "at": "2026-11-24T10:00:00+08:00", "body": "源"}],
+            "createdAt": "2026-11-24T10:00:00+08:00", "updatedAt": "2026-11-24T10:00:00+08:00",
+        }],
+    })
+    lock = sidecar(p_cdst).parent / ".lock"
+    fd = os.open(str(lock), os.O_RDWR | os.O_CREAT)
+    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    try:
+        page.evaluate("([a, b]) => { window.__copyRes = null; window.__TAURI__.core.invoke('comments_copy', { from: a, to: b }).then((n) => { window.__copyRes = n; }); }", [p_csrc, p_cdst])
+        time.sleep(0.15)
+        write_side(p_cdst, {
+            "schema": "https://postil.dev/schema/comments-v1.json", "version": 1, "file": "copy-dst.md",
+            "comments": [{
+                "id": "c_CDST00000001", "kind": "comment", "priority": None, "status": "open", "scope": "document",
+                "anchor": None, "suggestion": None, "resolution": None,
+                "thread": [{"id": "m_CDST00000001", "author": {"name": "d", "kind": "human"}, "at": "2026-11-24T10:02:00+08:00", "body": "并发目标"}],
+                "createdAt": "2026-11-24T10:02:00+08:00", "updatedAt": "2026-11-24T10:02:00+08:00",
+            }],
+        })
+        time.sleep(0.2)
+    finally:
+        os.lseek(fd, 0, 0)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        os.close(fd)
+    wait_for(lambda: page.evaluate("() => window.__copyRes") is not None, timeout=6, what="并发 copy 完成")
+    assert page.evaluate("() => window.__copyRes") == 0
+    assert [c["id"] for c in read_side(p_cdst)["comments"]] == ["c_CDST00000001"]
+
+    # 11 comments_copy 未来版本（v2）保留原版本、顶层扩展字段并保持只读
+    p_v2s = write_text("v2-src.md", "v2\n")
+    p_v2d = write_text("v2-dst.md", "v2\n")
+    write_side(p_v2s, {
+        "schema": "https://postil.dev/schema/comments-v2.json", "version": 2, "file": "v2-src.md",
+        "reviewSession": {"id": "rs_01", "round": 2},
+        "comments": [{
+            "id": "c_V20000000001", "kind": "comment", "priority": None, "status": "open", "scope": "document",
+            "anchor": None, "suggestion": None, "resolution": None,
+            "thread": [{"id": "m_V20000000001", "author": {"name": "v", "kind": "human"}, "at": "2026-11-24T10:00:00+08:00", "body": "v2 消息"}],
+            "createdAt": "2026-11-24T10:00:00+08:00", "updatedAt": "2026-11-24T10:00:00+08:00",
+        }],
+    })
+    assert page.evaluate("([a, b]) => window.__TAURI__.core.invoke('comments_copy', { from: a, to: b })", [p_v2s, p_v2d]) == 1
+    v2_copied = read_side(p_v2d)
+    assert v2_copied["version"] == 2 and v2_copied["file"] == "v2-dst.md" and v2_copied.get("reviewSession") == {"id": "rs_01", "round": 2}, v2_copied
+    assert page.evaluate("(p) => window.__TAURI__.core.invoke('comments_load', { path: p }).then((s) => s.readonly)", p_v2d) is True
+    return f"{len(before)} 条批注 + 上限/并发复制/未来版本保留"
 
 
 @case("日志里没有前端错误")
