@@ -35,9 +35,10 @@ export function extname(p) {
 
 export function debounce(fn, ms) {
   let t = 0;
-  const d = (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
-  d.flush = (...a) => { clearTimeout(t); fn(...a); };
-  d.cancel = () => clearTimeout(t);
+  const d = (...a) => { clearTimeout(t); t = setTimeout(() => { t = 0; fn(...a); }, ms); };
+  d.flush = (...a) => { clearTimeout(t); t = 0; fn(...a); };
+  d.cancel = () => { clearTimeout(t); t = 0; };
+  d.pending = () => t !== 0;
   return d;
 }
 

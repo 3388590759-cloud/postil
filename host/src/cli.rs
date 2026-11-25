@@ -22,11 +22,13 @@ Postil —— Markdown 阅读、页边批注与 AI 协作
   postil D:\\项目\\docs         把文件夹作为工作区打开
   postil -n a.md b.md         在新窗口中打开两个文件
 
-子命令（后续版本提供）：
-  postil mcp                  启动 stdio MCP 服务（0.6）
-  postil review <文件>        输出提示词或生成审阅文件
-  postil validate <文件>      渲染校验（0.7）
-  postil export <文件>        无界面导出（0.8）
+子命令：
+  postil review <文件> [--format prompt | review-md]
+                              把文件的待处理批注交给 AI：prompt（默认）输出提示词；
+                              review-md 在同目录生成审阅文件 <文件名>.review.md 并输出它的路径
+  postil mcp                  启动 stdio MCP 服务（0.6 提供）
+  postil validate <文件>      渲染校验（0.7 提供）
+  postil export <文件>        无界面导出（0.8 提供）
 ";
 
 /// 一个待打开的条目：绝对路径 + 可选行号（从 1 开始，界面内部换算成从 0 开始）
@@ -56,22 +58,62 @@ pub enum Command {
     Reserved(&'static str, &'static str),
     RegisterFileTypes,
     UnregisterFileTypes,
+    /// `postil review <文件> [--format prompt|review-md]`（PRD §8.6）
+    Review { path: String, format: ReviewFormat },
 }
 
-const RESERVED: &[(&str, &str)] = &[
-    ("mcp", "0.6"),
-    ("review", "0.5 后续迭代"),
-    ("validate", "0.7"),
-    ("export", "0.8"),
-];
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ReviewFormat {
+    /// 输出提示词（F5.1 ①）
+    Prompt,
+    /// 生成审阅文件（F5.1 ②）
+    ReviewMd,
+}
+
+const RESERVED: &[(&str, &str)] = &[("mcp", "0.6"), ("validate", "0.7"), ("export", "0.8")];
+
+pub const REVIEW_USAGE: &str = "用法：postil review <文件> [--format prompt | review-md]\n";
+
+fn parse_review(args: &[OsString], cwd: &Path) -> Result<Command, String> {
+    let mut path = None;
+    let mut format = ReviewFormat::Prompt;
+    let mut it = args.iter().map(|a| a.to_string_lossy().to_string());
+    while let Some(a) = it.next() {
+        let value = if a == "--format" || a == "-f" {
+            Some(it.next().ok_or("--format 后面要写格式：prompt 或 review-md")?)
+        } else {
+            a.strip_prefix("--format=").map(str::to_string)
+        };
+        if let Some(v) = value {
+            format = match v.as_str() {
+                "prompt" => ReviewFormat::Prompt,
+                "review-md" | "review" | "md" => ReviewFormat::ReviewMd,
+                _ => return Err(format!("不认识的格式：{v}（可选 prompt、review-md）")),
+            };
+            continue;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            return Err(format!("未知选项：{a}"));
+        }
+        if path.replace(a).is_some() {
+            return Err("一次只能处理一个文件".into());
+        }
+    }
+    let raw = path.ok_or("缺少文件")?;
+    let p = absolutize(Path::new(raw.trim().trim_matches('"')), cwd);
+    Ok(Command::Review { path: path_string(&p), format })
+}
 
 pub fn parse<I: IntoIterator<Item = OsString>>(args: I, cwd: &Path) -> Result<Command, String> {
     let args: Vec<OsString> = args.into_iter().collect();
     if let Some(first) = args.first().and_then(|a| a.to_str()) {
-        if let Some((name, ver)) = RESERVED.iter().find(|(n, _)| *n == first) {
-            // 当前目录下真有同名文件时按文件处理
-            if !cwd.join(first).exists() {
+        // 当前目录下真有同名文件时按文件处理
+        if !cwd.join(first).exists() {
+            if let Some((name, ver)) = RESERVED.iter().find(|(n, _)| *n == first) {
                 return Ok(Command::Reserved(name, ver));
+            }
+            if first == "review" {
+                return parse_review(&args[1..], cwd);
             }
         }
     }
@@ -193,6 +235,17 @@ mod tests {
         }
         assert_eq!(parse(os(&["--help"]), &d).unwrap(), Command::Help);
         assert_eq!(parse(os(&["mcp"]), &d).unwrap(), Command::Reserved("mcp", "0.6"));
+        // review 子命令：默认输出提示词；--format review-md 生成审阅文件；路径相对当前目录
+        let want = path_string(&absolutize(Path::new("a.md"), &d));
+        assert_eq!(parse(os(&["review", "a.md"]), &d).unwrap(), Command::Review { path: want.clone(), format: ReviewFormat::Prompt });
+        assert_eq!(parse(os(&["review", "--format", "review-md", "a.md"]), &d).unwrap(), Command::Review { path: want.clone(), format: ReviewFormat::ReviewMd });
+        assert_eq!(parse(os(&["review", "a.md", "--format=prompt"]), &d).unwrap(), Command::Review { path: want, format: ReviewFormat::Prompt });
+        for bad in [&["review"][..], &["review", "a.md", "b.md"], &["review", "--format", "pdf", "a.md"], &["review", "--x", "a.md"]] {
+            assert!(parse(os(bad), &d).is_err(), "{bad:?}");
+        }
+        // 当前目录下有叫 review 的文件：按文件打开
+        fs::write(d.join("review"), "").unwrap();
+        assert!(matches!(parse(os(&["review"]), &d).unwrap(), Command::Open(_)));
         assert!(parse(os(&["--bogus"]), &d).is_err());
         match parse(os(&["--", "-n"]), &d).unwrap() {
             Command::Open(r) => {

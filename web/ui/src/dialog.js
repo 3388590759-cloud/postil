@@ -12,7 +12,9 @@ let cur = null;
  * @param opts.detail   补充说明（小字）
  * @param opts.buttons  [{ id, label, primary, danger }]，按给出的顺序从左到右排列
  * @param opts.cancel   Esc、点遮罩时的结果（按钮 id）
- * @param opts.input    { value, placeholder, validate(value) → 错误文字或空 }：带一个输入框
+ * @param opts.input    { value, placeholder, multiline, rows, validate(value) → 错误文字或空（可以是 Promise） }：
+ *                      带一个输入框；multiline 时是多行文本框，Enter 换行、Ctrl+Enter 选主按钮
+ * @param opts.wide     宽对话框（编辑模板等）；detail 按原样换行
  * @returns Promise<{ id, value }>
  */
 export function ask(opts) {
@@ -31,17 +33,21 @@ export const dialogOpen = () => !!cur;
 
 function show(opts, resolve) {
   const mask = el('div', 'dlg-mask');
-  const box = el('div', 'dlg', { role: 'dialog', 'aria-modal': 'true', 'aria-label': opts.title || '' });
+  const box = el('div', 'dlg' + (opts.wide ? ' wide' : ''), { role: 'dialog', 'aria-modal': 'true', 'aria-label': opts.title || '' });
   if (opts.title) box.append(el('h2', 'dlg-title', { text: opts.title }));
   if (opts.message) box.append(el('p', 'dlg-msg', { text: opts.message }));
   if (opts.detail) box.append(el('p', 'dlg-detail', { text: opts.detail }));
   let input = null, err = null;
+  const multi = !!(opts.input && opts.input.multiline);
   if (opts.input) {
-    input = el('input', 'dlg-input', { type: 'text', spellcheck: 'false', autocomplete: 'off', placeholder: opts.input.placeholder || '' });
+    input = multi
+      ? el('textarea', 'dlg-input dlg-text', { spellcheck: 'false', rows: String(opts.input.rows || 8), placeholder: opts.input.placeholder || '' })
+      : el('input', 'dlg-input', { type: 'text', spellcheck: 'false', autocomplete: 'off', placeholder: opts.input.placeholder || '' });
     input.value = opts.input.value || '';
     err = el('div', 'dlg-err');
     box.append(input, err);
   }
+  let checking = false;
   const row = el('div', 'dlg-btns');
   const buttons = opts.buttons || [{ id: 'ok', label: '确定', primary: true }];
   for (const b of buttons) {
@@ -56,12 +62,24 @@ function show(opts, resolve) {
   const cancel = opts.cancel ?? (buttons.find((b) => b.id === 'cancel') || buttons[buttons.length - 1]).id;
 
   function finish(id) {
-    if (!cur) return;
+    if (!cur || checking) return;
     const value = input ? input.value : undefined;
     if (input && id === primary.id && opts.input.validate) {
+      const bad = (msg) => { err.textContent = msg; input.focus(); if (!multi) input.select(); };
       const msg = opts.input.validate(value);
-      if (msg) { err.textContent = msg; input.focus(); input.select(); return; }
+      if (msg && typeof msg.then === 'function') {
+        // 异步检查（例如交给 Rust 检查模板）：检查完再关
+        checking = true;
+        msg.then((m) => { checking = false; if (m) bad(m); else done(id, value); }, (e) => { checking = false; bad(String(e)); });
+        return;
+      }
+      if (msg) { bad(msg); return; }
     }
+    done(id, value);
+  }
+
+  function done(id, value) {
+    if (!cur) return;
     cur = null;
     mask.remove();
     document.removeEventListener('keydown', onKey, true);
@@ -72,6 +90,8 @@ function show(opts, resolve) {
   function onKey(e) {
     if (e.isComposing) return;
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(cancel); return; }
+    // 多行文本框：Enter 换行，Ctrl+Enter 才选主按钮
+    if (e.key === 'Enter' && multi && document.activeElement === input && !(e.ctrlKey || e.metaKey)) { e.stopPropagation(); return; }
     if (e.key === 'Enter') {
       e.preventDefault(); e.stopPropagation();
       const f = document.activeElement;
@@ -80,7 +100,7 @@ function show(opts, resolve) {
     }
     if (e.key === 'Tab') {
       // 焦点留在对话框里
-      const items = [...box.querySelectorAll('input, button')];
+      const items = [...box.querySelectorAll('input, textarea, button')];
       const i = items.indexOf(document.activeElement);
       e.preventDefault();
       items[(i + (e.shiftKey ? -1 : 1) + items.length) % items.length].focus();
@@ -95,7 +115,7 @@ function show(opts, resolve) {
   document.addEventListener('keydown', onKey, true);
   cur = { opts, finish, box };
   document.body.append(mask);
-  if (input) { input.focus(); input.select(); } else row.querySelector(`[data-id="${CSS.escape(primary.id)}"]`).focus();
+  if (input) { input.focus(); if (multi) input.setSelectionRange(0, 0); else input.select(); } else row.querySelector(`[data-id="${CSS.escape(primary.id)}"]`).focus();
 }
 
 /** 测试与诊断：当前对话框的内容 */

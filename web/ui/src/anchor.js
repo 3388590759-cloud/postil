@@ -206,6 +206,46 @@ function common(idx, a, b, el, srcLines) {
   };
 }
 
+// ---------- 交给 AI（F5.1）：批注现在的位置 ----------
+
+/** 文字范围现在所在的源码行（从 1 开始，精确到原文所在的行）和所属标题 */
+export function rangeWhere(idx, a, b, srcLines) {
+  const w = common(idx, a, b, null, srcLines);
+  return { line: w.line, endLine: w.endLine, heading: w.heading };
+}
+
+/** 块现在所在的源码行（从 1 开始）和所属标题 */
+export function blockWhere(idx, el) {
+  const l = blockLines(el);
+  const first = idx.blocks().find((b) => b.el === el);
+  return {
+    line: l ? l.line + 1 : null, endLine: l ? l.end : null,
+    heading: first ? idx.headingBefore(first.a) : headingAbove(idx.root, el),
+  };
+}
+
+/** 块是什么：整段、表格、代码块、图表…… */
+export function blockKind(el) {
+  if (!el || el.nodeType !== 1) return '整块';
+  if (el.matches('.mermaid-block')) return '图表';
+  if (el.matches('table, .table-wrap') || el.querySelector(':scope > table')) return '表格';
+  if (el.matches('.code-block, pre')) return '代码块';
+  if (el.matches('.math-block')) return '公式';
+  if (el.matches('ul, ol')) return '列表';
+  if (el.matches('blockquote, .callout')) return '引用';
+  if (el.matches(HEADING)) return '标题';
+  if (el.matches('p')) return '整段';
+  return '整块';
+}
+
+/** 源码 [from, to) 行里第一处出现图表元素 id 的行（从 0 开始） */
+export function lineOfId(lines, from, to, id) {
+  if (!id) return null;
+  const re = new RegExp(`(^|[^\\w-])${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^\\w-]|$)`);
+  for (let i = Math.max(0, from); i < Math.min(lines.length, to); i++) if (re.test(lines[i])) return i;
+  return null;
+}
+
 /**
  * 选区 → 文字批注的锚点；选区里没有正文文字时返回 null，太长时返回 { error }
  * @param srcLines 源码按行切开（用来把行号精确到原文所在的行，可以不给）

@@ -12,9 +12,10 @@ import { settings, applySettings, onSettings, setSettings } from './settings.js'
 import { loadEditor } from './editor.js';
 import { saveView, ENCODE_TARGETS } from './save.js';
 import { VERSION } from './version.js';
-import { ui as cmtUi, onComments, authorName } from './comments.js';
+import { ui as cmtUi, onComments, authorName, useTextClipboard } from './comments.js';
 import { clearPaint, setStatus, onStatus, WIDE_MIN } from './rail.js';
 import { Composer, elementAt } from './composer.js';
+import { reviewMenu, openReview, templateDialog } from './handoff.js';
 
 const MODE_NAMES = { read: '阅读', source: '源码', split: '分屏' };
 let init = null;
@@ -116,6 +117,28 @@ const pathKey = (p) => String(p).replace(/\//g, '\\').toLowerCase();
 function commentsChanged({ paths }) {
   const keys = new Set((paths || []).map(pathKey));
   for (const t of mgr.tabs) if (t.view && t.view.data && keys.has(pathKey(t.path))) t.view.cmts.load();
+}
+
+/** AI 通过审阅文件处理了批注（F5.1 ②）：当前标签是这份文档时提示一下（批注栏由 postil://comments 刷新） */
+function reviewSynced(s) {
+  const v = activeView();
+  if (!v || !v.data || pathKey(v.tab.path) !== pathKey(s.path)) return;
+  const parts = [];
+  if (s.resolved) parts.push(`解决了 ${s.resolved} 条`);
+  if (s.replied) parts.push(`写了 ${s.replied} 条处理说明`);
+  if (parts.length) toast(`AI 通过审阅文件${parts.join('，')}`, { ms: 4000 });
+}
+
+function copyPrompt() {
+  const v = activeView();
+  if (!v || !v.data) return null;
+  return v.cmts.copyPrompt();
+}
+
+function writeReview() {
+  const v = activeView();
+  if (!v || !v.data) return null;
+  return v.cmts.writeReview();
 }
 
 async function authorDialog() {
@@ -303,6 +326,10 @@ function runCommand(name) {
     case 'rail': return setRail(!cmtUi.railOpen);
     case 'commentList': return sidebar.showPanel('comments');
     case 'author': return authorDialog();
+    case 'copyPrompt': return copyPrompt();
+    case 'writeReview': return writeReview();
+    case 'openReview': { const v = activeView(); return v && v.data ? openReview(v.cmts) : null; }
+    case 'promptTemplate': return templateDialog();
     default: return null;
   }
 }
@@ -343,6 +370,11 @@ function mainMenu() {
     { label: `全部解决${n && n.open ? `（${n.open}）` : ''}`, disabled: !n || !n.open, action: () => v.cmts.resolveAll() },
     { label: `删除所有已解决的批注${n && n.resolved ? `（${n.resolved}）` : ''}`, disabled: !n || !n.resolved, action: () => v.cmts.deleteResolved() },
     { label: '作者名…', note: authorName(), action: () => runCommand('author') },
+    { sep: true },
+    { title: '交给 AI' },
+    { label: '复制为提示词', kbd: 'Ctrl+Shift+C', disabled: !n || !n.open, action: () => runCommand('copyPrompt') },
+    { label: '审阅文件…', disabled: !doc, action: () => { const r = $('#menu-btn').getBoundingClientRect(); reviewMenu(v.cmts, { x: r.right - 240, y: r.bottom + 4 }); } },
+    { label: '提示词模板…', action: () => runCommand('promptTemplate') },
     { sep: true },
     { title: '编辑器' },
     { label: '自动换行', checked: settings.editor.wordWrap, action: () => runCommand('wordWrap') },
@@ -462,6 +494,8 @@ window.addEventListener('keydown', (e) => {
   }
   const shift = e.shiftKey;
   let handled = true;
+  // Ctrl+Shift+C：复制为提示词（PRD §9.3）；Ctrl+C 照常复制
+  if (code === 'KeyC') { if (shift && !e.altKey) { stop(); runCommand('copyPrompt'); } return; }
   if (code === 'KeyS') runCommand(shift ? 'saveAs' : 'save');
   else if (code === 'KeyF' && !shift) runCommand('find');
   else if (code === 'KeyH' && !shift) { if (sourceContext(v)) runCommand('replace'); }
@@ -628,6 +662,7 @@ async function boot() {
     on('postil://settings', (p) => applySettings(p)),
     on('postil://doc-saved', async (p) => { await ready; docSaved(p); }),
     on('postil://comments', async (p) => { await ready; commentsChanged(p); }),
+    on('postil://review', async (p) => { await ready; reviewSynced(p); }),
   ]);
   init = await invoke('init_window');
   cmtUi.user = init.user || '';
@@ -715,6 +750,8 @@ window.__postil = {
   setCommentStatus: (s) => setStatus(s),
   setRail,
   commentUi: () => ({ ...cmtUi }),
+  /** 交给 AI：文字剪贴板换成内存出口（测试用，null 恢复系统剪贴板） */
+  useTextClipboard,
 };
 
 boot().catch((e) => {

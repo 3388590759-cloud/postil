@@ -15,10 +15,15 @@ pub fn defaults() -> Value {
         },
         "comments": {
             // 批注的作者名（F4.1）；空字符串表示用系统用户名
-            "author": ""
+            "author": "",
+            // 复制为提示词的模板（F5.1 ①、PRD §8.4）；空字符串表示默认模板（review.rs 的 DEFAULT_TEMPLATE）
+            "promptTemplate": ""
         }
     })
 }
+
+/// 提示词模板最多这么多字
+pub const TEMPLATE_MAX: usize = 20_000;
 
 /// 把 patch 深度合并进 dst（对象逐键合并，其他值整体替换）
 pub fn merge(dst: &mut Value, patch: &Value) {
@@ -60,7 +65,14 @@ pub fn sanitize(v: &mut Value) {
     let cm = out["comments"].as_object_mut().expect("comments 是对象");
     let author: String = cm.get("author").and_then(Value::as_str).unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(40).collect();
     cm.insert("author".into(), json!(author));
+    let tpl = cm.get("promptTemplate").and_then(Value::as_str).filter(|s| s.chars().count() <= TEMPLATE_MAX).unwrap_or("").to_string();
+    cm.insert("promptTemplate".into(), json!(tpl));
     *v = out;
+}
+
+/// 设置里的提示词模板（空字符串表示默认模板）
+pub fn prompt_template(v: &Value) -> String {
+    v.get("comments").and_then(|c| c.get("promptTemplate")).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
 pub fn load(path: &std::path::Path) -> Value {
@@ -96,5 +108,15 @@ mod tests {
         let mut c = json!({ "comments": 3 });
         sanitize(&mut c);
         assert_eq!(c["comments"]["author"], json!(""));
+        // 提示词模板：字符串，超长或类型不对时改回默认（空）
+        let mut c = json!({ "comments": { "promptTemplate": "改 {file}" } });
+        sanitize(&mut c);
+        assert_eq!(prompt_template(&c), "改 {file}");
+        let mut c = json!({ "comments": { "promptTemplate": "x".repeat(TEMPLATE_MAX + 1) } });
+        sanitize(&mut c);
+        assert_eq!(prompt_template(&c), "");
+        let mut c = json!({ "comments": { "promptTemplate": 5 } });
+        sanitize(&mut c);
+        assert_eq!(prompt_template(&c), "");
     }
 }

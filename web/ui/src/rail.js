@@ -9,6 +9,7 @@ import { showMenu } from './menu.js';
 import { ui } from './comments.js';
 import { cardEl, bindCards } from './cards.js';
 import { mermaidId } from './anchor.js';
+import { aiBar, onAiBar, reviewMenu } from './handoff.js';
 
 export const RAIL_W = 300;
 /** 窗口宽度小于这个值时批注栏收起（PRD F4-02） */
@@ -33,9 +34,12 @@ export class Rail {
     this.v = cm.v;
     this.el = el('aside', 'rail', { 'aria-label': '批注栏' });
     this.head = el('div', 'rail-head');
+    // 交给 AI：复制为提示词、审阅文件（F5.1 ①②）
+    this.ai = aiBar();
+    this.ai.addEventListener('click', (e) => onAiBar(e, this.cm));
     this.docBox = el('div', 'rail-doc');
     this.cardsBox = el('div', 'rail-cards');
-    this.el.append(this.head, this.docBox, this.cardsBox);
+    this.el.append(this.head, this.ai, this.docBox, this.cardsBox);
     this.v.read.append(this.el);
     this.on = false;
     /** id → { el, sig } */
@@ -108,6 +112,8 @@ export class Rail {
       el('button', 'rail-btn icon', { type: 'button', 'data-act': 'menu', title: '更多', 'aria-label': '更多', text: '⋯' }),
       el('button', 'rail-btn icon', { type: 'button', 'data-act': 'hide', title: '收起批注栏', 'aria-label': '收起批注栏', text: '✕' }),
     );
+    // 有待处理的批注才显示“交给 AI”（显示与否不影响卡片和正文的对齐：卡片按自己的容器位置排）
+    this.ai.hidden = !!cm.error || !n.open;
   }
 
   onHead(e) {
@@ -128,6 +134,9 @@ export class Rail {
       { sep: true },
       { label: `全部解决（${n.open}）`, disabled: !n.open, action: () => cm.resolveAll() },
       { label: `删除所有已解决的批注（${n.resolved}）`, disabled: !n.resolved, action: () => cm.deleteResolved() },
+      { sep: true },
+      { label: '复制为提示词', kbd: 'Ctrl+Shift+C', disabled: !n.open, action: () => cm.copyPrompt() },
+      { label: '审阅文件…', action: () => reviewMenu(cm, { x: r.right - 220, y: r.bottom + 4 }) },
       { sep: true },
       { label: '收起批注栏', action: () => this.v.hooks.railToggle && this.v.hooks.railToggle(false) },
     ], { x: r.right - 220, y: r.bottom + 4 });

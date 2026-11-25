@@ -5,6 +5,7 @@ use crate::wm::{self, core};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use crate::watch::Watch;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime, WebviewWindow};
@@ -441,10 +442,65 @@ fn open_default_apps<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// 读取文档的批注（F4.3 旁路文件）
+/// 读取文档的批注（F4.3 旁路文件）。先把审阅文件里 AI 的进度同步过来（AI 改审阅文件时 Postil 没开、或者监视漏掉了）
 #[tauri::command]
-pub async fn comments_load(path: String) -> Result<crate::comments::Snapshot, String> {
-    tauri::async_runtime::spawn_blocking(move || crate::comments::load(Path::new(&path))).await.map_err(|e| e.to_string())?
+pub async fn comments_load<R: Runtime>(app: AppHandle<R>, path: String) -> Result<crate::comments::Snapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let doc = Path::new(&path);
+        review_synced(&app, crate::review::sync(doc));
+        crate::comments::load(doc)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 审阅文件同步之后：所有窗口刷新这份文档的批注，当前标签是它的窗口提示 AI 处理了几条
+pub fn review_synced<R: Runtime>(app: &AppHandle<R>, r: Result<Option<crate::review::Synced>, String>) {
+    match r {
+        Ok(Some(s)) => {
+            crate::log_info!("审阅文件 {}：解决 {} 条，处理说明 {} 条", s.review, s.resolved, s.replied);
+            app.state::<Arc<Watch>>().resync();
+            wm::broadcast(app, wm::EV_COMMENTS, json!({ "paths": [s.path] }), None);
+            wm::broadcast(app, wm::EV_REVIEW, &s, None);
+        }
+        Ok(None) => {}
+        Err(e) => crate::log_err!("同步审阅文件失败：{e}"),
+    }
+}
+
+/// 复制为提示词（F5.1 ①）：locs 是页面算好的每条待处理批注现在的位置；模板取设置里的
+#[tauri::command]
+pub async fn review_prompt<R: Runtime>(app: AppHandle<R>, path: String, locs: HashMap<String, crate::review::Loc>) -> Result<crate::review::Prompt, String> {
+    let tpl = crate::settings::prompt_template(&core(&app).settings.lock().unwrap_or_else(|e| e.into_inner()));
+    tauri::async_runtime::spawn_blocking(move || crate::review::prompt(Path::new(&path), &locs, &tpl)).await.map_err(|e| e.to_string())?
+}
+
+/// 生成审阅文件（F5.1 ②）；force：同名文件不是 Postil 生成的也覆盖
+#[tauri::command]
+pub async fn review_write<R: Runtime>(app: AppHandle<R>, path: String, locs: HashMap<String, crate::review::Loc>, force: Option<bool>) -> Result<crate::review::Written, String> {
+    let w = tauri::async_runtime::spawn_blocking(move || crate::review::write(Path::new(&path), &locs, force.unwrap_or(false)))
+        .await
+        .map_err(|e| e.to_string())??;
+    if w.status == "written" {
+        crate::log_info!("已生成审阅文件 {}（{} 条）", w.path, w.count);
+    }
+    if let Some(s) = &w.synced {
+        review_synced(&app, Ok(Some(s.clone())));
+    }
+    Ok(w)
+}
+
+/// 审阅文件的情况：有没有、是不是 Postil 生成的、处理了几条
+#[tauri::command]
+pub async fn review_info(path: String) -> Result<crate::review::Info, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::review::info(Path::new(&path))).await.map_err(|e| e.to_string())?
+}
+
+/// 提示词模板：默认模板，以及对 template 的检查结果（有误时是说明）
+#[tauri::command]
+pub fn review_template(template: Option<String>) -> Value {
+    let error = template.filter(|t| !t.trim().is_empty()).and_then(|t| crate::review::compile(&t).err());
+    json!({ "default": crate::review::DEFAULT_TEMPLATE, "error": error })
 }
 
 /// 修改文档的批注：加锁、在磁盘上最新的版本上执行操作、原子替换。成功后通知其他窗口

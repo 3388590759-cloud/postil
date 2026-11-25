@@ -140,7 +140,15 @@ pub fn print(s: &str, err: bool) {
         if h.is_null() || h as isize == -1 {
             if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
                 if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
-                    let _ = f.write_all(format!("\n{s}").as_bytes());
+                    // 控制台按 UTF-16 写，代码页是 GBK 时中文也不乱码（postil review 输出的提示词）
+                    use std::os::windows::io::AsRawHandle;
+                    use windows_sys::Win32::System::Console::WriteConsoleW;
+                    let w: Vec<u16> = format!("\n{s}").replace('\n', "\r\n").encode_utf16().collect();
+                    let mut done = 0u32;
+                    let ok = w.chunks(8192).all(|c| WriteConsoleW(f.as_raw_handle() as _, c.as_ptr(), c.len() as u32, &mut done, std::ptr::null()) != 0);
+                    if !ok {
+                        let _ = f.write_all(format!("\n{s}").as_bytes());
+                    }
                     return;
                 }
             }

@@ -5,10 +5,16 @@
 // - 定位（anchor.js）在每次渲染之后做：文字批注用 CSS Custom Highlight 标出来（不改动文档 DOM），
 //   整块和图表元素加类名，修改建议在原文后面插一个没有文字的占位元素显示新文字
 import { invoke, log } from './ipc.js';
-import { toast } from './util.js';
+import { toast, basename } from './util.js';
 import { settings } from './settings.js';
-import { TextIndex, locate, anchorFromRange, anchorFromBlock, anchorFromCell, anchorFromDiagram, topBlock, blockLines, sourceSpan } from './anchor.js';
+import { choose } from './dialog.js';
+import { saveView } from './save.js';
+import {
+  TextIndex, locate, anchorFromRange, anchorFromBlock, anchorFromCell, anchorFromDiagram, topBlock, blockLines, sourceSpan,
+  rangeWhere, blockWhere, blockKind, lineOfId, norm, textOf,
+} from './anchor.js';
 import { Rail } from './rail.js';
+import { targetLabel } from './cards.js';
 
 export const KINDS = { comment: '评论', suggestion: '修改建议', question: '提问' };
 export const PRIORITIES = { must: '必改', should: '建议', could: '可选' };
@@ -28,10 +34,25 @@ const subs = new Set();
 export function onComments(fn) { subs.add(fn); return () => subs.delete(fn); }
 export function emitComments(view) { for (const f of subs) { try { f(view); } catch (e) { console.error(e); } } }
 
+/** 写文字到剪贴板；测试换成内存出口（useTextClipboard），不碰系统剪贴板 */
+let clipImpl = null;
+export function useTextClipboard(impl) { clipImpl = impl || null; }
+export const writeClip = (text) => (clipImpl || navigator.clipboard).writeText(text);
+
+/** 审阅文件的文件名：报告.md → 报告.review.md（和 Rust 的 review::review_path 一致） */
+export function reviewPathOf(path) {
+  const p = String(path || '');
+  return /\.md$/i.test(basename(p)) && basename(p).length > 3 ? p.slice(0, -3) + '.review.md' : p + '.review.md';
+}
+export const isReviewPath = (p) => /\.review\.md$/i.test(basename(p)) && basename(p).length > '.review.md'.length;
+
 export function authorName() {
   return (settings.comments && settings.comments.author) || ui.user || '我';
 }
 const human = () => ({ name: authorName(), kind: 'human' });
+
+/** 交给 AI 的一句话：按审阅文件修改文档 */
+export const handOffLine = (review, doc) => `请按审阅文件 ${review} 修改 ${doc}：逐条处理，处理完一条就把它的 [ ] 改成 [x]，并在下面写一行“处理说明：…”。`;
 
 /** 带时区的本地时间：2026-11-20T10:30:00+08:00 */
 export function nowIso(d = new Date()) {
@@ -414,6 +435,148 @@ export class Comments {
       return 'quiet';
     }, '已应用修改建议（文档未保存）', () => mark.release());
     return true;
+  }
+
+  // ---------- 交给 AI（F5.1 ① 复制为提示词、② 审阅文件） ----------
+  /**
+   * 每条待处理批注现在的位置：源码行号（从 1 开始）、所属标题、原文（能对回源码时取源码，AI 可以直接搜到）、对象、
+   * 原文是否变了 / 找不到了。Rust 据此生成提示词和审阅文件；大文档没渲染时不给，Rust 按锚点在磁盘上的文本里找
+   */
+  aiLocs() {
+    const v = this.v;
+    const out = {};
+    if (!v.data || v.gated || v.error) return out;
+    // 阅读视图要和现在的文字一致：刚输入过还在等刷新、只看源码时大文档没刷新的，先刷新；重新定位也不等下一帧
+    if (v.stale || v.editTimer || v.refreshSoon.pending()) v.update();
+    if (v.gated || !v.content.firstChild) return out;
+    if (this.relocRaf || this.idxSeq !== v.renderSeq) this.relocate();
+    const idx = this.index();
+    const src = v.text();
+    const lines = src.split('\n');
+    for (const c of this.list) {
+      if (c.status === 'resolved' || c.scope === 'document') continue;
+      const r = this.loc.get(c.id);
+      if (!r) { out[c.id] = { lost: true }; continue; }
+      const changed = r.exact === false;
+      if (r.a != null) {
+        const shown = idx.text.slice(r.a, r.b);
+        let quote = shown;
+        const s = idx.lineAt(r.a), e = idx.lineAt(Math.max(r.a, r.b - 1));
+        if (s && e) {
+          const span = sourceSpan(src, s.line, e.end, shown);
+          if (!span.error && span.to > span.from) quote = src.slice(span.from, span.to);
+        }
+        out[c.id] = { ...rangeWhere(idx, r.a, r.b, lines), quote, changed };
+        continue;
+      }
+      if (!r.el) continue;
+      const w = blockWhere(idx, r.el);
+      const loc = { ...w, changed };
+      const el = c.anchor && c.anchor.element;
+      if (c.scope === 'element') {
+        loc.target = targetLabel(c);
+        const t = r.target && r.target.isConnected ? r.target : this.rail.elementTarget(c, { ...r });
+        if (t && t.matches('td, th')) {
+          // 表格的每一行在源码里是一行：表头在第一行，分隔行之后每行一行
+          const tr = t.closest('tr');
+          const own = tr && tr.getAttribute('data-line');
+          const row = tr ? tr.rowIndex : el && el.row;
+          const ln = own != null ? Number(own) + 1 : w.line != null && row != null ? w.line + (row === 0 ? 0 : row + 1) : null;
+          if (ln) { loc.line = ln; loc.endLine = ln; }
+          loc.quote = norm(t.textContent);
+        } else if (el && el.type === 'mermaid-node' && w.line) {
+          const k = lineOfId(lines, w.line - 1, w.endLine || w.line, el.id);
+          if (k != null) { loc.line = k + 1; loc.endLine = k + 1; }
+        }
+      } else if (c.scope === 'block') {
+        loc.target = blockKind(r.el);
+        if (!r.el.matches('.mermaid-block')) {
+          const t = norm(textOf(idx, r.el));
+          loc.quote = t.length > 100 ? t.slice(0, 100) + '…' : t;
+        }
+      } else {
+        // 文字批注的原文找不到了，只定位到所在的块：位置用块的，原文用批注时的
+        loc.changed = true;
+      }
+      out[c.id] = loc;
+    }
+    return out;
+  }
+
+  /** 交给 AI 之前：文档有未保存的修改时先问（AI 读的是磁盘上的文件，行号和原文要对得上） */
+  async readyForAi(what) {
+    const v = this.v;
+    if (!v.dirty) return true;
+    const r = await choose({
+      title: '文档有未保存的修改',
+      message: `AI 读的是磁盘上的“${basename(this.path)}”。先保存，${what}里的行号和原文才和 AI 看到的一致。`,
+      buttons: [{ id: 'save', label: '保存后继续', primary: true }, { id: 'go', label: '不保存，继续' }, { id: 'cancel', label: '取消' }],
+      cancel: 'cancel',
+    });
+    if (r === 'cancel' || v.disposed) return false;
+    if (r === 'save') return !!(await saveView(v)) && !v.dirty;
+    return true;
+  }
+
+  canHandOff() {
+    if (!this.v.data) return false;
+    if (this.error) { toast(`批注文件无法读取：${this.error}`, { error: true, ms: 5000 }); return false; }
+    if (!this.list.some((c) => c.status !== 'resolved')) { toast('没有待处理的批注'); return false; }
+    return true;
+  }
+
+  /** 复制为提示词（Ctrl+Shift+C）：待处理的批注按优先级整理成修改意见清单，复制到剪贴板 */
+  async copyPrompt() {
+    if (!this.canHandOff() || !(await this.readyForAi('提示词'))) return null;
+    let r;
+    try {
+      r = await invoke('review_prompt', { path: this.path, locs: this.aiLocs() });
+    } catch (e) {
+      toast(`生成提示词失败：${e}`, { error: true, ms: 5000 });
+      return null;
+    }
+    if (!r.count) { toast('没有待处理的批注'); return r; }
+    try {
+      await writeClip(r.text);
+    } catch (e) {
+      log('error', `复制提示词失败：${e}`);
+      toast('复制到剪贴板失败，请再试一次', { error: true });
+      return null;
+    }
+    if (r.templateError) toast(`提示词模板有误，这次用了默认模板：${r.templateError}`, { error: true, ms: 7000 });
+    else toast(`已复制提示词（${r.count} 条批注），粘贴给 AI 即可`, { ms: 3000 });
+    return r;
+  }
+
+  /** 生成审阅文件 <文件名>.review.md：已有的先把 AI 的进度同步回来，再按现在待处理的批注更新 */
+  async writeReview({ force = false, asked = false } = {}) {
+    if (isReviewPath(this.path)) { toast('这是审阅文件本身，不能再为它生成审阅文件'); return null; }
+    if (this.readonly) { toast('批注文件是更新版本的 Postil 写的，这个版本只能查看', { error: true, ms: 5000 }); return null; }
+    if (!this.canHandOff() || (!asked && !(await this.readyForAi('审阅文件')))) return null;
+    let w;
+    try {
+      w = await invoke('review_write', { path: this.path, locs: this.aiLocs(), force });
+    } catch (e) {
+      toast(`生成审阅文件失败：${e}`, { error: true, ms: 6000 });
+      return null;
+    }
+    if (w.status === 'foreign') {
+      const r = await choose({
+        title: '同名文件已经存在',
+        message: `“${basename(w.path)}”不是 Postil 生成的审阅文件。覆盖它吗？`,
+        buttons: [{ id: 'overwrite', label: '覆盖', danger: true }, { id: 'cancel', label: '取消', primary: true }],
+        cancel: 'cancel',
+      });
+      return r === 'overwrite' ? this.writeReview({ force: true, asked: true }) : null;
+    }
+    if (w.status === 'empty') { toast('没有待处理的批注了（AI 可能已经处理完）'); this.load(); return w; }
+    const name = basename(w.path);
+    const done = w.synced && w.synced.resolved ? `，先同步了 AI 已处理的 ${w.synced.resolved} 条` : '';
+    toast(`已生成 ${name}（${w.count} 条${done}）。对 AI 说“按 ${name} 修改”`, {
+      ms: 8000,
+      action: { label: '复制这句话', run: () => writeClip(handOffLine(w.path, this.path)).then(() => toast('已复制', { ms: 1200 }), () => toast('复制失败', { error: true })) },
+    });
+    return w;
   }
 
   // ---------- 选中、跳转 ----------

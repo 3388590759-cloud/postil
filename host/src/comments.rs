@@ -173,12 +173,62 @@ pub fn load(doc: &Path) -> Result<Snapshot, String> {
     })
 }
 
-/// 在磁盘上最新的批注文件上执行一组操作（加锁、合并、原子替换），返回执行后的全部批注
-pub fn apply(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
-    let path = sidecar_path(doc).ok_or("无效的文件路径")?;
+/// 锁住文档所在目录的 `.postil/.lock`（没有 `.postil` 时先建）：批注文件和审阅文件的写入都在锁内排队
+pub(crate) fn lock(doc: &Path) -> Result<DirLock, String> {
     let dir = sidecar_dir(doc);
     ensure_dir(&dir)?;
-    let _lock = DirLock::acquire(&dir)?;
+    DirLock::acquire(&dir)
+}
+
+/// 在磁盘上最新的批注文件上执行一组操作（加锁、合并、原子替换），返回执行后的全部批注
+pub fn apply(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
+    let _lock = lock(doc)?;
+    apply_locked(doc, ops)
+}
+
+/// 这次操作里状态变了的批注：审阅文件里对应的条目跟着改（review.rs）
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Changes {
+    pub resolved: Vec<String>,
+    pub reopened: Vec<String>,
+    pub deleted: Vec<String>,
+    /// 删除后又写回来的（撤销删除）：id、是否已解决
+    pub restored: Vec<(String, bool)>,
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self.resolved.is_empty() && self.reopened.is_empty() && self.deleted.is_empty() && self.restored.is_empty()
+    }
+}
+
+fn status_map(list: &[Map<String, Value>]) -> std::collections::HashMap<String, bool> {
+    list.iter().map(|c| (id_of(c).to_string(), c.get("status").and_then(Value::as_str) == Some("resolved"))).collect()
+}
+
+fn changes(before: &std::collections::HashMap<String, bool>, after: &[Map<String, Value>], deleted: &[Value]) -> Changes {
+    let mut ch = Changes::default();
+    let now = status_map(after);
+    for (id, done) in &now {
+        match before.get(id) {
+            None => ch.restored.push((id.clone(), *done)),
+            Some(was) if *was != *done => if *done { ch.resolved.push(id.clone()) } else { ch.reopened.push(id.clone()) },
+            _ => {}
+        }
+    }
+    for d in deleted {
+        if let Some(id) = d.get("id").and_then(Value::as_str) {
+            if !now.contains_key(id) {
+                ch.deleted.push(id.to_string());
+            }
+        }
+    }
+    ch
+}
+
+/// 已经持有 `.postil/.lock` 时执行一组操作（`apply` 和审阅文件的同步共用）
+pub(crate) fn apply_locked(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
+    let path = sidecar_path(doc).ok_or("无效的文件路径")?;
     let disk = read_disk(&path)?;
     if disk.as_ref().is_some_and(|d| d.readonly) {
         return Err("批注文件是更新版本的 Postil 写的，这个版本只能查看，不能修改".into());
@@ -187,12 +237,14 @@ pub fn apply(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
         Some(d) => (d.top, d.comments, Some(d.bytes)),
         None => (Map::new(), Vec::new(), None),
     };
+    let before = status_map(&list);
     let mut missing = Vec::new();
     let mut deleted = Vec::new();
     for op in ops {
         apply_op(&mut list, op, &mut missing, &mut deleted)?;
     }
     let list: Vec<Map<String, Value>> = list.into_iter().map(normalize).collect();
+    let ch = changes(&before, &list, &deleted);
     if list.is_empty() {
         if old.is_some() {
             match fs::remove_file(&path) {
@@ -201,6 +253,7 @@ pub fn apply(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
                 Err(e) => return Err(format!("删除批注文件失败：{}", io_msg(&e))),
             }
         }
+        follow_review(doc, &ch);
         return Ok(Snapshot { comments: vec![], hash: NO_FILE.into(), readonly: false, missing, deleted });
     }
     top.insert("schema".into(), json!(SCHEMA));
@@ -217,6 +270,7 @@ pub fn apply(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
     if old.as_deref() != Some(bytes.as_slice()) {
         write_atomic(&path, &bytes).map_err(|e| format!("写批注文件失败：{}", io_msg(&e)))?;
     }
+    follow_review(doc, &ch);
     Ok(Snapshot {
         hash: crate::docs::hash_bytes(&bytes),
         comments: list.into_iter().map(Value::Object).collect(),
@@ -277,6 +331,17 @@ pub fn copy(from: &Path, to: &Path) -> Result<usize, String> {
     }
     write_atomic(&dst_path, &bytes).map_err(|e| format!("写批注文件失败：{}", io_msg(&e)))?;
     Ok(count)
+}
+
+/// 批注解决、重新打开、删除之后，审阅文件里对应条目的勾选和“已删除”标记跟着改（PRD §8.3 的双向同步）。
+/// 失败只记日志：批注已经写好了，审阅文件只是它的一份副本
+fn follow_review(doc: &Path, ch: &Changes) {
+    if ch.is_empty() {
+        return;
+    }
+    if let Err(e) = crate::review::mirror(doc, ch) {
+        crate::log_err!("更新审阅文件失败：{e}");
+    }
 }
 
 fn apply_op(list: &mut Vec<Map<String, Value>>, op: &Op, missing: &mut Vec<String>, deleted: &mut Vec<Value>) -> Result<(), String> {
@@ -546,18 +611,13 @@ pub fn parse_time(s: &str) -> Option<i64> {
         }
         _ => return None,
     };
-    // 公历日期 → 1970-01-01 起的天数（Howard Hinnant 的 days_from_civil）
-    let y2 = if mo <= 2 { y - 1 } else { y };
-    let era = y2.div_euclid(400);
-    let yoe = y2 - era * 400;
-    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
+    let days = crate::util::days_from_civil(y, mo, d);
     Some(((days * 24 + h) * 60 + mi - off) * 60_000 + sec * 1000 + ms)
 }
 
-/// `.postil/.lock` 上的操作系统文件锁（Windows 是 LockFileEx，其他平台是 flock），进程退出时自动释放
-struct DirLock(File);
+/// `.postil/.lock` 上的操作系统文件锁（Windows 是 LockFileEx，其他平台是 flock），进程退出时自动释放。
+/// 同一进程里也不能重复加锁：已经持有时用 `apply_locked`
+pub(crate) struct DirLock(File);
 
 impl DirLock {
     fn acquire(dir: &Path) -> Result<DirLock, String> {

@@ -251,6 +251,9 @@ body.side-resizing, body.side-resizing * { cursor: col-resize !important; user-s
   background: var(--bg); color: var(--fg); font: 13px var(--font-mono);
 }
 .dlg-input:focus { border-color: var(--accent); }
+.dlg.wide { width: min(760px, calc(100vw - 32px)); }
+.dlg.wide .dlg-detail { white-space: pre-wrap; font-size: 12px; }
+textarea.dlg-input { height: auto; min-height: 120px; max-height: calc(100vh - 340px); padding: 7px 9px; resize: vertical; line-height: 1.55; tab-size: 2; }
 .dlg-err { min-height: 18px; color: var(--c-danger); font-size: 12px; }
 .dlg-btns { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .dlg-btn {
@@ -356,6 +359,16 @@ html[data-scheme="dark"] {
 }
 .rail-btn:hover { background: var(--hover); color: var(--fg); }
 .rail-btn.icon { width: 24px; padding: 0; font-size: 13px; }
+/* 交给 AI（F5.1）：复制为提示词、审阅文件 */
+.ai-bar { display: flex; gap: 6px; margin: 0 0 10px; }
+.ai-bar[hidden] { display: none; }
+.ai-btn {
+  flex: 1 1 auto; min-width: 0; height: 26px; padding: 0 8px; border: 1px solid var(--border); border-radius: 6px; background: none;
+  color: var(--fg); font-size: 12px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.ai-btn:hover { background: var(--hover); }
+.ai-btn.primary { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); color: var(--accent); }
+.ai-bar.cl-ai { flex: none; margin: 0 8px 6px; }
 .rail-sec { margin-bottom: 10px; display: flex; flex-direction: column; gap: 6px; }
 .rail-sec-title { font-size: 11.5px; font-weight: 600; color: var(--muted); letter-spacing: .04em; }
 .rail-sec.lost .rail-sec-title { color: var(--c-warn); }
@@ -387,6 +400,7 @@ html[data-scheme="dark"] {
 .cmt-author { font-weight: 600; font-size: 12.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cmt-author.agent { color: var(--c-important); }
 .cmt-author.agent::after { content: "AI"; margin-left: 4px; padding: 0 4px; border-radius: 4px; font-size: 10px; font-weight: 600; color: var(--c-important); background: var(--c-important-bg); }
+.cmt-author.agent.bare::after { content: none; }
 .cmt-prio { flex: none; padding: 0 6px; height: 17px; line-height: 17px; border-radius: 9px; font-size: 11px; color: var(--p); background: color-mix(in srgb, var(--p) 12%, transparent); }
 .cmt-time { flex: none; margin-left: auto; color: var(--muted); font-size: 11.5px; }
 .cmt-more { flex: none; width: 22px; height: 22px; margin-right: -4px; }

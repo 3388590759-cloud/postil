@@ -42,6 +42,12 @@ export function targetLabel(c) {
   return '';
 }
 
+/** 作者名的类名：AI 带“AI”标记；名字本身就是“AI”（审阅文件同步来的）时不再重复标记 */
+function authorCls(a) {
+  if (!a || a.kind !== 'agent') return 'cmt-author';
+  return a.name === 'AI' ? 'cmt-author agent bare' : 'cmt-author agent';
+}
+
 function lineLabel(c) {
   const an = c.anchor || {};
   if (!an.line) return '';
@@ -81,8 +87,7 @@ export function cardEl(cm, c, { variant = 'rail', active = false } = {}) {
   const head = el('div', 'cmt-head');
   const ico = el('span', 'cmt-ico', { title: KINDS[c.kind] || '评论' });
   ico.innerHTML = ICON[c.kind] || ICON.comment;
-  head.append(ico, el('span', 'cmt-author', { text: (first.author && first.author.name) || '（未知）' }));
-  if (first.author && first.author.kind === 'agent') head.lastChild.classList.add('agent');
+  head.append(ico, el('span', authorCls(first.author), { text: (first.author && first.author.name) || '（未知）' }));
   if (c.priority) head.append(el('span', 'cmt-prio', { text: PRIORITIES[c.priority] || c.priority }));
   head.append(el('span', 'cmt-time', { text: fmtAt(c.createdAt || first.at), title: fullAt(c.createdAt || first.at) }));
   const more = el('button', 'cmt-more icon-btn', { type: 'button', 'data-act': 'more', title: '更多', 'aria-label': '更多' });
@@ -118,7 +123,7 @@ export function cardEl(cm, c, { variant = 'rail', active = false } = {}) {
     replies.forEach((m, i) => {
       const mm = el('div', i < replies.length - 1 ? 'cmt-msg older' : 'cmt-msg');
       const mh = el('div', 'cmt-msg-head');
-      mh.append(el('span', `cmt-author${m.author && m.author.kind === 'agent' ? ' agent' : ''}`, { text: (m.author && m.author.name) || '' }), el('span', 'cmt-time', { text: fmtAt(m.at), title: fullAt(m.at) }));
+      mh.append(el('span', authorCls(m.author), { text: (m.author && m.author.name) || '' }), el('span', 'cmt-time', { text: fmtAt(m.at), title: fullAt(m.at) }));
       mm.append(mh);
       if (ed && ed.mode === 'edit' && ed.mid === m.id) mm.append(editor(cm, ed, m.body, '保存'));
       else mm.append(el('div', 'cmt-body', { text: m.body || '' }));

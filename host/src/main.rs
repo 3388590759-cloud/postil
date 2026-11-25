@@ -11,6 +11,7 @@ mod ipc;
 mod model;
 mod paths;
 mod platform;
+mod review;
 mod settings;
 mod store;
 mod util;
@@ -25,11 +26,13 @@ fn main() {
     let cmd = match cli::parse(std::env::args_os().skip(1), &cwd) {
         Ok(c) => c,
         Err(e) => {
-            platform::print(&format!("{e}\n\n{}", cli::HELP), true);
+            let review = std::env::args_os().nth(1).is_some_and(|a| a == "review");
+            platform::print(&format!("{e}\n\n{}", if review { cli::REVIEW_USAGE } else { cli::HELP }), true);
             std::process::exit(2);
         }
     };
     let req = match cmd {
+        cli::Command::Review { path, format } => std::process::exit(run_review(&path, format)),
         cli::Command::Help => return platform::print(cli::HELP, false),
         cli::Command::Version => return platform::print(&format!("Postil {}\n", commands::VERSION), false),
         cli::Command::Reserved(name, ver) => {
@@ -69,6 +72,56 @@ fn main() {
     };
     util::init_log(paths.log_file());
     run(paths, key, lock, req);
+}
+
+/// `postil review <文件>`（PRD §8.6）：不启动界面，直接读写批注文件和审阅文件。
+/// 应用开着也可以用：写入和应用走同一把 `.postil/.lock`，应用监视到变化后自己刷新
+fn run_review(path: &str, format: cli::ReviewFormat) -> i32 {
+    let doc = std::path::Path::new(path);
+    if !doc.is_file() {
+        platform::print(&format!("找不到文件：{path}\n"), true);
+        return 1;
+    }
+    let none = std::collections::HashMap::new();
+    let fail = |e: String| {
+        platform::print(&format!("{e}\n"), true);
+        1
+    };
+    match format {
+        cli::ReviewFormat::Prompt => {
+            // 先把审阅文件里 AI 已经处理的同步过来，提示词里只留还没处理的
+            if let Err(e) = review::sync(doc) {
+                platform::print(&format!("同步审阅文件失败：{e}\n"), true);
+            }
+            let tpl = settings::prompt_template(&settings::load(&paths::Paths::resolve().settings_file()));
+            match review::prompt(doc, &none, &tpl) {
+                Ok(p) if p.count == 0 => {
+                    platform::print("没有待处理的批注。\n", true);
+                    0
+                }
+                Ok(p) => {
+                    if let Some(e) = &p.template_error {
+                        platform::print(&format!("提示词模板有误，这次用了默认模板：{e}\n"), true);
+                    }
+                    platform::print(&format!("{}\n", p.text), false);
+                    0
+                }
+                Err(e) => fail(e),
+            }
+        }
+        cli::ReviewFormat::ReviewMd => match review::write(doc, &none, false) {
+            Ok(w) if w.status == "written" => {
+                platform::print(&format!("{}\n", w.path), false);
+                0
+            }
+            Ok(w) if w.status == "empty" => {
+                platform::print("没有待处理的批注，没有生成审阅文件。\n", true);
+                0
+            }
+            Ok(w) => fail(format!("{} 已经存在，而且不是 Postil 生成的审阅文件，没有覆盖。", w.path)),
+            Err(e) => fail(e),
+        },
+    }
 }
 
 fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest) {
@@ -111,6 +164,10 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::comments_load,
             commands::comments_apply,
             commands::comments_copy,
+            commands::review_prompt,
+            commands::review_write,
+            commands::review_info,
+            commands::review_template,
             commands::log_js,
             commands::debug_state,
         ])
@@ -118,8 +175,15 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
         .setup(move |app| {
             let handle = app.handle().clone();
             let h2 = handle.clone();
-            app.manage(watch::Watch::start(move |paths| {
-                wm::broadcast(&h2, wm::EV_COMMENTS, serde_json::json!({ "paths": paths }), None);
+            app.manage(watch::Watch::start(move |ch| {
+                if !ch.comments.is_empty() {
+                    wm::broadcast(&h2, wm::EV_COMMENTS, serde_json::json!({ "paths": ch.comments }), None);
+                }
+                // 审阅文件变了：把 AI 的进度同步回批注（要加锁、读写文件，不占监视线程）
+                for doc in ch.reviews {
+                    let h = h2.clone();
+                    tauri::async_runtime::spawn_blocking(move || commands::review_synced(&h, review::sync(std::path::Path::new(&doc))));
+                }
             }));
             ipc::serve(handle.clone(), key.clone());
             if let Err(e) = wm::startup(&handle, req.clone()) {

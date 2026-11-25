@@ -5,6 +5,7 @@ import { showMenu } from './menu.js';
 import { ui, KINDS, PRIORITIES } from './comments.js';
 import { setStatus } from './rail.js';
 import { cardEl, bindCards } from './cards.js';
+import { aiBar, onAiBar, reviewMenu, templateDialog } from './handoff.js';
 
 const STATUS = { open: '待处理', resolved: '已解决', all: '全部状态' };
 
@@ -27,8 +28,12 @@ export class CommentList {
     this.compose = compose;
     this.filter = { kind: 'all', priority: 'all', author: 'all', sort: 'pos' };
     this.bar = el('div', 'cl-bar');
+    // 交给 AI：复制为提示词、审阅文件（F5.1 ①②）
+    this.ai = aiBar();
+    this.ai.classList.add('cl-ai');
+    this.ai.addEventListener('click', (e) => onAiBar(e, this.cm()));
     this.list = el('div', 'cl-list', { role: 'list', 'aria-label': '批注列表' });
-    this.box.append(this.bar, this.list);
+    this.box.append(this.bar, this.ai, this.list);
     this.bar.addEventListener('click', (e) => this.onBar(e));
     bindCards(this.list, () => { const v = this.getView(); return v ? v.cmts : null; });
     this.list.addEventListener('click', (e) => {
@@ -50,6 +55,7 @@ export class CommentList {
   render() {
     const cm = this.cm();
     this.renderBar(cm);
+    this.ai.hidden = !cm || !!cm.error || !cm.counts().open;
     if (!cm) { this.list.replaceChildren(el('div', 'toc-empty', { text: '打开文档后，这里显示它的批注' })); return; }
     if (cm.error) {
       this.list.replaceChildren(el('div', 'cl-error', { text: `批注文件无法读取：${cm.error}` }));
@@ -150,6 +156,10 @@ export class CommentList {
         showMenu([
           { label: `全部解决（${n.open}）`, disabled: !n.open, action: () => cm.resolveAll() },
           { label: `删除所有已解决的批注（${n.resolved}）`, disabled: !n.resolved, action: () => cm.deleteResolved() },
+          { sep: true },
+          { label: '复制为提示词', kbd: 'Ctrl+Shift+C', disabled: !n.open, action: () => cm.copyPrompt() },
+          { label: '审阅文件…', action: () => reviewMenu(cm, at) },
+          { label: '提示词模板…', action: () => templateDialog() },
         ], at);
         return;
       }

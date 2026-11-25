@@ -26,6 +26,8 @@ pub const EV_SETTINGS: &str = "postil://settings";
 pub const EV_DOC_SAVED: &str = "postil://doc-saved";
 /// 批注文件变了（本应用的其他窗口写的，或者其他程序写的）：打开着这些文档的标签重新读取批注（F4）
 pub const EV_COMMENTS: &str = "postil://comments";
+/// AI 通过审阅文件处理了批注（F5.1 ②）：当前标签是这份文档的窗口提示一下
+pub const EV_REVIEW: &str = "postil://review";
 
 const DEFAULT_W: f64 = 1120.0;
 const DEFAULT_H: f64 = 800.0;
