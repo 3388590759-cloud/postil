@@ -504,6 +504,14 @@ html[data-scheme="dark"] {
 #cmt-btn { flex: none; align-self: center; margin-right: 4px; }
 #cmt-btn.on { color: var(--accent); }
 #cmt-btn:disabled { opacity: .4; }
+#export-btn {
+  flex: none; align-self: center; display: inline-flex; align-items: center; gap: 3px;
+  height: 26px; padding: 0 7px 0 9px; margin-right: 2px; border: 0; border-radius: 7px;
+  background: none; color: var(--fg); font-size: 12px; cursor: pointer; white-space: nowrap;
+}
+#export-btn:hover:not(:disabled) { background: var(--hover); }
+#export-btn:disabled { opacity: .4; cursor: default; }
+#export-btn svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 
 /* 左侧栏：面板切换（目录 / 批注）与批注列表（F4-05） */
 .side-head { padding-left: 8px; }
@@ -533,3 +541,62 @@ html[data-scheme="dark"] {
 .cl-group.lost { color: var(--c-warn); }
 .cl-error { padding: 10px; color: var(--c-danger); font-size: 12.5px; line-height: 1.6; overflow-wrap: anywhere; }
 .cl-list .cmt-card { cursor: pointer; }
+
+/* ==========================================================================
+   导出准备与长图截取（F8-01）：隐藏界面与批注标记，源码/分屏模式下也以完整阅读版心导出
+   ========================================================================== */
+html.export-prepare .doc.active .pane-source,
+html.export-prepare .doc.active .rail,
+html.export-prepare .doc.active .doc-banner,
+html.export-prepare .cmt-tools,
+html.export-prepare .cmt-blockbtn,
+html.export-prepare .cmt-composer,
+html.export-prepare .cmt-ins { display: none !important; }
+html.export-prepare .doc.active .pane-read { display: block !important; }
+html.export-prepare .doc.active .pane-read > .content { zoom: 1 !important; margin-right: 0 !important; }
+html.export-prepare .content .cursor-block { background: none !important; outline: none !important; }
+html.export-prepare .content .postil-flash { animation: none !important; background: none !important; box-shadow: none !important; }
+html.export-prepare .content .cmt-block { outline: none !important; background: none !important; }
+html.export-prepare .content td.cmt-cell { background-color: transparent !important; box-shadow: none !important; }
+html.export-prepare .content thead th.cmt-cell { background-color: var(--th-bg) !important; box-shadow: none !important; }
+html.export-prepare .content tbody tr:nth-child(even) td.cmt-cell { background-color: var(--table-stripe) !important; }
+html.export-prepare .content g.cmt-el { filter: none !important; }
+html.export-prepare .content path.cmt-el { stroke: revert !important; stroke-width: revert !important; }
+
+/* 长图截取：展开全篇高度（去掉应用外壳的 100% 视口裁切），供 WebView2 CDP captureBeyondViewport 分片截取 */
+html.export-capture,
+html.export-capture body {
+  height: auto !important;
+  min-height: 0 !important;
+  overflow: visible !important;
+  display: block !important;
+  background: var(--bg) !important;
+}
+html.export-capture #tabbar,
+html.export-capture #sidebar,
+html.export-capture #statusbar,
+html.export-capture #findbar,
+html.export-capture #menu,
+html.export-capture #tab-ghost,
+html.export-capture #drop-overlay,
+html.export-capture #toast,
+html.export-capture #linktip,
+html.export-capture .lightbox,
+html.export-capture .doc:not(.active),
+html.export-capture .code-copy,
+html.export-capture details.front-matter { display: none !important; }
+html.export-capture #main,
+html.export-capture #views,
+html.export-capture .doc.active,
+html.export-capture .doc.active .pane-read {
+  display: block !important;
+  position: static !important;
+  inset: auto !important;
+  height: auto !important;
+  min-height: 0 !important;
+  overflow: visible !important;
+}
+html.export-capture .doc.active .pane-read > .content { padding: 36px 32px 40px; }
+html.export-capture .content thead th { position: static !important; }
+html.export-capture .table-wrap.scroll { overflow: visible !important; }
+html.export-capture .content > .table-wrap { max-width: 100% !important; }

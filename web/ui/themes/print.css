@@ -1,0 +1,67 @@
+/* 打印 / 导出 PDF 专用（F8-01）：白底、去掉界面与批注标记、展开全篇正文、避免表格行与图表被分页切断。
+   本文件同时内联进导出的单文件 HTML，在浏览器中打印时同样生效 */
+@media print {
+  @page { margin: 14mm 13mm; }
+  html, body {
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    display: block !important;
+    background: #fff !important;
+  }
+  #tabbar, #sidebar, #statusbar, #findbar, #menu, #tab-ghost, #drop-overlay, #toast, #linktip,
+  .lightbox, #lightbox, #toc, #toc-backdrop,
+  .doc:not(.active), .doc.active .pane-source, .doc.active .rail, .doc.active .doc-banner,
+  .cmt-tools, .cmt-blockbtn, .cmt-composer, .cmt-ins,
+  .code-copy, details.front-matter { display: none !important; }
+  #main, #views {
+    display: block !important;
+    position: static !important;
+    overflow: visible !important;
+    height: auto !important;
+    min-height: 0 !important;
+    margin: 0 !important;
+  }
+  .doc.active {
+    display: block !important;
+    position: static !important;
+    inset: auto !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+  .doc.active .pane-read {
+    display: block !important;
+    position: static !important;
+    overflow: visible !important;
+    height: auto !important;
+  }
+  .doc.active .pane-read > .content {
+    zoom: 1 !important;
+    margin-right: 0 !important;
+  }
+  body { font-size: 10.5pt; }
+  .content { padding: 0 !important; }
+  .content > * { max-width: none !important; }
+  .content > .table-wrap { width: auto !important; min-width: 0 !important; max-width: none !important; }
+  .table-wrap, .table-wrap.scroll { overflow: visible !important; }
+  .content thead th { position: static !important; }
+  .content thead { display: table-header-group; }
+  .content tr, .mermaid-block, .math-block, .content blockquote, .content img, .katex-display, .content details { break-inside: avoid; }
+  .code-block { overflow: visible !important; break-inside: avoid; }
+  .content h1, .content h2, .content h3, .content h4, .content h5 { break-after: avoid; }
+  .content p { orphans: 3; widows: 3; }
+  .mermaid-block { border: 0 !important; padding: 0 !important; background: none !important; }
+  .mermaid-block svg { max-height: 24cm; }
+  .code-body { overflow: visible !important; }
+  .code-body pre { white-space: pre-wrap; word-break: break-all; }
+  .content a { color: inherit; border: 0; }
+  /* 导出与打印默认不带批注、光标块、闪烁反馈（PRD F8-11） */
+  .content .cursor-block { background: none !important; outline: none !important; }
+  .content .postil-flash { animation: none !important; background: none !important; box-shadow: none !important; }
+  .content .cmt-block { outline: none !important; background: none !important; }
+  .content td.cmt-cell { background-color: transparent !important; box-shadow: none !important; }
+  .content thead th.cmt-cell { background-color: var(--th-bg) !important; box-shadow: none !important; }
+  .content tbody tr:nth-child(even) td.cmt-cell { background-color: var(--table-stripe) !important; }
+  .content g.cmt-el { filter: none !important; }
+  .content path.cmt-el { stroke: revert !important; stroke-width: revert !important; }
+}

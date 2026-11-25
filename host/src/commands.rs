@@ -577,6 +577,89 @@ pub fn encodings() -> Vec<&'static str> {
     crate::docs::ENCODINGS.iter().map(|(n, _)| *n).collect()
 }
 
+/// 导出保存对话框（F8-01）：kind = html | pdf | png
+#[tauri::command]
+pub async fn export_save_dialog<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    kind: String,
+    path: String,
+    suffix: Option<String>,
+) -> Option<String> {
+    let (title, filter_name, exts, ext): (&str, &str, &[&str], &str) = match kind.as_str() {
+        "html" => ("导出 HTML", "HTML 网页", &["html", "htm"], "html"),
+        "pdf" => ("导出 PDF", "PDF 文档", &["pdf"], "pdf"),
+        "png" => ("导出长图", "PNG 图片", &["png"], "png"),
+        _ => return None,
+    };
+    let (dir, name) = crate::export::default_export_target(&path, suffix.as_deref().unwrap_or(""), ext);
+    let mut d = app.dialog().file().set_parent(&window).set_title(title).set_file_name(&name);
+    if let Some(folder) = dir {
+        d = d.set_directory(folder);
+    }
+    d = d.add_filter(filter_name, exts).add_filter("所有文件", &["*"]);
+    d.blocking_save_file().and_then(|f| f.into_path().ok()).map(|p| path_string(&p))
+}
+
+/// 原子写入单文件 HTML（F8-01）
+#[tauri::command]
+pub async fn export_write_html(path: String, html: String) -> Result<usize, String> {
+    let dst = std::path::PathBuf::from(&path);
+    let n = tauri::async_runtime::spawn_blocking(move || -> Result<usize, String> {
+        let bytes = html.as_bytes();
+        crate::util::write_atomic(&dst, bytes).map_err(|e| format!("写入 HTML 失败（文件可能被占用）：{e}"))?;
+        Ok(bytes.len())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    crate::log_info!("已导出 HTML {path}（{n} 字节）");
+    Ok(n)
+}
+
+/// 写入富文本剪贴板：CF_HTML + CF_UNICODETEXT（F8-01）
+#[tauri::command]
+pub fn export_clipboard_rich<R: Runtime>(window: WebviewWindow<R>, html: String, text: String) -> Result<(), String> {
+    crate::export::clipboard_write_rich(&window, &html, &text)
+}
+
+/// 导出 PDF（带书签，WebView2 CDP Page.printToPDF，F8-01）
+#[tauri::command]
+pub async fn export_pdf<R: Runtime>(window: WebviewWindow<R>, path: String) -> Result<crate::export::PdfResult, String> {
+    let r = crate::export::print_to_pdf(&window, &path).await?;
+    crate::log_info!("已导出 PDF {path}（{} 字节，书签={}）", r.bytes, r.outline);
+    Ok(r)
+}
+
+/// 开始长图截取：固定视口宽度（F8-01）
+#[tauri::command]
+pub async fn export_capture_begin<R: Runtime>(window: WebviewWindow<R>, width: Option<u32>, height: Option<u32>) -> Result<(), String> {
+    crate::export::capture_begin(&window, width.unwrap_or(960), height.unwrap_or(1000)).await
+}
+
+/// 结束长图截取：恢复真实视口（F8-01）
+#[tauri::command]
+pub async fn export_capture_end<R: Runtime>(window: WebviewWindow<R>) -> Result<(), String> {
+    crate::export::capture_end(&window).await
+}
+
+/// 分片截取并拼接长图，输出到文件 / 剪贴板 / 内存（F8-01）
+#[tauri::command]
+pub async fn export_capture_finish<R: Runtime>(
+    window: WebviewWindow<R>,
+    rect: crate::export::CaptureRect,
+    dest: String,
+    path: Option<String>,
+) -> Result<crate::export::CaptureResult, String> {
+    let p_log = path.clone();
+    let r = crate::export::capture_finish(&window, rect, &dest, path).await?;
+    if dest == "file" {
+        if let Some(p) = p_log {
+            crate::log_info!("已导出长图 {p}（{}×{}，{} 片，{} 字节）", r.width, r.height, r.tiles, r.bytes);
+        }
+    }
+    Ok(r)
+}
+
 #[tauri::command]
 pub fn log_js(level: String, msg: String) {
     crate::util::log(&format!("js-{level}"), &msg);

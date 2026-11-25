@@ -201,7 +201,7 @@ function fenceRenderer(tokens, idx, options, env) {
     return `<div class="mermaid-block" data-line="${line}" data-line-end="${end}" data-hash="${h}" data-key="mm-${h}-${k}"><pre class="mermaid-src">${esc(code)}</pre><div class="mermaid-svg"></div></div>\n`;
   }
   if (lang === 'math' || lang === 'katex' || (lang === 'tex' && /\\\w/.test(code))) {
-    return `<div class="math-block" data-line="${line}" data-line-end="${end}">${renderKatexBlock(code)}</div>\n`;
+    return `<div class="math-block" data-line="${line}" data-line-end="${end}" data-tex="${esc(code.trim())}">${renderKatexBlock(code)}</div>\n`;
   }
   if (code.endsWith('\n')) code = code.slice(0, -1);
   let html;
@@ -235,10 +235,17 @@ function createMd() {
 
   const r = md.renderer.rules;
   r.fence = fenceRenderer;
+  const origMathInline = r.math_inline;
+  if (origMathInline) {
+    r.math_inline = (tokens, idx, o, env, self) => {
+      const t = tokens[idx];
+      return `<span class="math-inline" data-tex="${esc(t.content.trim())}">${origMathInline(tokens, idx, o, env, self)}</span>`;
+    };
+  }
   r.math_block = (tokens, idx) => {
     const t = tokens[idx];
     const [a, b] = t.map || [0, 1];
-    return `<div class="math-block" data-line="${a}" data-line-end="${b}">${renderKatexBlock(t.content)}</div>\n`;
+    return `<div class="math-block" data-line="${a}" data-line-end="${b}" data-tex="${esc(t.content.trim())}">${renderKatexBlock(t.content)}</div>\n`;
   };
   r.table_open = (tokens, idx, o, env, self) => '<div class="table-wrap">' + self.renderToken(tokens, idx, o);
   r.table_close = (tokens, idx, o, env, self) => self.renderToken(tokens, idx, o) + '</div>\n';

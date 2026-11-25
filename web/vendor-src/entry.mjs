@@ -11,6 +11,7 @@ import katex from 'katex';
 import DOMPurify from 'dompurify';
 import morphdom from 'morphdom';
 import hljs from 'highlight.js/lib/common';
+import * as htmlToImage from 'html-to-image';
 
 const katexPlugin = katexPluginMod.default || katexPluginMod;
 
@@ -26,4 +27,5 @@ window.PostilV = {
   DOMPurify,
   morphdom,
   hljs,
+  htmlToImage,
 };

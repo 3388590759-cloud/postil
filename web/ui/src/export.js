@@ -1,0 +1,868 @@
+// 导出与分发（PRD F8-01）：
+// 1. 复制为富文本（Word / WPS / 邮件）：支持选中内容或全文，Mermaid 与 KaTeX 转 2 倍 PNG，本地图片内联为 data URI，写入 CF_HTML + CF_UNICODETEXT
+// 2. 复制为长图（当前章节 / 全文，Ctrl+Shift+I）与导出长图 PNG：WebView2 CDP 固定 960px 视口分片高清截取 + Rust 拼接，写入 CF_DIB + PNG 或文件
+// 3. 导出单文件 HTML：内联样式、KaTeX woff2 字体、本地图片、静态目录与离线看大图脚本
+// 4. 导出 PDF（带书签）：WebView2 CDP Page.printToPDF（A4、页眉标题、页脚页码、文档书签）
+// 5. 打印（Ctrl+P）：浅色准备 + 全篇图表渲染 + print.css 分页打印
+// 所有导出默认不包含批注标记、批注栏、查找高亮、光标块及界面元素（PRD F8-11）
+import { invoke, log } from './ipc.js';
+import { esc, basename, nextFrame, toast, textWalker } from './util.js';
+import { appearance } from './docview.js';
+import { renderMermaid, mermaidIdle } from './mermaid.js';
+import { clearPaint as clearCommentPaint } from './rail.js';
+
+const { htmlToImage } = window.PostilV;
+
+const HL = !!(window.CSS && CSS.highlights && window.Highlight);
+const HEADING_TEXT_SKIP = '.katex-mathml, .footnote-ref';
+const IMAGE_WAIT_MS = 5000;
+const CANVAS_SIDE = 16384;
+const CANVAS_AREA = 40e6;
+/** 粘贴到 Word / WPS 时图片与图表的最大展示宽度（避免撑破 A4 页宽） */
+const RICH_IMG_MAX_W = 680;
+
+let busy = false;
+let lastExport = null;
+/** 测试钩子：替换剪贴板写入 / 浏览器打印，默认 null（走真实系统剪贴板与 window.print） */
+let clipHook = null;
+let printHook = null;
+
+export function useExportClipboard(impl) { clipHook = impl || null; }
+export function usePrint(impl) { printHook = impl || null; }
+export const exportState = () => ({ busy, last: lastExport });
+
+// ---------- 通用工具 ----------
+function headingText(h) {
+  const parts = [];
+  const w = textWalker(h, HEADING_TEXT_SKIP);
+  for (let n = w.nextNode(); n; n = w.nextNode()) parts.push(n.data);
+  return parts.join('').replace(/\s+/g, ' ').trim();
+}
+
+/** 文档标题：优先首个 H1，否则文件名去扩展名 */
+export function docTitle(v) {
+  const h1 = v && v.content ? v.content.querySelector('h1') : null;
+  const fromH1 = h1 ? headingText(h1) : '';
+  if (fromH1) return fromH1;
+  const base = basename(v && v.tab ? v.tab.path : '');
+  const stem = base.replace(/\.[^.]+$/, '');
+  return stem || 'Markdown';
+}
+
+function checkExportable(v) {
+  if (!v || !v.data) {
+    toast('没有可导出的文档');
+    return false;
+  }
+  if (v.gated) {
+    toast('这份文档还没有渲染，请先点击“仍然渲染”后再导出', { ms: 3500 });
+    return false;
+  }
+  if (busy) {
+    toast('正在导出，请稍候…', { ms: 1600 });
+    return false;
+  }
+  return true;
+}
+
+function revealToast(msg, path) {
+  toast(msg, {
+    action: {
+      label: '打开所在文件夹',
+      run: () => invoke('reveal_path', { path }).catch((e) => toast(String(e), { error: true })),
+    },
+  });
+}
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(fr.result);
+    fr.onerror = () => reject(fr.error || new Error('读取数据失败'));
+    fr.readAsDataURL(blob);
+  });
+}
+
+const EXT_MIME = {
+  woff2: 'font/woff2',
+  woff: 'font/woff',
+  ttf: 'font/ttf',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  svg: 'image/svg+xml',
+  bmp: 'image/bmp',
+  ico: 'image/x-icon',
+};
+
+function mimeFromUrl(url) {
+  const clean = String(url || '').split(/[?#]/)[0];
+  const m = /\.([a-z0-9]+)$/i.exec(clean);
+  return m ? (EXT_MIME[m[1].toLowerCase()] || '') : '';
+}
+
+async function urlToDataUrl(url, cache, forceMime = '') {
+  const key = forceMime ? `${forceMime}|${url}` : url;
+  if (cache && cache.has(key)) return cache.get(key);
+  const r = await fetch(url);
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  let blob = await r.blob();
+  const want = forceMime || mimeFromUrl(url);
+  if (want && (!blob.type || blob.type === 'application/octet-stream' || (want === 'font/woff2' && blob.type !== 'font/woff2'))) {
+    blob = new Blob([await blob.arrayBuffer()], { type: want });
+  }
+  const data = await blobToDataUrl(blob);
+  if (cache) cache.set(key, data);
+  return data;
+}
+
+async function fetchText(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`读取资源失败：${url}（HTTP ${r.status}）`);
+  return r.text();
+}
+
+/** 属于本机资源（离线 HTML 和 Word 剪贴板无法访问 asset.localhost / blob:） */
+function isLocalAssetUrl(src) {
+  if (!src || /^data:/i.test(src)) return false;
+  if (/^(https?:\/\/asset\.localhost\/|asset:|blob:)/i.test(src)) return true;
+  return !/^(https?:|mailto:|tel:)/i.test(src);
+}
+
+/** 等待正文里所有未完成的图片加载或报错，带超时避免死链卡死导出 */
+function waitForImages(root, timeoutMs = IMAGE_WAIT_MS) {
+  const imgs = Array.from(root.querySelectorAll('img')).filter((im) => !im.complete);
+  if (!imgs.length) return Promise.resolve();
+  return new Promise((resolve) => {
+    let left = imgs.length;
+    const done = () => {
+      left--;
+      if (left <= 0) { clearTimeout(timer); resolve(); }
+    };
+    const timer = setTimeout(resolve, timeoutMs);
+    for (const im of imgs) {
+      im.addEventListener('load', done, { once: true });
+      im.addEventListener('error', done, { once: true });
+    }
+  });
+}
+
+function loadImage(url, cors = false) {
+  return new Promise((resolve, reject) => {
+    const im = new Image();
+    if (cors) im.crossOrigin = 'anonymous';
+    im.onload = () => resolve(im);
+    im.onerror = () => reject(new Error('图片加载失败'));
+    im.src = url;
+  });
+}
+
+/** Mermaid SVG → 2 倍分辨率白底 PNG data URL（走 data:image/svg+xml，避免 foreignObject 污染画布） */
+async function svgToPngDataUrl(svg, bg = '#ffffff') {
+  const vb = svg.viewBox && svg.viewBox.baseVal;
+  const r = svg.getBoundingClientRect();
+  const w = Math.max(1, (vb && vb.width) || r.width || 1);
+  const h = Math.max(1, (vb && vb.height) || r.height || 1);
+  const clone = svg.cloneNode(true);
+  clone.removeAttribute('style');
+  clone.setAttribute('width', String(w));
+  clone.setAttribute('height', String(h));
+  clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+  const dataSvg = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(clone));
+  const img = await loadImage(dataSvg, false);
+  const scale = Math.min(2, CANVAS_SIDE / w, CANVAS_SIDE / h, Math.sqrt(CANVAS_AREA / (w * h)));
+  const cw = Math.max(1, Math.round(w * scale));
+  const ch = Math.max(1, Math.round(h * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = cw;
+  canvas.height = ch;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, cw, ch);
+  ctx.drawImage(img, 0, 0, cw, ch);
+  return { dataUrl: canvas.toDataURL('image/png'), w, h };
+}
+
+/** SVG 图片 data URL → PNG data URL（供 Word / WPS 粘贴） */
+async function rasterizeDataUrlToPng(dataUrl, w, h) {
+  const img = await loadImage(dataUrl, false);
+  const nw = Math.max(1, Math.round(w || img.naturalWidth || 100));
+  const nh = Math.max(1, Math.round(h || img.naturalHeight || 100));
+  const scale = Math.min(2, CANVAS_SIDE / nw, CANVAS_SIDE / nh, Math.sqrt(CANVAS_AREA / (nw * nh)));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(nw * scale));
+  canvas.height = Math.max(1, Math.round(nh * scale));
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/png');
+}
+
+// ---------- KaTeX 内联字体 CSS（单文件 HTML 与富文本公式截图共用，缓存一次） ----------
+let katexFullCssPromise = null;
+let katexFontFacePromise = null;
+
+function inlineKatexCss() {
+  if (!katexFullCssPromise) {
+    katexFullCssPromise = (async () => {
+      let css = await fetchText('vendor/katex/katex.min.css');
+      css = css.replace(/,\s*url\(fonts\/[^)]+\.(?:woff|ttf)\)\s*format\("(?:woff|truetype)"\)/g, '');
+      const urls = Array.from(new Set(Array.from(css.matchAll(/url\((fonts\/[^)]+\.woff2)\)/g), (m) => m[1])));
+      const cache = new Map();
+      for (const u of urls) {
+        try {
+          const data = await urlToDataUrl('vendor/katex/' + u, cache, 'font/woff2');
+          css = css.split(`url(${u})`).join(`url(${data})`);
+        } catch { /* 字体缺失时退回系统字体 */ }
+      }
+      return css;
+    })().catch((e) => { katexFullCssPromise = null; throw e; });
+  }
+  return katexFullCssPromise;
+}
+
+function katexFontFaceCss() {
+  if (!katexFontFacePromise) {
+    katexFontFacePromise = inlineKatexCss().then((css) => {
+      const faces = css.match(/@font-face\{[^}]*\}/g);
+      return faces ? faces.join('\n') : css;
+    }).catch((e) => { katexFontFacePromise = null; throw e; });
+  }
+  return katexFontFacePromise;
+}
+
+// ---------- 通用：导出前准备（浅色、全篇图表、清除高亮与界面浮层） ----------
+async function prepareForExport(v, hooks = {}) {
+  const docEl = document.documentElement;
+  const origScheme = docEl.dataset.scheme || 'light';
+  const origTitle = document.title;
+  const origReadTop = v.read.scrollTop;
+  const origReadLeft = v.read.scrollLeft;
+  const origWinY = window.scrollY;
+
+  hooks.closeOverlays && hooks.closeOverlays();
+
+  // 把源码编辑还没来得及防抖刷新的修改先落进阅读视图
+  if (v.stale || v.editTimer || (v.refreshSoon && v.refreshSoon.pending && v.refreshSoon.pending())) {
+    v.update();
+  }
+
+  // 清除所有 CSS Custom Highlight（查找与批注，导出默认不带批注，PRD F8-11）
+  clearCommentPaint();
+  if (HL) {
+    CSS.highlights.delete('postil-find');
+    CSS.highlights.delete('postil-find-cur');
+  }
+
+  docEl.classList.add('export-prepare');
+  if (origScheme !== 'light') docEl.dataset.scheme = 'light';
+
+  await renderMermaid(v.content, appearance.theme, 'light');
+  await mermaidIdle();
+  await waitForImages(v.content);
+  await document.fonts.ready;
+  await nextFrame();
+
+  let restored = false;
+  return async () => {
+    if (restored) return;
+    restored = true;
+    docEl.classList.remove('export-capture', 'export-prepare');
+    document.title = origTitle;
+    docEl.dataset.scheme = origScheme;
+    if (!v.disposed) {
+      if (origScheme !== 'light') {
+        v.rerenderDiagrams();
+      }
+      v.read.scrollTop = origReadTop;
+      v.read.scrollLeft = origReadLeft;
+      window.scrollTo({ top: origWinY, behavior: 'instant' });
+      v.map.invalidate();
+      v.cmts.rail.update();
+      hooks.restoreFind && hooks.restoreFind();
+    }
+  };
+}
+
+// ---------- 当前所在章节（复制当前章节为长图） ----------
+export function currentSection(v) {
+  if (!v || !v.content) return null;
+  const all = Array.from(v.content.querySelectorAll('h1, h2, h3, h4, h5, h6'));
+  if (!all.length) return null;
+  let cur = null;
+  if (v.tab.mode === 'source') {
+    const line = v.currentLine() + 1;
+    for (const h of all) {
+      const ln = Number(h.getAttribute('data-line'));
+      if (Number.isFinite(ln) && ln <= line) cur = h;
+      else if (Number.isFinite(ln)) break;
+    }
+  } else {
+    const top = v.read.getBoundingClientRect().top + 120;
+    for (const h of all) {
+      if (h.getBoundingClientRect().top <= top) cur = h;
+      else break;
+    }
+  }
+  if (!cur) cur = all[0];
+  const lvl = Number(cur.tagName[1]);
+  const idx = all.indexOf(cur);
+  let end = null;
+  for (let i = idx + 1; i < all.length; i++) {
+    if (Number(all[i].tagName[1]) <= lvl) { end = all[i]; break; }
+  }
+  return { start: cur, end, title: headingText(cur) };
+}
+
+// =========================================================================
+// 1. 复制为富文本（Word / WPS / 邮件）
+// =========================================================================
+const STYLE_PROPS = [
+  'color', 'background-color', 'font-weight', 'font-style', 'font-size', 'font-family', 'text-decoration-line',
+  'text-align', 'line-height', 'vertical-align', 'white-space',
+  'padding-top', 'padding-right', 'padding-bottom', 'padding-left',
+  'margin-top', 'margin-bottom',
+];
+const BORDER_SIDES = ['top', 'right', 'bottom', 'left'];
+const BLOCK_TAGS = new Set(['P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'LI', 'BLOCKQUOTE', 'PRE', 'TABLE', 'HR', 'DIV']);
+
+function inlineStyle(el, live) {
+  const cs = getComputedStyle(live);
+  const parts = [];
+  for (const p of STYLE_PROPS) {
+    const v = cs.getPropertyValue(p);
+    if (!v) continue;
+    if (p === 'background-color' && (v === 'rgba(0, 0, 0, 0)' || v === 'transparent')) continue;
+    if ((p.startsWith('margin') || p.startsWith('padding')) && v === '0px') continue;
+    if ((p === 'margin-top' || p === 'margin-bottom') && !BLOCK_TAGS.has(el.tagName)) continue;
+    if (p === 'white-space' && v === 'normal') continue;
+    if (p === 'vertical-align' && v === 'baseline') continue;
+    if (p === 'text-decoration-line' && v === 'none') continue;
+    parts.push(`${p}:${v}`);
+  }
+  for (const s of BORDER_SIDES) {
+    const w = cs.getPropertyValue(`border-${s}-width`);
+    if (w && w !== '0px' && cs.getPropertyValue(`border-${s}-style`) !== 'none') {
+      parts.push(`border-${s}:${w} ${cs.getPropertyValue(`border-${s}-style`)} ${cs.getPropertyValue(`border-${s}-color`)}`);
+    }
+  }
+  if (parts.length) el.setAttribute('style', parts.join(';'));
+  else el.removeAttribute('style');
+}
+
+function texOf(katexEl) {
+  return katexEl.getAttribute('data-tex')
+    || katexEl.closest('[data-tex]')?.getAttribute('data-tex')
+    || katexEl.querySelector('annotation[encoding="application/x-tex"]')?.textContent
+    || '';
+}
+
+export async function copyRich(v, hooks = {}) {
+  if (!checkExportable(v)) return null;
+  // 在切换浅色/隐藏浮层前先记住用户在阅读视图里的选区
+  const sel = window.getSelection();
+  let range = null;
+  if (v.tab.mode !== 'source' && sel && !sel.isCollapsed && sel.rangeCount) {
+    const r = sel.getRangeAt(0);
+    if (v.content.contains(r.commonAncestorContainer)) range = r.cloneRange();
+  }
+  busy = true;
+  let restore = null;
+  let live = [];
+  try {
+    restore = await prepareForExport(v, hooks);
+    const content = v.content;
+    if (range && !range.commonAncestorContainer.isConnected) range = null;
+    live = Array.from(content.querySelectorAll('*'));
+    live.forEach((n, i) => n.setAttribute('data-rid', String(i)));
+
+    const box = document.createElement('div');
+    if (range) box.appendChild(range.cloneContents());
+    else box.append(...Array.from(content.cloneNode(true).childNodes));
+    const L = (n) => {
+      const id = n && n.getAttribute && n.getAttribute('data-rid');
+      return id != null ? live[Number(id)] : null;
+    };
+
+    // Mermaid 图表 → 2 倍白底 PNG
+    for (const node of Array.from(box.querySelectorAll('.mermaid-block'))) {
+      const l = L(node);
+      const svg = l?.querySelector('.mermaid-svg svg');
+      if (!svg) {
+        // 语法错误保留提示文字，避免悄悄丢失
+        if (!node.querySelector('.mermaid-error')) node.remove();
+        continue;
+      }
+      const { dataUrl, w: natW, h: natH } = await svgToPngDataUrl(svg, '#ffffff');
+      const r = svg.getBoundingClientRect();
+      const rawW = r.width > 0 ? r.width : natW;
+      const rawH = r.height > 0 ? r.height : natH;
+      const w = Math.min(RICH_IMG_MAX_W, Math.round(rawW));
+      const h = Math.max(1, Math.round(rawH * (w / Math.max(1, rawW))));
+      const p = document.createElement('p');
+      p.setAttribute('style', 'text-align:center;margin:12px 0');
+      p.innerHTML = `<img src="${dataUrl}" width="${w}" height="${h}" alt="图表">`;
+      node.replaceWith(p);
+    }
+
+    // KaTeX 公式 → 2 倍 PNG（带内联 KaTeX 字体；行内公式必须显式传宽高并设 inline-block，否则 scrollWidth 为 0 会得到空画布）
+    const katexNodes = Array.from(box.querySelectorAll('.katex'));
+    let fontCss = '';
+    if (katexNodes.length) {
+      try { fontCss = await katexFontFaceCss(); } catch { fontCss = ''; }
+    }
+    for (const node of katexNodes) {
+      if (!box.contains(node)) continue;
+      const l = L(node);
+      if (!l) continue;
+      const r = l.getBoundingClientRect();
+      const display = !!l.closest('.katex-display');
+      const holder = node.closest('.katex-display') || node.closest('.math-inline') || node;
+      const tex = texOf(l);
+      try {
+        const w = Math.max(1, Math.ceil(r.width) + 2);
+        const h = Math.max(1, Math.ceil(r.height) + 2);
+        const url = await htmlToImage.toPng(l, {
+          width: w,
+          height: h,
+          pixelRatio: 2,
+          fontEmbedCSS: fontCss,
+          style: { display: 'inline-block', margin: '0' },
+        });
+        if (!url || !url.startsWith('data:image/png;base64,') || url.length < 64) {
+          throw new Error('公式图像为空');
+        }
+        const img = document.createElement('img');
+        img.src = url;
+        img.width = Math.max(1, Math.round(r.width));
+        img.height = Math.max(1, Math.round(r.height));
+        img.alt = tex;
+        img.setAttribute('data-postil-math', '1');
+        img.setAttribute('style', display ? 'display:block;margin:6px auto' : 'vertical-align:middle');
+        holder.replaceWith(img);
+      } catch {
+        // 个别公式截图失败时退回 TeX 原文，不中断整篇复制
+        if (tex) holder.replaceWith(document.createTextNode(display ? `$$${tex}$$` : `$${tex}$`));
+      }
+    }
+
+    // 本地图片 → data URI（SVG 转 PNG 以兼容 Word / WPS）
+    const imgCache = new Map();
+    for (const img of Array.from(box.querySelectorAll('img'))) {
+      const src = img.getAttribute('src') || '';
+      if (!isLocalAssetUrl(src)) continue;
+      const l = L(img);
+      try {
+        let dataUrl = await urlToDataUrl(src, imgCache);
+        const r = l ? l.getBoundingClientRect() : null;
+        const natW = (l && l.naturalWidth) || (r && r.width) || 0;
+        const natH = (l && l.naturalHeight) || (r && r.height) || 0;
+        if (/^data:image\/svg\+xml/i.test(dataUrl)) {
+          dataUrl = await rasterizeDataUrlToPng(dataUrl, natW, natH);
+        }
+        img.setAttribute('src', dataUrl);
+        if (natW > 0 && natH > 0) {
+          const dispW = Math.min(RICH_IMG_MAX_W, Math.round((r && r.width) || natW));
+          const dispH = Math.max(1, Math.round(natH * (dispW / natW)));
+          img.setAttribute('width', String(dispW));
+          img.setAttribute('height', String(dispH));
+        }
+      } catch { /* 读取失败保留原地址 */ }
+    }
+
+    // 代码块：去掉头部与行号，只保留带背景和高亮颜色的 pre
+    for (const cb of Array.from(box.querySelectorAll('.code-block'))) {
+      const pre = cb.querySelector('pre');
+      if (pre) {
+        const l = L(pre);
+        if (l) inlineStyle(pre, l);
+        pre.style.background = getComputedStyle(L(cb) || cb).backgroundColor;
+        pre.style.padding = '10px 14px';
+        pre.style.whiteSpace = 'pre-wrap';
+        pre.querySelectorAll('[data-rid]').forEach((n) => {
+          const ln = L(n);
+          if (ln) inlineStyle(n, ln);
+        });
+        cb.replaceWith(pre);
+      } else {
+        cb.remove();
+      }
+    }
+
+    // 去掉交互按钮、源码备份、行号、MathML、front matter 和批注占位
+    box.querySelectorAll('.mermaid-src, .code-copy, .ln, .katex-mathml, .footnote-backref, details.front-matter, .cmt-ins, .doc-gate').forEach((n) => n.remove());
+    for (const n of Array.from(box.querySelectorAll('.ct-zh, .ct-en'))) {
+      const l = L(n);
+      if (!l || getComputedStyle(l).display === 'none') n.remove();
+    }
+    for (const tw of Array.from(box.querySelectorAll('.table-wrap'))) {
+      tw.replaceWith(...Array.from(tw.childNodes));
+    }
+
+    // 其余元素内联计算样式
+    for (const el of Array.from(box.querySelectorAll('[data-rid]'))) {
+      if (el.closest('pre') && el.tagName !== 'PRE') continue;
+      const l = L(el);
+      if (l && el.tagName !== 'PRE') inlineStyle(el, l);
+    }
+    for (const t of box.querySelectorAll('table')) {
+      t.style.borderCollapse = 'collapse';
+      t.setAttribute('border', '1');
+      t.setAttribute('cellpadding', '6');
+    }
+    for (const a of box.querySelectorAll('a[href]')) {
+      const href = a.getAttribute('href') || '';
+      if (!/^(https?:|mailto:)/i.test(href)) a.removeAttribute('href');
+    }
+    // 纯文本回退（先于剥离 data-postil-math 生成，区分公式图片与普通图片）
+    const holder = document.createElement('div');
+    holder.setAttribute('style', 'position:fixed;left:-99999px;top:0;width:900px;white-space:normal');
+    holder.innerHTML = box.innerHTML;
+    holder.querySelectorAll('img').forEach((img) => {
+      const alt = img.getAttribute('alt') || '';
+      const isMath = img.hasAttribute('data-postil-math');
+      const label = isMath && alt ? `$${alt}$` : alt && alt !== '图表' ? `[图片: ${alt}]` : '[图]';
+      img.replaceWith(document.createTextNode(label));
+    });
+    document.body.appendChild(holder);
+    const text = range ? range.toString() : holder.innerText;
+    holder.remove();
+
+    for (const el of [box, ...box.querySelectorAll('*')]) {
+      for (const at of Array.from(el.attributes)) {
+        if (at.name.startsWith('data-') || at.name === 'class' || at.name === 'id' || at.name === 'aria-hidden') {
+          el.removeAttribute(at.name);
+        }
+      }
+    }
+
+    const baseNode = range && range.commonAncestorContainer.nodeType === 1 ? range.commonAncestorContainer
+      : range && range.commonAncestorContainer.parentElement ? range.commonAncestorContainer.parentElement : content;
+    const bodyCs = getComputedStyle(content);
+    const wrapCs = range && box.children.length === 0 ? getComputedStyle(baseNode) : bodyCs;
+    const html = `<div style="font-family:${wrapCs.fontFamily.replace(/"/g, "'")};font-size:${wrapCs.fontSize};line-height:${bodyCs.lineHeight};color:${wrapCs.color}">${box.innerHTML}</div>`;
+
+    if (clipHook) {
+      await clipHook({ kind: 'rich', selection: !!range, html, text });
+    } else {
+      await invoke('export_clipboard_rich', { html, text });
+    }
+
+    lastExport = { kind: 'rich', selection: !!range, htmlLen: html.length, textLen: text.length, at: Date.now() };
+    toast(range ? '已复制选中内容为富文本' : '已复制全文为富文本，可直接粘贴到 Word / WPS');
+    return { html, text, selection: !!range };
+  } catch (e) {
+    const msg = (e && e.message) || String(e);
+    log('error', `复制富文本失败：${msg}`);
+    toast(`复制为富文本失败：${msg}`, { error: true, ms: 4000 });
+    return null;
+  } finally {
+    live.forEach((n) => n.removeAttribute('data-rid'));
+    if (restore) await restore();
+    busy = false;
+  }
+}
+
+// =========================================================================
+// 2. 导出单文件 HTML（自带样式、目录、图表与离线看大图）
+// =========================================================================
+const EXPORT_HTML_EXTRA_CSS = `
+/* 单文件导出页面：左侧固定目录 + 正文居中 + 点击看大图 */
+body.exported { display: block; height: auto; overflow: auto; }
+body.exported #main { margin-left: 0; min-height: 100vh; }
+body.exported #toc {
+  position: fixed; left: 0; top: 0; bottom: 0; width: 256px; z-index: 40; display: none; flex-direction: column;
+  background: var(--toc-bg); border-right: 1px solid var(--border); font-size: 13px; line-height: 1.45;
+}
+body.exported .toc-head { padding: 14px 16px 8px; font-weight: 700; color: var(--heading); font-size: 13.5px; }
+body.exported .toc-body { flex: 1; overflow: auto; padding: 0 8px 28px 6px; }
+body.exported .toc-item { border-radius: 6px; color: var(--fg); }
+body.exported .toc-item:hover { background: var(--hover); }
+body.exported .toc-item a { color: inherit; text-decoration: none; display: block; padding: 4px 8px; overflow-wrap: anywhere; }
+body.exported .toc-item.lvl-1, body.exported .toc-item.lvl-2 { font-weight: 600; }
+@media (min-width: 1000px) {
+  body.exported.has-toc #toc { display: flex; }
+  body.exported.has-toc #main { margin-left: 256px; }
+}
+body.exported .content { padding: 40px var(--gutter) 12vh; }
+#lightbox { position: fixed; inset: 0; z-index: 100; background: var(--lb-bg); }
+#lightbox .lb-stage { position: absolute; inset: 0; overflow: hidden; cursor: grab; }
+#lightbox .lb-content { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+#lightbox .lb-content svg, #lightbox .lb-content img { display: block; max-width: none !important; }
+#lightbox .lb-hint { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); font-size: 12px; color: var(--muted); background: var(--ui-bg); padding: 4px 12px; border-radius: 20px; pointer-events: none; }
+`.trim();
+
+const EXPORT_SCRIPT = `(function(){
+var lb=null,s=1,x=0,y=0,d=null;
+function ap(c){c.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
+function close(){if(lb){lb.remove();lb=null;}}
+document.addEventListener('click',function(e){
+  var t=e.target.closest('.mermaid-block,.content img');if(!t||lb||e.target.closest('a'))return;
+  var src=t.tagName==='IMG'?t:t.querySelector('svg');if(!src)return;
+  var r=src.getBoundingClientRect(),w=r.width,h=r.height;if(!w||!h)return;
+  lb=document.createElement('div');lb.id='lightbox';lb.innerHTML='<div class="lb-stage"><div class="lb-content"></div></div><div class="lb-hint">滚轮缩放 · 拖动平移 · 点击空白或 Esc 关闭</div>';
+  var c=lb.querySelector('.lb-content'),k=src.cloneNode(true);k.removeAttribute('style');k.setAttribute('width',w);k.setAttribute('height',h);c.appendChild(k);
+  document.body.appendChild(lb);s=Math.min((innerWidth-80)/w,(innerHeight-80)/h,4);x=(innerWidth-w*s)/2;y=(innerHeight-h*s)/2;ap(c);
+  var st=lb.querySelector('.lb-stage');
+  st.addEventListener('wheel',function(ev){ev.preventDefault();var f=ev.deltaY<0?1.15:1/1.15,n=Math.max(.05,Math.min(20,s*f));x=ev.clientX-(ev.clientX-x)*(n/s);y=ev.clientY-(ev.clientY-y)*(n/s);s=n;ap(c);},{passive:false});
+  st.addEventListener('mousedown',function(ev){d={x:ev.clientX,y:ev.clientY,tx:x,ty:y,m:false};});
+  st.addEventListener('mousemove',function(ev){if(!d)return;d.m=true;x=d.tx+ev.clientX-d.x;y=d.ty+ev.clientY-d.y;ap(c);});
+  st.addEventListener('mouseup',function(ev){var moved=d&&d.m;d=null;if(!moved&&ev.target===st)close();});
+});
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+})();`;
+
+function staticToc(content) {
+  let hs = Array.from(content.querySelectorAll(':scope > h1, :scope > h2, :scope > h3, :scope > h4'))
+    .filter((h) => h.id);
+  const h1 = hs.filter((h) => h.tagName === 'H1');
+  if (h1.length === 1 && hs.length > 1 && hs[0] === h1[0]) hs = hs.slice(1);
+  if (!hs.length) return '';
+  const min = Math.min(...hs.map((h) => Number(h.tagName[1])));
+  return hs.map((h) => {
+    const lvl = Number(h.tagName[1]);
+    return `<div class="toc-item lvl-${lvl}" style="padding-left:${(lvl - min) * 14 + 4}px"><a href="#${esc(h.id)}">${esc(headingText(h) || '（无标题文字）')}</a></div>`;
+  }).join('\n');
+}
+
+function safeStyleText(css) {
+  return String(css || '').replace(/<\/style/gi, '<\\/style');
+}
+
+export async function buildExportHtml(v, hooks = {}) {
+  const restore = await prepareForExport(v, hooks);
+  try {
+    const theme = appearance.theme || 'report';
+    const [base, themeCss, printCss] = await Promise.all([
+      fetchText('themes/base.css'),
+      fetchText(`themes/${theme}.css`),
+      fetchText('themes/print.css'),
+    ]);
+    const clone = v.content.cloneNode(true);
+    clone.querySelectorAll('.code-copy, .mermaid-src, .cmt-ins, .doc-gate').forEach((n) => n.remove());
+    clone.querySelectorAll('.cursor-block, .postil-flash, .cmt-block, .cmt-cell, .cmt-el, .cmt-on, .cmt-done').forEach((n) => {
+      n.classList.remove('cursor-block', 'postil-flash', 'cmt-block', 'cmt-cell', 'cmt-el', 'cmt-on', 'cmt-done');
+    });
+    const imgCache = new Map();
+    for (const img of Array.from(clone.querySelectorAll('img'))) {
+      const src = img.getAttribute('src') || '';
+      if (!isLocalAssetUrl(src)) continue;
+      try { img.setAttribute('src', await urlToDataUrl(src, imgCache)); } catch { /* 读取失败保留原地址 */ }
+    }
+    const katexCss = clone.querySelector('.katex') ? await inlineKatexCss() : '';
+    const title = docTitle(v);
+    const toc = staticToc(v.content);
+    return '<!doctype html>\n' +
+      `<html lang="zh-CN" data-theme="${esc(theme)}" data-scheme="light">\n<head>\n<meta charset="utf-8">\n` +
+      '<meta name="viewport" content="width=device-width, initial-scale=1">\n' +
+      `<meta name="generator" content="Postil">\n<title>${esc(title)}</title>\n` +
+      `<style>\n${safeStyleText(katexCss)}\n${safeStyleText(base)}\n${safeStyleText(themeCss)}\n${safeStyleText(EXPORT_HTML_EXTRA_CSS)}\n${safeStyleText(printCss)}\n</style>\n</head>\n` +
+      `<body class="exported${toc ? ' has-toc' : ''}">\n` +
+      (toc ? `<nav id="toc" aria-label="目录"><div class="toc-head">目录</div><div class="toc-body">\n${toc}\n</div></nav>\n` : '') +
+      `<main id="main"><article id="content" class="content">\n${clone.innerHTML}\n</article></main>\n` +
+      `<script>${EXPORT_SCRIPT}</script>\n</body>\n</html>\n`;
+  } finally {
+    await restore();
+  }
+}
+
+export async function exportHtml(v, { path = null } = {}, hooks = {}) {
+  if (!checkExportable(v)) return null;
+  busy = true;
+  try {
+    let target = path;
+    if (!target) {
+      target = await invoke('export_save_dialog', { kind: 'html', path: v.tab.path, suffix: '' });
+      if (!target || v.disposed) return null;
+    }
+    toast('正在导出 HTML…', { ms: 6000 });
+    const html = await buildExportHtml(v, hooks);
+    if (v.disposed) return null;
+    const bytes = await invoke('export_write_html', { path: target, html });
+    lastExport = { kind: 'html', path: target, bytes, at: Date.now() };
+    revealToast(`已导出 HTML：${basename(target)}`, target);
+    return { path: target, bytes };
+  } catch (e) {
+    const msg = (e && e.message) || String(e);
+    log('error', `导出 HTML 失败：${msg}`);
+    toast(`导出 HTML 失败：${msg}`, { error: true, ms: 4500 });
+    return null;
+  } finally {
+    busy = false;
+  }
+}
+
+// =========================================================================
+// 3. 复制为长图 / 导出长图 PNG（WebView2 CDP 分片高清截取 + Rust 拼接）
+// =========================================================================
+export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', path = null } = {}, hooks = {}) {
+  if (!checkExportable(v)) return null;
+  busy = true;
+  let restore = null;
+  let metricsSet = false;
+  try {
+    let target = path;
+    if (dest === 'file' && !target) {
+      target = await invoke('export_save_dialog', {
+        kind: 'png',
+        path: v.tab.path,
+        suffix: scope === 'section' ? '-章节' : '',
+      });
+      if (!target || v.disposed) return null;
+    }
+    // 切换布局前先记下当前章节（源码模式下若预览过期先刷新，确保标题节点存在）
+    if (scope === 'section' && v.tab.mode === 'source' && (v.stale || v.editTimer || (v.refreshSoon && v.refreshSoon.pending && v.refreshSoon.pending()))) {
+      v.update();
+    }
+    const sec = scope === 'section' ? currentSection(v) : null;
+    toast('正在生成长图…', { ms: 10000 });
+    restore = await prepareForExport(v, hooks);
+    if (v.disposed) return null;
+    await invoke('export_capture_begin', { width: 960, height: 1000 });
+    metricsSet = true;
+    document.documentElement.classList.add('export-capture');
+    window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+    await nextFrame();
+    await nextFrame();
+    await document.fonts.ready;
+    await nextFrame();
+
+    const content = v.content;
+    const cr = content.getBoundingClientRect();
+    const sy = window.scrollY;
+    let y0 = cr.top + sy;
+    let y1 = cr.bottom + sy;
+    if (sec && sec.start && sec.start.isConnected) {
+      y0 = sec.start.getBoundingClientRect().top + sy - 28;
+      if (sec.end && sec.end.isConnected) {
+        y1 = sec.end.getBoundingClientRect().top + sy - 12;
+      } else {
+        const last = content.lastElementChild;
+        y1 = (last ? last.getBoundingClientRect().bottom + sy : y1) + 36;
+      }
+    }
+    y0 = Math.max(0, Math.floor(y0));
+    const rect = {
+      x: Math.max(0, Math.floor(cr.left)),
+      y: y0,
+      width: Math.ceil(cr.width),
+      height: Math.max(1, Math.ceil(y1 - y0)),
+    };
+
+    const rustDest = dest === 'clipboard' && clipHook ? 'memory' : dest;
+    const res = await invoke('export_capture_finish', { rect, dest: rustDest, path: target });
+
+    // 先恢复视口和页面，再出提示
+    await invoke('export_capture_end').catch(() => {});
+    metricsSet = false;
+    await restore();
+    restore = null;
+
+    if (dest === 'clipboard' && clipHook) {
+      await clipHook({ kind: 'image', scope, section: sec ? sec.title : null, ...res });
+    }
+    lastExport = {
+      kind: dest === 'file' ? 'png' : 'image',
+      scope,
+      section: sec ? sec.title : null,
+      path: target,
+      width: res.width,
+      height: res.height,
+      bytes: res.bytes,
+      tiles: res.tiles,
+      scale: res.scale,
+      at: Date.now(),
+    };
+    const dim = `${res.width} × ${res.height}`;
+    if (dest === 'file') {
+      revealToast(`已导出长图（${dim}）：${basename(target)}`, target);
+    } else {
+      const label = scope === 'section' && sec ? '当前章节' : '全文';
+      toast(`已复制${label}长图（${dim}），可直接粘贴到微信`);
+    }
+    return { ...res, path: target, scope, section: sec ? sec.title : null };
+  } catch (e) {
+    const msg = (e && e.message) || String(e);
+    log('error', `生成长图失败：${msg}`);
+    toast(`生成长图失败：${msg}`, { error: true, ms: 4500 });
+    return null;
+  } finally {
+    if (metricsSet) await invoke('export_capture_end').catch(() => {});
+    if (restore) await restore();
+    busy = false;
+  }
+}
+
+// =========================================================================
+// 4. 导出 PDF（带书签，WebView2 CDP Page.printToPDF）
+// =========================================================================
+export async function exportPdf(v, { path = null } = {}, hooks = {}) {
+  if (!checkExportable(v)) return null;
+  busy = true;
+  let restore = null;
+  try {
+    let target = path;
+    if (!target) {
+      target = await invoke('export_save_dialog', { kind: 'pdf', path: v.tab.path, suffix: '' });
+      if (!target || v.disposed) return null;
+    }
+    toast('正在生成 PDF…', { ms: 10000 });
+    restore = await prepareForExport(v, hooks);
+    if (v.disposed) return null;
+    document.title = docTitle(v);
+    await nextFrame();
+    const res = await invoke('export_pdf', { path: target });
+    await restore();
+    restore = null;
+    lastExport = { kind: 'pdf', path: target, bytes: res.bytes, outline: res.outline, at: Date.now() };
+    revealToast(`已导出 PDF：${basename(target)}`, target);
+    return { path: target, ...res };
+  } catch (e) {
+    const msg = (e && e.message) || String(e);
+    log('error', `导出 PDF 失败：${msg}`);
+    toast(`导出 PDF 失败：${msg}`, { error: true, ms: 4500 });
+    return null;
+  } finally {
+    if (restore) await restore();
+    busy = false;
+  }
+}
+
+// =========================================================================
+// 5. 打印（Ctrl+P）
+// =========================================================================
+export async function printDocument(v, hooks = {}) {
+  if (!checkExportable(v)) return false;
+  busy = true;
+  let restore = null;
+  try {
+    restore = await prepareForExport(v, hooks);
+    if (v.disposed) return false;
+    const title = docTitle(v);
+    document.title = title;
+    await nextFrame();
+    if (printHook) {
+      await printHook({ title, view: v });
+    } else {
+      // 等 afterprint 触发后再恢复浅色与界面状态，兼容同步与异步的 WebView2 打印对话框
+      const afterPrint = new Promise((resolve) => {
+        window.addEventListener('afterprint', () => resolve(), { once: true });
+      });
+      window.print();
+      await afterPrint;
+    }
+    lastExport = { kind: 'print', title, at: Date.now() };
+    return true;
+  } catch (e) {
+    const msg = (e && e.message) || String(e);
+    log('error', `打印失败：${msg}`);
+    toast(`打印失败：${msg}`, { error: true, ms: 4000 });
+    return false;
+  } finally {
+    if (restore) await restore();
+    busy = false;
+  }
+}

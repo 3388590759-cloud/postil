@@ -215,6 +215,13 @@ export class FindBar {
     this.edView = null;
   }
 
+  /** 导出或打印结束后恢复查找高亮（不重新搜索、不滚动页面） */
+  repaint() {
+    if (!HL || this.box.hidden || this.target !== 'doc') return;
+    if (this.ranges.length) CSS.highlights.set('postil-find', new Highlight(...this.ranges));
+    if (this.ranges[this.idx]) CSS.highlights.set('postil-find-cur', new Highlight(this.ranges[this.idx]));
+  }
+
   pattern() {
     const q = this.input.value;
     if (!q) return null;

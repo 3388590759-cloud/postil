@@ -200,7 +200,7 @@ button { font: inherit; }
 .icon-btn svg, .tb-btn svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
 .tb-btn { height: 28px; min-width: 28px; padding: 0 7px; font-size: 13px; }
 .menu {
-  position: fixed; top: 0; left: 0; min-width: 210px; max-width: 360px; padding: 5px; z-index: 150;
+  position: fixed; top: 0; left: 0; min-width: 210px; max-width: 360px; max-height: calc(100vh - 12px); overflow-y: auto; padding: 5px; z-index: 150;
   border-radius: 10px; background: var(--ui-solid); border: 1px solid var(--ui-border); box-shadow: var(--shadow);
   font-size: 13px; line-height: 1.4;
 }

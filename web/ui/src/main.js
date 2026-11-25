@@ -16,6 +16,10 @@ import { ui as cmtUi, onComments, authorName, useTextClipboard } from './comment
 import { clearPaint, setStatus, onStatus, WIDE_MIN } from './rail.js';
 import { Composer, elementAt } from './composer.js';
 import { reviewMenu, openReview, templateDialog } from './handoff.js';
+import {
+  copyRich, buildExportHtml, exportHtml, exportLongImage, exportPdf, printDocument,
+  useExportClipboard, usePrint, exportState,
+} from './export.js';
 
 const MODE_NAMES = { read: '阅读', source: '源码', split: '分屏' };
 let init = null;
@@ -327,6 +331,7 @@ function updateChrome(t) {
   $('#sb-words').textContent = !s ? '' : s.lines != null ? `${fmtInt(s.lines)} 行` : `${fmtInt(s.chars)} 字 · 约 ${s.minutes} 分钟`;
   $('#sb-zoom').textContent = d ? Math.round((tab.zoom || 1) * 100) + '%' : '';
   $('#cmt-btn').disabled = !d;
+  $('#export-btn').disabled = !d;
   updateFollowStatus(view);
   updateCmtCount(view);
   updatePos(view);
@@ -435,6 +440,35 @@ function save(opts) {
   return saveView(v, opts);
 }
 
+// ---------- 导出与打印（F8-01） ----------
+const exportHooks = {
+  closeOverlays: () => { closeMenu(); closeLightbox(); composer.close(); },
+  restoreFind: () => find.repaint(),
+};
+
+function hasDocSelection(v) {
+  if (!v || !v.data || v.tab.mode === 'source') return false;
+  const sel = window.getSelection();
+  return !!(sel && !sel.isCollapsed && sel.rangeCount && v.content.contains(sel.getRangeAt(0).commonAncestorContainer));
+}
+
+function exportMenu(at = $('#export-btn'), opts = { align: 'right' }) {
+  const v = activeView();
+  const doc = !!(v && v.data);
+  const sel = hasDocSelection(v);
+  showMenu([
+    { label: sel ? '复制选中内容为富文本' : '复制为富文本', note: 'Word / WPS', disabled: !doc, action: () => runCommand('copyRich') },
+    { label: '复制当前章节为长图', note: '可粘贴到微信', disabled: !doc, action: () => runCommand('copySectionImage') },
+    { label: '复制全文为长图', kbd: 'Ctrl+Shift+I', disabled: !doc, action: () => runCommand('copyLongImage') },
+    { sep: true },
+    { label: '导出 HTML…', note: '单文件离线可看', disabled: !doc, action: () => runCommand('exportHtml') },
+    { label: '导出 PDF…', note: '带书签', disabled: !doc, action: () => runCommand('exportPdf') },
+    { label: '导出长图 PNG…', disabled: !doc, action: () => runCommand('exportPng') },
+    { sep: true },
+    { label: '打印…', kbd: 'Ctrl+P', disabled: !doc, action: () => runCommand('print') },
+  ], at, opts);
+}
+
 function runCommand(name) {
   switch (name) {
     case 'open': return invoke('pick_and_open', { folder: false }).catch((e) => toast(String(e), { error: true }));
@@ -463,6 +497,13 @@ function runCommand(name) {
     case 'writeReview': return writeReview();
     case 'openReview': { const v = activeView(); return v && v.data ? openReview(v.cmts) : null; }
     case 'promptTemplate': return templateDialog();
+    case 'copyRich': return copyRich(activeView(), exportHooks);
+    case 'copySectionImage': return exportLongImage(activeView(), { scope: 'section', dest: 'clipboard' }, exportHooks);
+    case 'copyLongImage': return exportLongImage(activeView(), { scope: 'all', dest: 'clipboard' }, exportHooks);
+    case 'exportHtml': return exportHtml(activeView(), {}, exportHooks);
+    case 'exportPdf': return exportPdf(activeView(), {}, exportHooks);
+    case 'exportPng': return exportLongImage(activeView(), { scope: 'all', dest: 'file' }, exportHooks);
+    case 'print': return printDocument(activeView(), exportHooks);
     default: return null;
   }
 }
@@ -489,6 +530,8 @@ function mainMenu() {
     { label: '保存', kbd: 'Ctrl+S', disabled: !doc, action: () => runCommand('save') },
     { label: '另存为…', kbd: 'Ctrl+Shift+S', disabled: !doc, action: () => runCommand('saveAs') },
     { label: '重新加载', disabled: !doc, action: () => runCommand('reload') },
+    { label: '导出与打印…', disabled: !doc, action: () => exportMenu($('#menu-btn'), { align: 'right' }) },
+    { label: '打印…', kbd: 'Ctrl+P', disabled: !doc, action: () => runCommand('print') },
     { sep: true },
     { label: '查找…', kbd: 'Ctrl+F', disabled: !doc, action: () => runCommand('find') },
     { label: '替换…', kbd: 'Ctrl+H', disabled: !src || v.data.readonly, action: () => { if (v.tab.mode === 'split') v.editor && v.editor.focus(); runCommand('replace'); } },
@@ -586,7 +629,8 @@ function sidebarKey() {
 function browserKey(e) {
   const ctrl = e.ctrlKey || e.metaKey;
   return e.key === 'F5' || e.key === 'F3' || e.key === 'F7' || e.key === 'BrowserBack' || e.key === 'BrowserForward' ||
-    (ctrl && ['KeyR', 'KeyS', 'KeyU', 'KeyF', 'KeyG', 'KeyJ', 'KeyH', 'KeyL', 'KeyD', 'KeyB'].includes(e.code)) ||
+    (ctrl && ['KeyR', 'KeyS', 'KeyU', 'KeyF', 'KeyG', 'KeyJ', 'KeyH', 'KeyL', 'KeyD', 'KeyB', 'KeyP'].includes(e.code)) ||
+    (ctrl && e.shiftKey && e.code === 'KeyI') ||
     (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight'));
 }
 
@@ -633,7 +677,9 @@ window.addEventListener('keydown', (e) => {
   let handled = true;
   // Ctrl+Shift+C：复制为提示词（PRD §9.3）；Ctrl+C 照常复制
   if (code === 'KeyC') { if (shift && !e.altKey) { stop(); runCommand('copyPrompt'); } return; }
-  if (code === 'KeyS') runCommand(shift ? 'saveAs' : 'save');
+  if (code === 'KeyI' && shift && !e.altKey) runCommand('copyLongImage');
+  else if (code === 'KeyP' && !shift && !e.altKey) runCommand('print');
+  else if (code === 'KeyS') runCommand(shift ? 'saveAs' : 'save');
   else if (code === 'KeyF' && !shift) runCommand('find');
   else if (code === 'KeyH' && !shift) { if (sourceContext(v)) runCommand('replace'); }
   else if (code === 'KeyG' && !shift) runCommand('gotoLine');
@@ -724,6 +770,9 @@ window.addEventListener('contextmenu', (e) => {
   const items = [];
   if (sel) items.push({ label: '复制', kbd: 'Ctrl+C', action: () => navigator.clipboard.writeText(sel) });
   const inDoc = v && v.data && !v.gated && v.content.contains(e.target);
+  if (inDoc) {
+    items.push({ label: hasDocSelection(v) ? '复制选中内容为富文本' : '复制全文为富文本', action: () => runCommand('copyRich') });
+  }
   const blk = inDoc && e.target.closest('[data-line]');
   if (blk) {
     const line = v.lineAt(blk, e.clientY);
@@ -744,6 +793,14 @@ window.addEventListener('contextmenu', (e) => {
     if (x) items.push({ label: x.kind === 'cell' ? '批注这个单元格' : x.kind === 'node' ? '批注这个节点' : '批注这条连线', action: () => compose(v, { element: x }, at) });
     if (top) items.push({ label: '批注这一块', action: () => compose(v, { block: top }) });
     items.push({ label: '添加全文意见…', action: () => compose(v, { document: true }, at) });
+    items.push(
+      { sep: true },
+      { label: '复制当前章节为长图', action: () => runCommand('copySectionImage') },
+      { label: '复制全文为长图', kbd: 'Ctrl+Shift+I', action: () => runCommand('copyLongImage') },
+      { label: '导出 HTML…', action: () => runCommand('exportHtml') },
+      { label: '导出 PDF…', action: () => runCommand('exportPdf') },
+      { label: '打印…', kbd: 'Ctrl+P', action: () => runCommand('print') },
+    );
   }
   if (v && v.data) items.push({ sep: true }, { label: '查找…', kbd: 'Ctrl+F', action: () => runCommand('find') });
   if (!items.length) return;
@@ -761,6 +818,7 @@ function topBlockOf(v, target) {
 $('#tab-new').addEventListener('click', () => runCommand('newTab'));
 $('#side-btn').addEventListener('click', () => runCommand('sidebar'));
 $('#menu-btn').addEventListener('click', mainMenu);
+$('#export-btn').addEventListener('click', () => exportMenu($('#export-btn'), { align: 'right' }));
 for (const b of document.querySelectorAll('#modes button')) b.addEventListener('click', () => setMode(b.dataset.mode));
 $('#sb-mode').addEventListener('click', () => { const v = activeView(); if (v) setMode(v.tab.mode === 'read' ? 'source' : 'read'); });
 $('#sb-zoom').addEventListener('click', () => zoomBy(0));
@@ -905,6 +963,21 @@ window.__postil = {
   watchModes: () => Object.fromEntries(watchModes),
   reload: () => { const v = activeView(); return v ? manualReload(v) : null; },
   checkExternal: (opts) => { const v = activeView(); return v ? v.checkExternal(opts) : null; },
+  /** 导出与打印（F8-01） */
+  exportState,
+  useExportClipboard,
+  usePrint,
+  exportRich: () => copyRich(activeView(), exportHooks),
+  exportHtml: (path) => exportHtml(activeView(), { path }, exportHooks),
+  buildExportHtml: () => { const v = activeView(); return v && v.data && !v.gated ? buildExportHtml(v, exportHooks) : null; },
+  exportLongImage: (opts) => exportLongImage(activeView(), opts, exportHooks),
+  exportPdf: (path) => exportPdf(activeView(), { path }, exportHooks),
+  printDoc: () => printDocument(activeView(), exportHooks),
+  setSchemeForTest: (scheme) => {
+    appearance.scheme = scheme === 'dark' ? 'dark' : 'light';
+    document.documentElement.dataset.scheme = appearance.scheme;
+    for (const t of mgr.tabs) if (t.view && t.view.data) t.view.rerenderDiagrams();
+  },
 };
 
 boot().catch((e) => {

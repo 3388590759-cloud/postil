@@ -50,9 +50,9 @@ export function showMenu(items, at, { align = 'left' } = {}) {
 
   const onDown = (e) => { if (!box.contains(e.target)) closeMenu(); };
   const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); closeMenu(); } };
+  document.addEventListener('keydown', onKey, true);
   setTimeout(() => {
     document.addEventListener('pointerdown', onDown, true);
-    document.addEventListener('keydown', onKey, true);
     window.addEventListener('blur', closeMenu);
   });
   closeFn = () => {

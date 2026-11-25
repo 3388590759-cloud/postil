@@ -7,6 +7,7 @@ mod cli;
 mod commands;
 mod comments;
 mod docs;
+mod export;
 mod ipc;
 mod model;
 mod paths;
@@ -174,6 +175,13 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::review_write,
             commands::review_info,
             commands::review_template,
+            commands::export_save_dialog,
+            commands::export_write_html,
+            commands::export_clipboard_rich,
+            commands::export_pdf,
+            commands::export_capture_begin,
+            commands::export_capture_end,
+            commands::export_capture_finish,
             commands::log_js,
             commands::debug_state,
         ])

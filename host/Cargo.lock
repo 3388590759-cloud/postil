@@ -2864,9 +2864,11 @@ dependencies = [
 name = "postil"
 version = "0.4.5"
 dependencies = [
+ "base64 0.23.1",
  "chardetng",
  "encoding_rs",
  "notify",
+ "png",
  "serde",
  "serde_json",
  "tauri",
@@ -2874,6 +2876,8 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "tokio",
+ "webview2-com",
+ "windows-core",
  "windows-sys 0.60.2",
  "winreg 0.55.0",
 ]

@@ -1,0 +1,683 @@
+//! 导出与分发（PRD F8-01）：
+//! - 富文本剪贴板：同时写 CF_UNICODETEXT 与 Windows HTML Format（CF_HTML，精确 UTF-8 字节偏移），粘贴到 Word / WPS / 邮件不走样
+//! - 长图：通过 WebView2 DevTools Protocol（Emulation.setDeviceMetricsOverride + 分片 Page.captureScreenshot）截取高清图，
+//!   纯 Rust（png crate）拼接并写入 PNG 文件或剪贴板（CF_DIB 预乘白底 + PNG，兼容微信与 Office）
+//! - 单文件 HTML：原子写入
+//! - PDF（带书签）：通过 WebView2 CDP Page.printToPDF（A4、页眉标题、页脚页码、generateDocumentOutline）生成并原子写入
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use tauri::{Runtime, WebviewWindow};
+
+/// 长图截图的目标像素上限：常规控制在 1.2 亿像素以内（与 MdReader 一致），硬上限 1.6 亿避免 OOM
+const TARGET_PIXELS: f64 = 120_000_000.0;
+const HARD_MAX_PIXELS: f64 = 160_000_000.0;
+/// 单个分片的最大输出像素高度（安全低于 Chromium / GPU 纹理上限）
+const MAX_TILE_PX: f64 = 8000.0;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureResult {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: usize,
+    pub tiles: usize,
+    pub scale: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub png_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfResult {
+    pub bytes: usize,
+    pub outline: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapturePlan {
+    pub scale: f64,
+    pub tiles: Vec<(f64, f64)>,
+}
+
+/// 根据待截取区域（CSS 像素）计算缩放比与分片列表：
+/// 默认 2 倍高清；超大文档按 0.25 逐步降到 0.75；每片输出高度不超过 8000px
+pub fn plan_capture(width: f64, height: f64) -> Result<CapturePlan, String> {
+    if !width.is_finite() || !height.is_finite() || width < 10.0 || height < 10.0 {
+        return Err("没有可截取的内容".into());
+    }
+    let mut scale = 2.0_f64;
+    while scale > 0.75 && (width * scale) * (height * scale) > TARGET_PIXELS {
+        scale = ((scale - 0.25) * 100.0).round() / 100.0;
+    }
+    if (width * scale) * (height * scale) > HARD_MAX_PIXELS {
+        return Err("文档太长，超出单张长图上限（可改用导出 PDF 或复制当前章节为长图）".into());
+    }
+    let tile_css = (MAX_TILE_PX / scale).floor().max(100.0);
+    let mut tiles = Vec::new();
+    let mut offset = 0.0;
+    while offset < height - 0.5 {
+        let th = tile_css.min(height - offset);
+        tiles.push((offset, th));
+        offset += th;
+    }
+    if tiles.is_empty() {
+        return Err("没有可截取的内容".into());
+    }
+    Ok(CapturePlan { scale, tiles })
+}
+
+/// 构造 Windows 剪贴板 HTML Format（CF_HTML Version:0.9）：偏移量为 UTF-8 字节位置
+pub fn build_cf_html(fragment: &str) -> String {
+    let pre = "<html><head><meta charset=\"utf-8\"></head><body>\r\n<!--StartFragment-->";
+    let post = "<!--EndFragment-->\r\n</body></html>";
+    let header_len =
+        "Version:0.9\r\nStartHTML:0000000000\r\nEndHTML:0000000000\r\nStartFragment:0000000000\r\nEndFragment:0000000000\r\n".len();
+    let start_html = header_len;
+    let start_frag = start_html + pre.len();
+    let end_frag = start_frag + fragment.len();
+    let end_html = end_frag + post.len();
+    format!(
+        "Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_frag:010}\r\nEndFragment:{end_frag:010}\r\n{pre}{fragment}{post}"
+    )
+}
+
+/// 纯文本写进 Windows 剪贴板前统一转为 CRLF（避免记事本、旧版 Office 丢换行）
+pub fn normalize_crlf(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 32);
+    let mut prev_cr = false;
+    for ch in s.chars() {
+        if ch == '\n' && !prev_cr {
+            out.push('\r');
+        }
+        out.push(ch);
+        prev_cr = ch == '\r';
+    }
+    out
+}
+
+/// 默认导出目录与文件名：文档所在文件夹 + `<文件名不含扩展名><后缀>.<扩展名>`
+pub fn default_export_target(doc_path: &str, suffix: &str, ext: &str) -> (Option<PathBuf>, String) {
+    let p = Path::new(doc_path);
+    let dir = p.parent().filter(|d| d.is_dir()).map(Path::to_path_buf);
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Markdown".into());
+    (dir, format!("{stem}{suffix}.{ext}"))
+}
+
+/// 解码任意合法 PNG 为 8 位 RGBA 像素（自动展开调色板/灰度/16 位）
+pub fn decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info().map_err(|e| format!("PNG 解码失败：{e}"))?;
+    let buf_size = reader.output_buffer_size().ok_or("PNG 尺寸异常")?;
+    let mut buf = vec![0u8; buf_size];
+    let info = reader.next_frame(&mut buf).map_err(|e| format!("PNG 读取像素失败：{e}"))?;
+    let w = info.width;
+    let h = info.height;
+    let raw = &buf[..info.buffer_size()];
+    let pixels = (w as usize).checked_mul(h as usize).ok_or("PNG 像素数溢出")?;
+    let mut rgba = Vec::with_capacity(pixels * 4);
+    match info.color_type {
+        png::ColorType::Rgba => rgba.extend_from_slice(raw),
+        png::ColorType::Rgb => {
+            for px in raw.chunks_exact(3) {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for px in raw.chunks_exact(2) {
+                rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &g in raw {
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        other => return Err(format!("不支持的 PNG 色彩类型：{other:?}")),
+    }
+    Ok((w, h, rgba))
+}
+
+/// 纵向拼接分片 PNG（在白底上按 SourceOver 合成，避免透明边在微信等程序里变黑）
+pub fn stitch_tiles(tiles: &[Vec<u8>]) -> Result<(u32, u32, Vec<u8>), String> {
+    if tiles.is_empty() {
+        return Err("长图为空".into());
+    }
+    let mut decoded = Vec::with_capacity(tiles.len());
+    let mut max_w = 0u32;
+    let mut total_h = 0u32;
+    for t in tiles {
+        let (w, h, rgba) = decode_rgba(t)?;
+        max_w = max_w.max(w);
+        total_h = total_h.checked_add(h).ok_or("长图高度溢出")?;
+        decoded.push((w, h, rgba));
+    }
+    if max_w == 0 || total_h == 0 {
+        return Err("长图为空".into());
+    }
+    let total_px = (max_w as u64) * (total_h as u64);
+    if total_px > 180_000_000 {
+        return Err("长图太大，超出内存上限".into());
+    }
+    let mut out = vec![255u8; (total_px as usize) * 4];
+    let dst_stride = (max_w as usize) * 4;
+    let mut y_off = 0usize;
+    for (w, h, src) in decoded {
+        let src_stride = (w as usize) * 4;
+        for row in 0..(h as usize) {
+            let s_row = &src[row * src_stride..(row + 1) * src_stride];
+            let d_row = &mut out[(y_off + row) * dst_stride..(y_off + row) * dst_stride + src_stride];
+            for (s, d) in s_row.chunks_exact(4).zip(d_row.chunks_exact_mut(4)) {
+                let a = s[3] as u16;
+                if a == 255 {
+                    d.copy_from_slice(s);
+                } else if a > 0 {
+                    let inv = 255 - a;
+                    d[0] = ((s[0] as u16 * a + 255 * inv) / 255) as u8;
+                    d[1] = ((s[1] as u16 * a + 255 * inv) / 255) as u8;
+                    d[2] = ((s[2] as u16 * a + 255 * inv) / 255) as u8;
+                    d[3] = 255;
+                }
+            }
+        }
+        y_off += h as usize;
+    }
+    Ok((max_w, total_h, out))
+}
+
+/// 将 RGBA 像素编码为 PNG（Fast 压缩，兼顾大长图编码速度与体积）
+pub fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        let mut writer = enc.write_header().map_err(|e| format!("PNG 编码失败：{e}"))?;
+        writer.write_image_data(rgba).map_err(|e| format!("PNG 写入像素失败：{e}"))?;
+    }
+    Ok(out)
+}
+
+/// RGBA → Windows CF_DIB（BITMAPINFOHEADER + 自底向上 32 位 BGRA，透明像素预乘到白底）
+pub fn rgba_to_dib(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    let row_bytes = (w as usize) * 4;
+    let img_bytes = row_bytes * (h as usize);
+    let mut dib = Vec::with_capacity(40 + img_bytes);
+    // BITMAPINFOHEADER（小端，40 字节）
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&(w as i32).to_le_bytes()); // biWidth
+    dib.extend_from_slice(&(h as i32).to_le_bytes()); // biHeight（正数表示自底向上）
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    dib.extend_from_slice(&(img_bytes as u32).to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+    for y in (0..(h as usize)).rev() {
+        let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+        for px in row.chunks_exact(4) {
+            let a = px[3] as u16;
+            let inv = 255 - a;
+            let r = ((px[0] as u16 * a + 255 * inv) / 255) as u8;
+            let g = ((px[1] as u16 * a + 255 * inv) / 255) as u8;
+            let b = ((px[2] as u16 * a + 255 * inv) / 255) as u8;
+            dib.extend_from_slice(&[b, g, r, 255]);
+        }
+    }
+    dib
+}
+
+// =========================================================================
+// Windows 剪贴板写入（CF_HTML + CF_UNICODETEXT；CF_DIB + PNG）
+// =========================================================================
+#[cfg(windows)]
+mod win_clip {
+    use super::{build_cf_html, normalize_crlf, rgba_to_dib};
+    use crate::platform::wide;
+    use windows_sys::Win32::Foundation::{GlobalFree, HWND};
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
+
+    fn open_retry(owner: HWND) -> bool {
+        for _ in 0..10 {
+            if unsafe { OpenClipboard(owner) } != 0 {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        false
+    }
+
+    fn put_global(fmt: u32, data: &[u8]) -> Result<(), String> {
+        unsafe {
+            let h = GlobalAlloc(GMEM_MOVEABLE, data.len());
+            if h.is_null() {
+                return Err("分配剪贴板内存失败".into());
+            }
+            let ptr = GlobalLock(h) as *mut u8;
+            if ptr.is_null() {
+                GlobalFree(h);
+                return Err("锁定剪贴板内存失败".into());
+            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            GlobalUnlock(h);
+            if SetClipboardData(fmt, h).is_null() {
+                GlobalFree(h);
+                return Err("写入剪贴板数据失败".into());
+            }
+            Ok(())
+        }
+    }
+
+    pub fn write_rich(hwnd: isize, html: &str, text: &str) -> Result<(), String> {
+        let crlf = normalize_crlf(text);
+        let u16s: Vec<u16> = crlf.encode_utf16().chain(std::iter::once(0)).collect();
+        let u16_bytes = unsafe { std::slice::from_raw_parts(u16s.as_ptr() as *const u8, u16s.len() * 2) };
+        let mut cf = build_cf_html(html).into_bytes();
+        cf.push(0);
+        let fmt_html = unsafe { RegisterClipboardFormatW(wide("HTML Format").as_ptr()) };
+        if fmt_html == 0 {
+            return Err("注册 HTML Format 剪贴板格式失败".into());
+        }
+        let owner = hwnd as HWND;
+        if !open_retry(owner) {
+            return Err("剪贴板正被其他程序占用，请重试".into());
+        }
+        let res = (|| {
+            if unsafe { EmptyClipboard() } == 0 {
+                return Err("清空剪贴板失败".into());
+            }
+            put_global(CF_UNICODETEXT as u32, u16_bytes)?;
+            put_global(fmt_html, &cf)?;
+            Ok(())
+        })();
+        unsafe { CloseClipboard() };
+        res
+    }
+
+    pub fn write_image(hwnd: isize, w: u32, h: u32, rgba: &[u8], png: &[u8]) -> Result<(), String> {
+        let dib = rgba_to_dib(w, h, rgba);
+        let fmt_png = unsafe { RegisterClipboardFormatW(wide("PNG").as_ptr()) };
+        let owner = hwnd as HWND;
+        if !open_retry(owner) {
+            return Err("剪贴板正被其他程序占用，请重试".into());
+        }
+        let res = (|| {
+            if unsafe { EmptyClipboard() } == 0 {
+                return Err("清空剪贴板失败".into());
+            }
+            put_global(CF_DIB as u32, &dib)?;
+            if fmt_png != 0 && !png.is_empty() {
+                let _ = put_global(fmt_png, png);
+            }
+            Ok(())
+        })();
+        unsafe { CloseClipboard() };
+        res
+    }
+}
+
+pub fn clipboard_write_rich<R: Runtime>(window: &WebviewWindow<R>, html: &str, text: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let hwnd = crate::platform::hwnd_of(window).unwrap_or(0);
+        win_clip::write_rich(hwnd, html, text)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, html, text);
+        Err("当前平台暂未实现原生富文本剪贴板".into())
+    }
+}
+
+pub fn clipboard_write_image<R: Runtime>(
+    window: &WebviewWindow<R>,
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    png: &[u8],
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let hwnd = crate::platform::hwnd_of(window).unwrap_or(0);
+        win_clip::write_image(hwnd, w, h, rgba, png)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, w, h, rgba, png);
+        Err("当前平台暂未实现原生图片剪贴板".into())
+    }
+}
+
+// =========================================================================
+// WebView2 DevTools Protocol（PDF 导出、长图视口覆盖与分片截图）
+// =========================================================================
+#[cfg(windows)]
+pub async fn call_cdp<R: Runtime>(window: &WebviewWindow<R>, method: &str, params: Value) -> Result<Value, String> {
+    use std::sync::{Arc, Mutex};
+    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+    use windows_core::PCWSTR;
+
+    let method_w = crate::platform::wide(method);
+    let params_w = crate::platform::wide(&params.to_string());
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+    let slot = Arc::new(Mutex::new(Some(tx)));
+    let slot_cb = Arc::clone(&slot);
+    let method_name = method.to_string();
+
+    window
+        .with_webview(move |wv| {
+            let send = |r: Result<String, String>| {
+                if let Some(s) = slot_cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = s.send(r);
+                }
+            };
+            let core = match unsafe { wv.controller().CoreWebView2() } {
+                Ok(c) => c,
+                Err(e) => {
+                    send(Err(format!("获取 WebView2 核心失败：{e}")));
+                    return;
+                }
+            };
+            let slot_done = Arc::clone(&slot_cb);
+            let m_err = method_name.clone();
+            let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, json_str| {
+                let res = match hr {
+                    Ok(()) => Ok(json_str),
+                    Err(e) => Err(format!("WebView2 {m_err} 失败：{e}")),
+                };
+                if let Some(s) = slot_done.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = s.send(res);
+                }
+                Ok(())
+            }));
+            let r = unsafe {
+                core.CallDevToolsProtocolMethod(PCWSTR(method_w.as_ptr()), PCWSTR(params_w.as_ptr()), &handler)
+            };
+            if let Err(e) = r {
+                send(Err(format!("调用 WebView2 {method_name} 失败：{e}")));
+            }
+        })
+        .map_err(|e| format!("访问 WebView 失败：{e}"))?;
+
+    let raw = tokio::time::timeout(std::time::Duration::from_secs(60), rx)
+        .await
+        .map_err(|_| format!("调用 {method} 超时"))?
+        .map_err(|_| format!("调用 {method} 中断"))??;
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str::<Value>(&raw).map_err(|e| format!("解析 {method} 返回失败：{e}"))
+}
+
+#[cfg(not(windows))]
+pub async fn call_cdp<R: Runtime>(_window: &WebviewWindow<R>, method: &str, _params: Value) -> Result<Value, String> {
+    Err(format!("当前平台暂不支持 WebView2 CDP（{method}）"))
+}
+
+/// 导出 PDF（A4、页眉标题、页脚页码、带文档书签；旧版 WebView2 不支持书签参数时自动回退）
+pub async fn print_to_pdf<R: Runtime>(window: &WebviewWindow<R>, path: &str) -> Result<PdfResult, String> {
+    let font = "font-family:'Microsoft YaHei UI','Microsoft YaHei',sans-serif;font-size:8px;color:#8a94a0;";
+    let make_params = |outline: bool| {
+        let mut p = json!({
+            "printBackground": true,
+            "paperWidth": 8.27,
+            "paperHeight": 11.69,
+            "marginTop": 0.62,
+            "marginBottom": 0.62,
+            "marginLeft": 0.55,
+            "marginRight": 0.55,
+            "displayHeaderFooter": true,
+            "headerTemplate": format!("<div style=\"width:100%;padding:0 14mm;{font}\"><span class=\"title\"></span></div>"),
+            "footerTemplate": format!("<div style=\"width:100%;text-align:center;{font}\">第 <span class=\"pageNumber\"></span> / <span class=\"totalPages\"></span> 页</div>"),
+            "preferCSSPageSize": false,
+            "transferMode": "ReturnAsBase64",
+        });
+        if outline {
+            p["generateDocumentOutline"] = json!(true);
+        }
+        p
+    };
+
+    let (res, outline) = match call_cdp(window, "Page.printToPDF", make_params(true)).await {
+        Ok(v) if v.get("data").and_then(Value::as_str).is_some() => (v, true),
+        _ => (call_cdp(window, "Page.printToPDF", make_params(false)).await?, false),
+    };
+    let b64 = res
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or("生成 PDF 失败：未返回数据")?
+        .to_string();
+    let dst = PathBuf::from(path);
+    let bytes = tauri::async_runtime::spawn_blocking(move || -> Result<usize, String> {
+        let pdf = base64::engine::general_purpose::STANDARD
+            .decode(b64.as_bytes())
+            .map_err(|e| format!("PDF Base64 解码失败：{e}"))?;
+        if pdf.is_empty() {
+            return Err("生成的 PDF 为空".into());
+        }
+        crate::util::write_atomic(&dst, &pdf).map_err(|e| format!("写入 PDF 失败（文件可能被占用）：{e}"))?;
+        Ok(pdf.len())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(PdfResult { bytes, outline })
+}
+
+/// 开始长图截取：把视口固定为 960×1000（DPR=1），与窗口大小和显示器缩放解耦
+pub async fn capture_begin<R: Runtime>(window: &WebviewWindow<R>, width: u32, height: u32) -> Result<(), String> {
+    let w = width.clamp(320, 2400);
+    let h = height.clamp(320, 2400);
+    call_cdp(
+        window,
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": w, "height": h, "deviceScaleFactor": 1, "mobile": false }),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// 结束长图截取：恢复真实窗口视口（无论成功失败都必须调用）
+pub async fn capture_end<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), String> {
+    call_cdp(window, "Emulation.clearDeviceMetricsOverride", json!({}))
+        .await
+        .map(|_| ())
+}
+
+/// 分片截取长图、拼接编码，并写出到文件 / 剪贴板 / 内存（测试）
+pub async fn capture_finish<R: Runtime>(
+    window: &WebviewWindow<R>,
+    rect: CaptureRect,
+    dest: &str,
+    path: Option<String>,
+) -> Result<CaptureResult, String> {
+    let plan = plan_capture(rect.width, rect.height)?;
+    let mut tile_pngs = Vec::with_capacity(plan.tiles.len());
+    for &(off, th) in &plan.tiles {
+        let r = call_cdp(
+            window,
+            "Page.captureScreenshot",
+            json!({
+                "format": "png",
+                "captureBeyondViewport": true,
+                "fromSurface": true,
+                "clip": {
+                    "x": rect.x,
+                    "y": rect.y + off,
+                    "width": rect.width,
+                    "height": th,
+                    "scale": plan.scale,
+                }
+            }),
+        )
+        .await?;
+        let b64 = r.get("data").and_then(Value::as_str).ok_or("截取页面失败：未返回图像数据")?;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(b64.as_bytes())
+            .map_err(|e| format!("截图 Base64 解码失败：{e}"))?;
+        tile_pngs.push(png);
+    }
+    let tile_count = tile_pngs.len();
+    let scale = plan.scale;
+    let dest_owned = dest.to_string();
+
+    let (w, h, rgba, png_bytes) = tauri::async_runtime::spawn_blocking(move || -> Result<(u32, u32, Vec<u8>, Vec<u8>), String> {
+        let (w, h, rgba) = stitch_tiles(&tile_pngs)?;
+        let png = encode_png(w, h, &rgba)?;
+        Ok((w, h, rgba, png))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let bytes = png_bytes.len();
+    let mut png_base64 = None;
+    match dest_owned.as_str() {
+        "file" => {
+            let target = path.ok_or("缺少保存路径")?;
+            let dst = PathBuf::from(&target);
+            let data = png_bytes;
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::util::write_atomic(&dst, &data).map_err(|e| format!("写入长图失败（文件可能被占用）：{e}"))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        }
+        "clipboard" => {
+            clipboard_write_image(window, w, h, &rgba, &png_bytes)?;
+        }
+        "memory" => {
+            png_base64 = Some(base64::engine::general_purpose::STANDARD.encode(&png_bytes));
+        }
+        other => return Err(format!("未知的长图输出目标：{other}")),
+    }
+
+    Ok(CaptureResult {
+        width: w,
+        height: h,
+        bytes,
+        tiles: tile_count,
+        scale,
+        png_base64,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cf_html_utf8_byte_offsets() {
+        let frag = "<p>中文 <b>Postil</b> 🚀</p>";
+        let cf = build_cf_html(frag);
+        let parse = |k: &str| -> usize {
+            cf.lines()
+                .find_map(|l| l.strip_prefix(k).and_then(|v| v.parse().ok()))
+                .unwrap_or_else(|| panic!("missing {k} in {cf}"))
+        };
+        let sh = parse("StartHTML:");
+        let eh = parse("EndHTML:");
+        let sf = parse("StartFragment:");
+        let ef = parse("EndFragment:");
+        assert_eq!(eh, cf.len());
+        assert_eq!(&cf[sf..ef], frag);
+        assert!(cf[sh..eh].starts_with("<html>"));
+        assert!(cf[sh..eh].ends_with("</html>"));
+    }
+
+    #[test]
+    fn crlf_normalization() {
+        assert_eq!(normalize_crlf("a\nb\r\nc\n"), "a\r\nb\r\nc\r\n");
+        assert_eq!(normalize_crlf("\n"), "\r\n");
+        assert_eq!(normalize_crlf(""), "");
+    }
+
+    #[test]
+    fn capture_plan_scaling_and_tiling() {
+        assert!(plan_capture(5.0, 100.0).is_err());
+        assert!(plan_capture(f64::NAN, 100.0).is_err());
+
+        // 普通文档：2 倍、1 片
+        let p = plan_capture(960.0, 1200.0).unwrap();
+        assert_eq!(p.scale, 2.0);
+        assert_eq!(p.tiles, vec![(0.0, 1200.0)]);
+
+        // 较长文档（10000 CSS px，2 倍 = 20000 像素）：切成 3 片（4000 + 4000 + 2000）
+        let p = plan_capture(960.0, 10000.0).unwrap();
+        assert_eq!(p.scale, 2.0);
+        assert_eq!(p.tiles.len(), 3);
+        assert_eq!(p.tiles[0], (0.0, 4000.0));
+        assert_eq!(p.tiles[1], (4000.0, 4000.0));
+        assert_eq!(p.tiles[2], (8000.0, 2000.0));
+
+        // 超长文档（960 × 45000，2 倍超过 1.2 亿像素）：自动降缩放比
+        let p = plan_capture(960.0, 45000.0).unwrap();
+        assert!(p.scale < 2.0 && p.scale >= 0.75, "scale={}", p.scale);
+        assert!((960.0 * p.scale) * (45000.0 * p.scale) <= TARGET_PIXELS);
+
+        // 极端超长文档（即使 0.75 倍也超过 1.6 亿像素）：给出明确提示而不是 OOM
+        assert!(plan_capture(960.0, 350_000.0).is_err());
+    }
+
+    #[test]
+    fn stitch_and_dib_roundtrip() {
+        // 两片 4×2 图像：第一片纯红，第二片半透明蓝（应与白底合成）
+        let mut rgba1 = Vec::new();
+        for _ in 0..8 {
+            rgba1.extend_from_slice(&[200, 40, 20, 255]);
+        }
+        let mut rgba2 = Vec::new();
+        for _ in 0..8 {
+            rgba2.extend_from_slice(&[0, 0, 255, 128]);
+        }
+        let p1 = encode_png(4, 2, &rgba1).unwrap();
+        let p2 = encode_png(4, 2, &rgba2).unwrap();
+
+        let (w, h, stitched) = stitch_tiles(&[p1, p2]).unwrap();
+        assert_eq!((w, h), (4, 4));
+        // 第 0 行应为第一片的纯红
+        assert_eq!(&stitched[0..4], &[200, 40, 20, 255]);
+        // 第 2 行应为半透明蓝预乘到白底（R ≈ 127, G ≈ 127, B = 255, A = 255）
+        let row2 = &stitched[2 * 4 * 4..2 * 4 * 4 + 4];
+        assert_eq!(row2[2], 255);
+        assert_eq!(row2[3], 255);
+        assert!((126..=128).contains(&row2[0]), "{row2:?}");
+        assert!((126..=128).contains(&row2[1]), "{row2:?}");
+
+        // 再编码再解码一致
+        let out_png = encode_png(w, h, &stitched).unwrap();
+        let (dw, dh, drgba) = decode_rgba(&out_png).unwrap();
+        assert_eq!((dw, dh), (4, 4));
+        assert_eq!(drgba, stitched);
+
+        // DIB 检查：40 字节头 + 自底向上 BGRA
+        let dib = rgba_to_dib(w, h, &stitched);
+        assert_eq!(dib.len(), 40 + 4 * 4 * 4);
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 4);
+        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 4);
+        // DIB 顶部（最后一行 y=3，即第二片）和 DIB 底部（第一行 y=0，红 BGRA=[20, 40, 200, 255]）
+        let last_dib_row = &dib[40 + 3 * 16..40 + 3 * 16 + 4];
+        assert_eq!(last_dib_row, &[20, 40, 200, 255]);
+    }
+}

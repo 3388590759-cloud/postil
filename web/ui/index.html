@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="themes/base.css">
 <link rel="stylesheet" href="themes/report.css">
 <link rel="stylesheet" href="themes/app.css">
+<link rel="stylesheet" href="themes/print.css">
 </head>
 <body>
 <header id="tabbar">
@@ -28,6 +29,9 @@
     <button type="button" data-mode="source" title="源码 (Ctrl+E)">源码</button>
     <button type="button" data-mode="split" title="分屏 (Ctrl+\)">分屏</button>
   </div>
+  <button id="export-btn" type="button" title="导出与打印" aria-label="导出" aria-haspopup="menu" disabled>
+    <span>导出</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg>
+  </button>
   <button id="menu-btn" class="icon-btn" type="button" title="菜单" aria-label="菜单">
     <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/></svg>
   </button>
