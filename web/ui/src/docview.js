@@ -530,6 +530,9 @@ export class DocView {
       this.cmts.renamed(oldPath);
       // 相对路径的图片、链接按新位置解析
       this.update();
+    } else {
+      // 原文件已保存：本轮应用过的建议已落盘，不再需要在放弃时重开
+      this.cmts.applied.clear();
     }
     this.hooks.status(this);
   }
@@ -547,11 +550,12 @@ export class DocView {
     this.hooks.status(this);
   }
 
-  /** 关闭时选了“不保存”：丢掉备份，不再算未保存 */
-  discard() {
+  /** 关闭时选了“不保存”或丢弃修改：丢掉备份、重开本轮未落盘的已应用建议，不再算未保存 */
+  async discard({ keepComments = false } = {}) {
     clearTimeout(this.autoTimer);
     this.dropBackup();
     this.eolOverride = null;
+    if (!keepComments) await this.cmts.discardApplied();
     if (!this.dirty) return;
     this.dirty = false;
     this.hooks.dirty && this.hooks.dirty(this);

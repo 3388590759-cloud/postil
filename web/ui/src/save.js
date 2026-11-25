@@ -164,7 +164,7 @@ async function askAndSave(views, dirty) {
   });
   if (r === 'cancel') return false;
   if (r === 'discard') {
-    for (const v of dirty) v.discard();
+    for (const v of dirty) await v.discard();
     return true;
   }
   // 保存期间编辑器仍可输入：存完再查一遍，没有未保存的修改了才关。连续几轮都有新输入就不关，留给用户

@@ -462,16 +462,9 @@ pub async fn comments_apply<R: Runtime>(app: AppHandle<R>, window: WebviewWindow
 #[tauri::command]
 pub async fn comments_copy<R: Runtime>(app: AppHandle<R>, from: String, to: String) -> Result<usize, String> {
     let t = to.clone();
-    let n = tauri::async_runtime::spawn_blocking(move || -> Result<usize, String> {
-        let src = crate::comments::load(Path::new(&from))?;
-        if src.comments.is_empty() || !crate::comments::load(Path::new(&t))?.comments.is_empty() {
-            return Ok(0);
-        }
-        let ops: Vec<crate::comments::Op> = src.comments.into_iter().map(|comment| crate::comments::Op::Upsert { comment }).collect();
-        crate::comments::apply(Path::new(&t), &ops).map(|s| s.comments.len())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let n = tauri::async_runtime::spawn_blocking(move || crate::comments::copy(Path::new(&from), Path::new(&t)))
+        .await
+        .map_err(|e| e.to_string())??;
     if n > 0 {
         app.state::<Arc<Watch>>().resync();
         wm::broadcast(&app, wm::EV_COMMENTS, json!({ "paths": [to] }), None);

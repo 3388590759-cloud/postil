@@ -505,8 +505,8 @@ export class TabManager {
       return { action: 'none', error: String(e) };
     }
     if (r.action === 'moved') {
-      // 备份已经交给新标签，这里不删
-      if (t.view) { t.view.hasBackup = false; t.view.discard(); }
+      // 备份已经交给新标签，这里不删；修改并未放弃，不重开已应用的建议
+      if (t.view) { t.view.hasBackup = false; t.view.discard({ keepComments: true }); }
       await this.close(t.id, { record: false, ask: false });
       if (!this.tabs.length) invoke('close_window', { merged: true });
     }

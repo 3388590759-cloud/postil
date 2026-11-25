@@ -140,6 +140,8 @@ export class SourceEditor {
     this.dirtyVal = false;
     /** 保存进行中：保存开始时的文档和之后的改动（保存期间继续输入时，这些改动在保存后仍算未保存） */
     this.pending = null;
+    /** 跟踪中的替换区间（应用修改建议后供撤销定位） */
+    this.marks = new Set();
     this.view = new CM.EditorView({ parent: o.parent, state: this.makeState(o.text) });
     this.markSaved();
   }
@@ -177,6 +179,18 @@ export class SourceEditor {
         }
         if (this.pending) {
           try { this.pending.after = this.pending.after.compose(tr.changes); } catch { this.pending.after = null; }
+        }
+        if (this.marks.size) {
+          for (const m of this.marks) {
+            if (m.touched) continue;
+            tr.changes.iterChangedRanges((fromA, toA) => {
+              if (fromA <= m.to && toA >= m.from) m.touched = true;
+            });
+            if (!m.touched) {
+              m.from = tr.changes.mapPos(m.from, 1);
+              m.to = tr.changes.mapPos(m.to, -1);
+            }
+          }
         }
       }
       this.version++;
@@ -300,6 +314,8 @@ export class SourceEditor {
 
   /** 重新读取文件后（换编码重新解码）：内容整体换掉，清空撤销记录，作为新的基准 */
   reset(text) {
+    for (const m of this.marks) m.touched = true;
+    this.marks.clear();
     const top = this.topLine();
     this.view.setState(this.makeState(text));
     this.version++;
@@ -438,6 +454,13 @@ export class SourceEditor {
     return true;
   }
 
+  /** 跟踪文档里的一段范围（应用修改建议后的替换区间）：区间外的编辑自动平移，触及区间本身则置 touched */
+  trackRange(from, to) {
+    const m = { from, to, touched: false, release: () => this.marks.delete(m) };
+    this.marks.add(m);
+    return m;
+  }
+
   /** 光标在屏幕上的位置（新建批注的输入框靠着它）；看不见时返回 null */
   cursorRect() {
     const r = this.view.coordsAtPos(this.view.state.selection.main.head);
@@ -518,6 +541,8 @@ export class SourceEditor {
   findOpen() { return CM.searchPanelOpen(this.view.state); }
 
   destroy() {
+    for (const m of this.marks) m.touched = true;
+    this.marks.clear();
     clearTimeout(this.flashT);
     this.view.destroy();
     this.view = null;

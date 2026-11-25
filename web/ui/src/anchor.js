@@ -298,33 +298,39 @@ export function locate(idx, c) {
   const q = an.quote || '';
   if (!q) return locateBlock(idx, an);
   const t = idx.text;
-  const expected = idx.offsetForLine(Math.max(0, (an.line || 1) - 1));
+  const expected = Math.max(0, Math.min(t.length, idx.offsetForLine(Math.max(0, (an.line || 1) - 1))));
   const p = an.prefix || '', s = an.suffix || '';
   let best = null;
-  let n = 0;
-  for (let i = t.indexOf(q); i >= 0 && n < 1000; i = t.indexOf(q, i + 1), n++) {
-    const ctx = (p && t.slice(Math.max(0, i - p.length), i) === p ? 1 : 0) + (s && t.slice(i + q.length, i + q.length + s.length) === s ? 1 : 0)
-      + ctxScore(t, i, i + q.length, p, s);
+  // 从 expected 向两侧按距离非递减交替搜索：去掉 1,000 次截断，且命中前后文全匹配立即结束
+  let r = t.indexOf(q, expected);
+  let l = expected > 0 ? t.lastIndexOf(q, expected - 1) : -1;
+  while (l >= 0 || r >= 0) {
+    let i;
+    if (r < 0 || (l >= 0 && expected - l <= r - expected)) {
+      i = l;
+      l = l > 0 ? t.lastIndexOf(q, l - 1) : -1;
+    } else {
+      i = r;
+      r = t.indexOf(q, r + 1);
+    }
+    let k = 0;
+    for (let m = 1; m <= p.length && i - m >= 0 && t[i - m] === p[p.length - m]; m++) k++;
+    let j = 0;
+    for (let m = 0; m < s.length && i + q.length + m < t.length && t[i + q.length + m] === s[m]; m++) j++;
+    const fullP = k === p.length, fullS = j === s.length;
+    const ctx = (p.length ? (fullP ? 1 : 0) + k / (4 * p.length) : 0)
+      + (s.length ? (fullS ? 1 : 0) + j / (4 * s.length) : 0);
     const d = Math.abs(i - expected);
-    if (!best || ctx > best.ctx + 1e-9 || (Math.abs(ctx - best.ctx) <= 1e-9 && d < best.d)) best = { a: i, b: i + q.length, ctx, d };
+    if (!best || ctx > best.ctx + 1e-9 || (Math.abs(ctx - best.ctx) <= 1e-9 && d < best.d)) {
+      best = { a: i, b: i + q.length, ctx, d, full: fullP && fullS };
+    }
+    if (fullP && fullS) break;
   }
-  if (best) {
-    const full = (!p || t.slice(Math.max(0, best.a - p.length), best.a) === p) && (!s || t.slice(best.b, best.b + s.length) === s);
-    return { a: best.a, b: best.b, exact: true, how: full ? 'exact' : 'quote' };
-  }
+  if (best) return { a: best.a, b: best.b, exact: true, how: best.full ? 'exact' : 'quote' };
   const f = fuzzyFind(t, q, expected);
   if (f) return { a: f.a, b: f.b, exact: false, how: 'fuzzy', sim: f.sim };
   const blk = locateBlock(idx, an);
   return blk ? { ...blk, exact: false } : null;
-}
-
-/** 前后文的相似程度（0–1）：前文从后往前、后文从前往后有多少个字相同 */
-function ctxScore(t, a, b, p, s) {
-  let k = 0;
-  for (let i = 1; i <= p.length && a - i >= 0 && t[a - i] === p[p.length - i]; i++) k++;
-  let j = 0;
-  for (let i = 0; i < s.length && b + i < t.length && t[b + i] === s[i]; i++) j++;
-  return ((p.length ? k / p.length : 0) + (s.length ? j / s.length : 0)) / 4;
 }
 
 /** 按块定位：块指纹 → 块开头的文字（模糊）→ 所属标题 */
@@ -426,13 +432,24 @@ function sellers(text, pat, from, to, maxErr, expected) {
 
 // ---------- 修改建议：阅读视图里的文字 → 源码里的位置（F4-04） ----------
 
+/** 从 s[open] === '(' 开始找匹配的 ')'（支持嵌套括号，不跨行）；找不到返回 -1 */
+function closeParen(s, open) {
+  let depth = 0;
+  for (let j = open; j < s.length && s[j] !== '\n'; j++) {
+    if (s[j] === '(') depth++;
+    else if (s[j] === ')' && --depth === 0) return j;
+  }
+  return -1;
+}
+
 /**
- * 去掉 Markdown 行内标记和空白后的“骨架”文字，并记下骨架里每个字在原文里的位置。
- * 去掉的：空白、* _ ` ~ 等强调标记、行首的 # > 列表标记和任务框、链接和图片的 (地址)、HTML 标签、转义用的反斜杠
+ * 去掉 Markdown 行内标记和空白后的“骨架”文字，并记下骨架里每个字在原文里的位置，以及链接地址、HTML 标签等不可见区间。
+ * 去掉的：空白、* _ ` ~ 等强调标记、行首的 # > 列表标记和任务框、图片和链接的 (地址)、HTML 标签、转义用的反斜杠
  */
 export function skeleton(s, withMap = true) {
   const out = [];
   const map = withMap ? [] : null;
+  const hidden = withMap ? [] : null;
   const push = (ch, i) => { out.push(ch); if (map) map.push(i); };
   let lineStart = true;
   for (let i = 0; i < s.length; i++) {
@@ -442,49 +459,59 @@ export function skeleton(s, withMap = true) {
       // 行首的块标记：缩进、引用、标题、列表、任务框、表格竖线
       const m = /^[ \t]*(?:>[ \t]?)*(?:#{1,6}[ \t]+|[-+*][ \t]+(?:\[[ xX]\][ \t]+)?|\d{1,9}[.)][ \t]+(?:\[[ xX]\][ \t]+)?)?/.exec(s.slice(i, i + 64));
       lineStart = false;
-      if (m && m[0].length) { i += m[0].length - 1; continue; }
+      if (m && m[0].length) { if (hidden) hidden.push([i, i + m[0].length]); i += m[0].length - 1; continue; }
     }
     if (/\s/.test(ch) || '*_`~|'.includes(ch)) continue;
     if (ch === '\\' && i + 1 < s.length && /[!-/:-@[-`{-~]/.test(s[i + 1])) { push(s[i + 1], i + 1); i++; continue; }
     if (ch === '<') {
       const t = /^<\/?[A-Za-z][^<>]{0,200}>/.exec(s.slice(i, i + 220));
-      if (t) { i += t[0].length - 1; continue; }
+      if (t) { if (hidden) hidden.push([i, i + t[0].length]); i += t[0].length - 1; continue; }
+    }
+    if (ch === '!' && s[i + 1] === '[') {
+      // 图片在阅读视图里没有正文文字节点
+      const rb = s.indexOf(']', i + 2);
+      if (rb >= 0 && !s.slice(i + 2, rb).includes('\n') && s[rb + 1] === '(') {
+        const cp = closeParen(s, rb + 1);
+        if (cp >= 0) { if (hidden) hidden.push([i, cp + 1]); i = cp; continue; }
+      }
+      continue;
     }
     if (ch === ']' && s[i + 1] === '(') {
-      // 链接、图片的地址不显示在阅读视图里
-      let depth = 0, j = i + 1;
-      for (; j < s.length && s[j] !== '\n'; j++) {
-        if (s[j] === '(') depth++;
-        else if (s[j] === ')' && --depth === 0) break;
-      }
-      if (j < s.length && s[j] === ')') { i = j; continue; }
+      // 链接的地址不显示在阅读视图里
+      const j = closeParen(s, i + 1);
+      if (j >= 0) { if (hidden) hidden.push([i + 1, j + 1]); i = j; continue; }
     }
-    if (ch === '[' || ch === ']' || (ch === '!' && s[i + 1] === '[')) continue;
+    if (ch === '[' || ch === ']') continue;
     push(ch, i);
   }
-  return { text: out.join(''), map };
+  return { text: out.join(''), map, hidden };
 }
 
-/** 一段源码里的 Markdown 标记是否成对（强调、行内代码、删除线、方括号）：替换整段时不能把标记切开 */
-function balanced(s) {
+/** 返回一段源码中未成对的 Markdown 标记集合（强调、行内代码、删除线、方括号）；空集合表示成对平衡 */
+function unbal(s) {
   const strip = s.replace(/\\[*_`~[\]]/g, '');
-  const runs = {
-    '*': strip.match(/\*+/g), '`': strip.match(/`+/g), '~': strip.match(/~+/g),
-    // 词中间的下划线（file_name）不是强调标记
-    '_': strip.match(/(?<![A-Za-z0-9])_+|_+(?![A-Za-z0-9])/g),
-  };
-  for (const r of Object.values(runs)) {
-    if (!r) continue;
+  const bad = new Set();
+  const check = (ch, r) => {
+    if (!r) return;
     const total = r.reduce((n, x) => n + x.length, 0);
-    if (r.length % 2 || total % 2) return false;
-  }
-  return (strip.match(/\[/g) || []).length === (strip.match(/\]/g) || []).length;
+    if (r.length % 2 || total % 2) bad.add(ch);
+  };
+  check('*', strip.match(/\*+/g));
+  check('`', strip.match(/`+/g));
+  check('~', strip.match(/~+/g));
+  // 词中间的下划线（file_name）不是强调标记
+  check('_', strip.match(/(?<![A-Za-z0-9])_+|_+(?![A-Za-z0-9])/g));
+  const lb = (strip.match(/\[/g) || []).length;
+  const rb = (strip.match(/\]/g) || []).length;
+  if (lb > rb) bad.add(']');
+  if (rb > lb) bad.add('[');
+  return bad;
 }
 
 /**
  * 在源码的 [fromLine, toLine) 行里找阅读视图里的一段文字 quote，返回要替换的源码范围 { from, to }，
  * 找不到或者不安全（有多处、切开了格式标记）时返回 { error }。
- * 先找完全相同的文字；找不到再按“骨架”（去掉标记和空白）匹配，并扩到把成对的标记包进来
+ * 先按“骨架”（去掉标记和不可见语法）定位可见文字，再尽量取原串，最后按实际失衡的标记定向外扩
  */
 export function sourceSpan(src, fromLine, toLine, quote) {
   const starts = [0];
@@ -492,33 +519,48 @@ export function sourceSpan(src, fromLine, toLine, quote) {
   const a = starts[Math.max(0, Math.min(fromLine, starts.length - 1))];
   const b = toLine < starts.length ? starts[toLine] : src.length;
   const seg = src.slice(a, b);
-  const i = seg.indexOf(quote);
-  if (i >= 0) {
-    if (seg.indexOf(quote, i + 1) >= 0) return { error: '原文在这里出现了不止一处，无法确定改哪一处' };
-    return { from: a + i, to: a + i + quote.length };
-  }
   const sk = skeleton(seg);
+  const inHidden = (x, y) => sk.hidden.some(([hs, he]) => x < he && y > hs);
   const q = skeleton(quote, false).text;
-  if (!q) return { error: '找不到原文' };
+  if (!q) {
+    let hit = -1;
+    for (let i = seg.indexOf(quote); i >= 0; i = seg.indexOf(quote, i + 1)) {
+      if (inHidden(i, i + quote.length)) continue;
+      if (hit >= 0) return { error: '原文在这里出现了不止一处，无法确定改哪一处' };
+      hit = i;
+    }
+    return hit >= 0 ? { from: a + hit, to: a + hit + quote.length } : { error: '找不到原文' };
+  }
   const k = sk.text.indexOf(q);
   if (k < 0) return { error: '源码里找不到这段文字（可能已经被修改）' };
   if (sk.text.indexOf(q, k + 1) >= 0) return { error: '原文在这里出现了不止一处，无法确定改哪一处' };
   let from = sk.map[k], to = sk.map[k + q.length - 1] + 1;
-  // 把紧挨着的成对标记包进来（**粗体**、`代码`、[链接](地址)）
-  for (let n = 0; n < 12 && !balanced(seg.slice(from, to)); n++) {
+  if (!unbal(quote).size) {
+    for (let i = seg.indexOf(quote, Math.max(0, from - quote.length)); i >= 0 && i <= from; i = seg.indexOf(quote, i + 1)) {
+      const end = i + quote.length;
+      if (end >= to && !inHidden(i, end) && skeleton(seg.slice(i, end), false).text === q) {
+        return { from: a + i, to: a + end };
+      }
+    }
+  }
+  // 只补实际失衡的标记，不吞掉未失衡的 ](地址)
+  for (let n = 0; n < 12; n++) {
+    let bad = unbal(seg.slice(from, to));
+    if (!bad.size) break;
     let grew = false;
     const after = seg[to];
-    if (after && '*_`~'.includes(after)) { to++; grew = true; }
-    else if (after === ']' && seg[to + 1] === '(') {
-      const e = seg.indexOf(')', to);
+    if (after && '*_`~'.includes(after) && bad.has(after)) { to++; grew = true; }
+    else if (after === ']' && seg[to + 1] === '(' && bad.has(']')) {
+      const e = closeParen(seg, to + 1);
       if (e >= 0) { to = e + 1; grew = true; }
     }
-    if (balanced(seg.slice(from, to))) break;
+    bad = unbal(seg.slice(from, to));
+    if (!bad.size) break;
     const before = seg[from - 1];
-    if (before && '*_`~['.includes(before)) { from--; grew = true; }
+    if (before && '*_`~['.includes(before) && bad.has(before)) { from--; grew = true; }
     if (!grew) break;
   }
-  if (!balanced(seg.slice(from, to))) return { error: '这段文字跨越了格式标记（粗体、链接等），无法自动替换' };
+  if (unbal(seg.slice(from, to)).size) return { error: '这段文字跨越了格式标记（粗体、链接等），无法自动替换' };
   // 核对：替换范围去掉标记后必须正好是这段文字
   if (skeleton(seg.slice(from, to), false).text !== q) return { error: '无法确定源码里对应的范围' };
   return { from: a + from, to: a + to };

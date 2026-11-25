@@ -366,7 +366,7 @@ async function redecode(v, name) {
       buttons: [{ id: 'go', label: '丢弃修改并重新打开', danger: true }, { id: 'cancel', label: '取消', primary: true }], cancel: 'cancel',
     });
     if (r !== 'go') return;
-    v.discard();
+    await v.discard();
   }
   v.reload(name);
 }

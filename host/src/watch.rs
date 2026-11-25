@@ -11,9 +11,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const QUIET: Duration = Duration::from_millis(150);
+
+/// 只有 `.postil` 目录本身或其中的 `*.comments.json` 才可能影响批注监视，其他路径在回调层直接丢弃
+fn maybe_comment_path(p: &Path) -> bool {
+    p.file_name().is_some_and(|n| n == comments::DIR) || comments::doc_of_sidecar(p).is_some()
+}
 
 pub struct Watch {
     inner: Mutex<Inner>,
@@ -35,7 +40,9 @@ impl Watch {
         let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| match res {
             Ok(ev) => {
                 for p in ev.paths {
-                    let _ = tx.send(p);
+                    if maybe_comment_path(&p) {
+                        let _ = tx.send(p);
+                    }
                 }
             }
             Err(e) => crate::log_err!("文件监视出错：{e}"),
@@ -52,19 +59,45 @@ impl Watch {
         std::thread::Builder::new()
             .name("postil-watch".into())
             .spawn(move || {
-                while let Ok(first) = rx.recv() {
-                    let mut batch = vec![first];
-                    loop {
-                        match rx.recv_timeout(QUIET) {
-                            Ok(p) => batch.push(p),
-                            Err(RecvTimeoutError::Timeout) => break,
-                            Err(RecvTimeoutError::Disconnected) => return,
+                let mut pending: Vec<String> = Vec::new();
+                let mut deadline: Option<Instant> = None;
+                loop {
+                    let p = match deadline {
+                        None => match rx.recv() {
+                            Ok(p) => p,
+                            Err(_) => return,
+                        },
+                        Some(dl) => {
+                            let now = Instant::now();
+                            if now >= dl {
+                                deadline = None;
+                                if !pending.is_empty() {
+                                    emit(std::mem::take(&mut pending));
+                                }
+                                continue;
+                            }
+                            match rx.recv_timeout(dl - now) {
+                                Ok(p) => p,
+                                Err(RecvTimeoutError::Timeout) => {
+                                    deadline = None;
+                                    if !pending.is_empty() {
+                                        emit(std::mem::take(&mut pending));
+                                    }
+                                    continue;
+                                }
+                                Err(RecvTimeoutError::Disconnected) => return,
+                            }
                         }
-                    }
+                    };
                     let Some(w) = weak.upgrade() else { return };
-                    let docs = w.changed(&batch);
+                    let docs = w.changed(std::slice::from_ref(&p));
                     if !docs.is_empty() {
-                        emit(docs);
+                        for d in docs {
+                            if !pending.iter().any(|x| path_key(x) == path_key(&d)) {
+                                pending.push(d);
+                            }
+                        }
+                        deadline = Some(Instant::now() + QUIET);
                     }
                 }
             })
@@ -197,6 +230,51 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(600)).is_err());
         w.set_docs(Vec::<String>::new());
         assert_eq!(w.watched(), 0);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn notifies_despite_continuous_dir_noise() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let d = std::env::temp_dir().join(format!("postil-watch-noise-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let side = d.join(comments::DIR);
+        fs::create_dir_all(&side).unwrap();
+        let doc = d.join("报告.md");
+        fs::write(&doc, "x").unwrap();
+        fs::write(side.join("报告.md.comments.json"), "{\"version\":1,\"comments\":[]}").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let w = Watch::start(move |paths| {
+            let _ = tx.send(paths);
+        });
+        w.set_docs([doc.to_string_lossy().to_string()]);
+        std::thread::sleep(Duration::from_millis(200));
+        while rx.try_recv().is_ok() {}
+        // 持续在同目录生成小文件、并在 .postil 里写未打开文档的批注
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let d2 = d.clone();
+        let side2 = side.clone();
+        let noise = std::thread::spawn(move || {
+            let mut n = 0u32;
+            while !stop2.load(Ordering::Relaxed) {
+                let p = d2.join(format!("noise-{}.tmp", n % 8));
+                let _ = fs::write(&p, format!("{n}"));
+                let _ = fs::write(side2.join("未打开.md.comments.json"), format!("{{\"n\":{n}}}"));
+                n += 1;
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        let t0 = Instant::now();
+        crate::util::write_atomic(&side.join("报告.md.comments.json"), b"{\"version\":1,\"comments\":[{\"id\":\"c_1\"}]}").unwrap();
+        let got = rx.recv_timeout(Duration::from_millis(1200)).expect("目录持续活动期间也应及时收到批注更新");
+        assert_eq!(got, vec![doc.to_string_lossy().to_string()]);
+        assert!(t0.elapsed() < Duration::from_secs(1), "通知耗时过长：{:?}", t0.elapsed());
+        assert!(rx.recv_timeout(Duration::from_millis(350)).is_err(), "原子写应合并为一次通知");
+        stop.store(true, Ordering::Relaxed);
+        let _ = noise.join();
+        w.set_docs(Vec::<String>::new());
         let _ = fs::remove_dir_all(&d);
     }
 }

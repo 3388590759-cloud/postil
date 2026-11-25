@@ -75,6 +75,9 @@ pub struct Snapshot {
     /// 操作的批注已经不在（被别人删了）
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<String>,
+    /// 本次在锁内实际删除的批注（删除前的磁盘最新版本，供前端撤销）
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deleted: Vec<Value>,
 }
 
 /// 操作：按批注 ID 作用在磁盘上最新的版本上
@@ -89,7 +92,12 @@ pub enum Op {
     Patch { id: String, set: Map<String, Value>, at: String },
     /// 修改线程里一条消息的正文
     Edit { id: String, mid: String, body: String, at: String },
-    Delete { id: String },
+    Delete {
+        id: String,
+        /// 可选：只在锁内当前状态匹配时才删除（例如 "resolved"）
+        #[serde(default, rename = "ifStatus")]
+        if_status: Option<String>,
+    },
 }
 
 struct Disk {
@@ -120,6 +128,9 @@ fn read_disk(path: &Path) -> Result<Option<Disk>, String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_msg(&e)),
     };
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(format!("批注文件太大（超过 {} MB）", MAX_BYTES / 1024 / 1024));
+    }
     let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
     let v: Value = serde_json::from_slice(body).map_err(|e| format!("批注文件格式有误（第 {} 行）：{e}", e.line()))?;
     let Value::Object(mut top) = v else { return Err("批注文件格式有误：顶层不是对象".into()) };
@@ -136,16 +147,28 @@ fn read_disk(path: &Path) -> Result<Option<Disk>, String> {
     Ok(Some(Disk { top, comments, bytes, readonly: version > FORMAT_VERSION }))
 }
 
+fn ensure_dir(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        if !dir.parent().is_some_and(Path::is_dir) {
+            return Err("文档所在的文件夹不存在".into());
+        }
+        fs::create_dir_all(dir).map_err(|e| format!("无法创建批注文件夹：{}", io_msg(&e)))?;
+        hide(dir);
+    }
+    Ok(())
+}
+
 /// 读取文档的批注
 pub fn load(doc: &Path) -> Result<Snapshot, String> {
     let path = sidecar_path(doc).ok_or("无效的文件路径")?;
     Ok(match read_disk(&path)? {
-        None => Snapshot { comments: vec![], hash: NO_FILE.into(), readonly: false, missing: vec![] },
+        None => Snapshot { comments: vec![], hash: NO_FILE.into(), readonly: false, missing: vec![], deleted: vec![] },
         Some(d) => Snapshot {
             hash: crate::docs::hash_bytes(&d.bytes),
             comments: d.comments.into_iter().map(|c| Value::Object(normalize(c))).collect(),
             readonly: d.readonly,
             missing: vec![],
+            deleted: vec![],
         },
     })
 }
@@ -154,13 +177,7 @@ pub fn load(doc: &Path) -> Result<Snapshot, String> {
 pub fn apply(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
     let path = sidecar_path(doc).ok_or("无效的文件路径")?;
     let dir = sidecar_dir(doc);
-    if !dir.is_dir() {
-        if !dir.parent().is_some_and(Path::is_dir) {
-            return Err("文档所在的文件夹不存在".into());
-        }
-        fs::create_dir_all(&dir).map_err(|e| format!("无法创建批注文件夹：{}", io_msg(&e)))?;
-        hide(&dir);
-    }
+    ensure_dir(&dir)?;
     let _lock = DirLock::acquire(&dir)?;
     let disk = read_disk(&path)?;
     if disk.as_ref().is_some_and(|d| d.readonly) {
@@ -171,8 +188,9 @@ pub fn apply(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
         None => (Map::new(), Vec::new(), None),
     };
     let mut missing = Vec::new();
+    let mut deleted = Vec::new();
     for op in ops {
-        apply_op(&mut list, op, &mut missing)?;
+        apply_op(&mut list, op, &mut missing, &mut deleted)?;
     }
     let list: Vec<Map<String, Value>> = list.into_iter().map(normalize).collect();
     if list.is_empty() {
@@ -183,7 +201,7 @@ pub fn apply(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
                 Err(e) => return Err(format!("删除批注文件失败：{}", io_msg(&e))),
             }
         }
-        return Ok(Snapshot { comments: vec![], hash: NO_FILE.into(), readonly: false, missing });
+        return Ok(Snapshot { comments: vec![], hash: NO_FILE.into(), readonly: false, missing, deleted });
     }
     top.insert("schema".into(), json!(SCHEMA));
     top.insert("version".into(), json!(FORMAT_VERSION));
@@ -192,6 +210,9 @@ pub fn apply(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
     let top = reorder(top, TOP_ORDER);
     let mut bytes = serde_json::to_vec_pretty(&Value::Object(top)).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(format!("批注文件太大（超过 {} MB），无法写入", MAX_BYTES / 1024 / 1024));
+    }
     // 没有实际变化（例如重复的回复）就不写，不惊动其他监视这个文件的程序
     if old.as_deref() != Some(bytes.as_slice()) {
         write_atomic(&path, &bytes).map_err(|e| format!("写批注文件失败：{}", io_msg(&e)))?;
@@ -201,10 +222,64 @@ pub fn apply(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
         comments: list.into_iter().map(Value::Object).collect(),
         readonly: false,
         missing,
+        deleted,
     })
 }
 
-fn apply_op(list: &mut Vec<Map<String, Value>>, op: &Op, missing: &mut Vec<String>) -> Result<(), String> {
+/// 复制文档的批注到另一个文档（另存为用）：
+/// - 在目标目录锁内复查目标是否已有批注，已有则原样保留不混入
+/// - 保留源文件的 version、schema 和全部顶层/批注扩展字段，只把 file 更新为目标文件名
+/// - 写盘前检查不超过 MAX_BYTES
+pub fn copy(from: &Path, to: &Path) -> Result<usize, String> {
+    if crate::util::path_key(&from.to_string_lossy()) == crate::util::path_key(&to.to_string_lossy()) {
+        return Ok(0);
+    }
+    let src_path = sidecar_path(from).ok_or("无效的文件路径")?;
+    let Some(src) = read_disk(&src_path)? else { return Ok(0) };
+    let count = src.comments.len();
+    if count == 0 {
+        return Ok(0);
+    }
+    let dst_path = sidecar_path(to).ok_or("无效的文件路径")?;
+    let dst_dir = sidecar_dir(to);
+    ensure_dir(&dst_dir)?;
+    let _lock = DirLock::acquire(&dst_dir)?;
+    if let Some(dst) = read_disk(&dst_path)? {
+        if !dst.comments.is_empty() || dst.readonly {
+            return Ok(0);
+        }
+    }
+    let to_name = to.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let bytes = if src.readonly {
+        // 未来版本：原样保留 version / schema / 顶层扩展字段与原始 comments，只改 file
+        let body = src.bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&src.bytes);
+        let Value::Object(mut raw) = serde_json::from_slice(body).map_err(|e| e.to_string())? else {
+            return Err("批注文件格式有误：顶层不是对象".into());
+        };
+        raw.insert("file".into(), json!(to_name));
+        let mut b = serde_json::to_vec_pretty(&Value::Object(raw)).map_err(|e| e.to_string())?;
+        b.push(b'\n');
+        b
+    } else {
+        let mut top = src.top;
+        top.insert("schema".into(), json!(SCHEMA));
+        top.insert("version".into(), json!(FORMAT_VERSION));
+        top.insert("file".into(), json!(to_name));
+        let list: Vec<Value> = src.comments.into_iter().map(|c| Value::Object(normalize(c))).collect();
+        top.insert("comments".into(), Value::Array(list));
+        let top = reorder(top, TOP_ORDER);
+        let mut b = serde_json::to_vec_pretty(&Value::Object(top)).map_err(|e| e.to_string())?;
+        b.push(b'\n');
+        b
+    };
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(format!("批注文件太大（超过 {} MB），无法写入", MAX_BYTES / 1024 / 1024));
+    }
+    write_atomic(&dst_path, &bytes).map_err(|e| format!("写批注文件失败：{}", io_msg(&e)))?;
+    Ok(count)
+}
+
+fn apply_op(list: &mut Vec<Map<String, Value>>, op: &Op, missing: &mut Vec<String>, deleted: &mut Vec<Value>) -> Result<(), String> {
     match op {
         Op::Upsert { comment } => {
             let c = check_comment(comment.clone())?;
@@ -262,7 +337,17 @@ fn apply_op(list: &mut Vec<Map<String, Value>>, op: &Op, missing: &mut Vec<Strin
             }
             bump(c, at);
         }
-        Op::Delete { id } => list.retain(|x| id_of(x) != id),
+        Op::Delete { id, if_status } => {
+            if let Some(st) = if_status {
+                check_field("status", &json!(st))?;
+            }
+            if let Some(i) = list.iter().position(|x| id_of(x) == id) {
+                let ok = if_status.as_deref().is_none_or(|st| list[i].get("status").and_then(Value::as_str) == Some(st));
+                if ok {
+                    deleted.push(Value::Object(normalize(list.remove(i))));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -288,23 +373,36 @@ fn bump(c: &mut Map<String, Value>, at: &str) {
     }
 }
 
-/// 两份同 ID 的批注合并时，other 里有、keep 里没有的回复补进来，按时间排序
+fn msg_edited(m: &Value) -> Option<i64> {
+    m.get("editedAt").and_then(Value::as_str).and_then(parse_time)
+}
+
+/// 两份同 ID 的批注合并时：同 ID 消息取 editedAt 更新的，缺失的消息补进来并按时间排序
 fn merge_threads(keep: &mut Map<String, Value>, other: &Map<String, Value>) {
-    let extra: Vec<Value> = {
-        let mine = keep.get("thread").and_then(Value::as_array).cloned().unwrap_or_default();
-        other
-            .get("thread")
-            .and_then(Value::as_array)
-            .map(|t| t.iter().filter(|m| !mine.iter().any(|x| x.get("id") == m.get("id"))).cloned().collect())
-            .unwrap_or_default()
-    };
-    if extra.is_empty() {
-        return;
+    let Some(other_t) = other.get("thread").and_then(Value::as_array) else { return };
+    let mut added = false;
+    let mut edited_ats: Vec<String> = Vec::new();
+    {
+        let thread = thread_mut(keep);
+        for m in other_t {
+            if let Some(mine) = thread.iter_mut().find(|x| x.get("id") == m.get("id")) {
+                if msg_edited(m) > msg_edited(mine) {
+                    *mine = m.clone();
+                    if let Some(t) = m.get("editedAt").and_then(Value::as_str) {
+                        edited_ats.push(t.to_string());
+                    }
+                }
+            } else {
+                thread.push(m.clone());
+                added = true;
+            }
+        }
+        if added && thread.iter().all(|m| m.get("at").and_then(Value::as_str).and_then(parse_time).is_some()) {
+            thread.sort_by_key(|m| m.get("at").and_then(Value::as_str).and_then(parse_time));
+        }
     }
-    let thread = thread_mut(keep);
-    thread.extend(extra);
-    if thread.iter().all(|m| m.get("at").and_then(Value::as_str).and_then(parse_time).is_some()) {
-        thread.sort_by_key(|m| m.get("at").and_then(Value::as_str).and_then(parse_time));
+    for t in edited_ats {
+        bump(keep, &t);
     }
 }
 
@@ -594,8 +692,8 @@ mod tests {
         let bad: Map<String, Value> = serde_json::from_value(json!({ "status": "done" })).unwrap();
         assert!(apply(&doc, &[Op::Patch { id: "c_1".into(), set: bad, at: "2026-11-20T11:00:00+08:00".into() }]).is_err());
         // 删完最后一条：批注文件删掉
-        let s = apply(&doc, &[Op::Delete { id: "c_1".into() }]).unwrap();
-        assert!(s.comments.is_empty() && s.hash == NO_FILE);
+        let s = apply(&doc, &[Op::Delete { id: "c_1".into(), if_status: None }]).unwrap();
+        assert!(s.comments.is_empty() && s.hash == NO_FILE && s.deleted.len() == 1);
         assert!(!file.exists());
         assert!(d.join(DIR).join(LOCK_NAME).exists());
         let _ = fs::remove_dir_all(&d);
@@ -648,7 +746,7 @@ mod tests {
         fs::write(&file, "\u{feff}{\"version\":2,\"comments\":[],\"extra\":1}").unwrap();
         let s = load(&doc).unwrap();
         assert!(s.readonly);
-        assert!(apply(&doc, &[Op::Delete { id: "x".into() }]).is_err());
+        assert!(apply(&doc, &[Op::Delete { id: "x".into(), if_status: None }]).is_err());
         fs::write(&file, r#"{"version":1,"owner":"林工","comments":[]}"#).unwrap();
         apply(&doc, &[Op::Upsert { comment: comment("c_1", "x", "2026-11-20T10:30:00+08:00") }]).unwrap();
         let v: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
@@ -692,7 +790,171 @@ mod tests {
         apply(&doc, &[Op::Upsert { comment: comment("c_1", "x", "2026-11-20T10:30:00+08:00") }]).unwrap();
         assert!(fs::metadata(d.join(DIR)).unwrap().file_attributes() & 0x2 != 0);
         // 文档所在的文件夹不存在
-        assert!(apply(&d.join("没有").join("b.md"), &[Op::Delete { id: "x".into() }]).is_err());
+        assert!(apply(&d.join("没有").join("b.md"), &[Op::Delete { id: "x".into(), if_status: None }]).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn delete_if_status_checks_under_lock_and_returns_latest() {
+        let d = tmp("del-if-status");
+        let doc = d.join("a.md");
+        let mut c1 = comment("c_1", "第一条", "2026-11-20T10:00:00+08:00");
+        c1["status"] = json!("resolved");
+        let mut c2 = comment("c_2", "第二条", "2026-11-20T10:01:00+08:00");
+        c2["status"] = json!("resolved");
+        apply(&doc, &[Op::Upsert { comment: c1 }, Op::Upsert { comment: c2 }]).unwrap();
+        // 另一写入方持锁期间把 c_1 重新打开并加回复，同时给仍为 resolved 的 c_2 加回复
+        let lock = DirLock::acquire(&sidecar_dir(&doc)).unwrap();
+        let doc2 = doc.clone();
+        let t = std::thread::spawn(move || {
+            apply(
+                &doc2,
+                &[
+                    Op::Delete { id: "c_1".into(), if_status: Some("resolved".into()) },
+                    Op::Delete { id: "c_2".into(), if_status: Some("resolved".into()) },
+                ],
+            )
+            .unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        let file = sidecar_path(&doc).unwrap();
+        let mut v: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let arr = v["comments"].as_array_mut().unwrap();
+        arr[0]["status"] = json!("open");
+        arr[0]["thread"].as_array_mut().unwrap().push(json!({
+            "id": "m_r1", "author": { "name": "同事", "kind": "human" }, "at": "2026-11-20T10:05:00+08:00", "body": "重新打开了"
+        }));
+        arr[1]["thread"].as_array_mut().unwrap().push(json!({
+            "id": "m_r2", "author": { "name": "同事", "kind": "human" }, "at": "2026-11-20T10:06:00+08:00", "body": "已解决的新回复"
+        }));
+        write_atomic(&file, &serde_json::to_vec(&v).unwrap()).unwrap();
+        drop(lock);
+        let s = t.join().unwrap();
+        // c_1 保留（已重新打开且含新回复）；c_2 被删，且 deleted 里是带新回复的最新版本
+        assert_eq!(s.comments.len(), 1);
+        assert_eq!(s.comments[0]["id"], json!("c_1"));
+        assert_eq!(s.comments[0]["status"], json!("open"));
+        assert_eq!(s.comments[0]["thread"].as_array().unwrap().len(), 2);
+        assert_eq!(s.deleted.len(), 1);
+        assert_eq!(s.deleted[0]["id"], json!("c_2"));
+        assert_eq!(s.deleted[0]["thread"][1]["body"], json!("已解决的新回复"));
+        // 无效的 ifStatus 报错
+        assert!(apply(&doc, &[Op::Delete { id: "c_1".into(), if_status: Some("done".into()) }]).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn merge_threads_keeps_newer_edited_message_both_orders() {
+        // A 编辑原消息并记录 editedAt；B 在旧副本上追加更新的回复（B.updatedAt > A.updatedAt）
+        let mut a = comment("c_1", "编辑后的正文", "2026-11-20T10:00:00+08:00");
+        a["thread"][0]["editedAt"] = json!("2026-11-20T10:05:00+08:00");
+        a["updatedAt"] = json!("2026-11-20T10:05:00+08:00");
+
+        let mut b = comment("c_1", "原始正文", "2026-11-20T10:00:00+08:00");
+        b["thread"].as_array_mut().unwrap().push(json!({
+            "id": "m_reply", "author": { "name": "同事", "kind": "human" }, "at": "2026-11-20T10:10:00+08:00", "body": "B 的回复"
+        }));
+        b["updatedAt"] = json!("2026-11-20T10:10:00+08:00");
+
+        for (tag, first, second) in [("ab", a.clone(), b.clone()), ("ba", b, a)] {
+            let d = tmp(&format!("merge-edit-{tag}"));
+            let doc = d.join("a.md");
+            apply(&doc, &[Op::Upsert { comment: first }]).unwrap();
+            let s = apply(&doc, &[Op::Upsert { comment: second }]).unwrap();
+            let t = s.comments[0]["thread"].as_array().unwrap();
+            assert_eq!(t.len(), 2, "{tag}");
+            assert_eq!(t[0]["body"], json!("编辑后的正文"), "{tag}");
+            assert_eq!(t[0]["editedAt"], json!("2026-11-20T10:05:00+08:00"), "{tag}");
+            assert_eq!(t[1]["body"], json!("B 的回复"), "{tag}");
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn enforces_max_bytes_on_write() {
+        let d = tmp("max-bytes");
+        let doc = d.join("a.md");
+        // 先算一次短正文的基础长度，再精确构造序列化后恰好 MAX_BYTES 的批注
+        let base = apply(&doc, &[Op::Upsert { comment: comment("c_1", "", "2026-11-20T10:00:00+08:00") }]).unwrap();
+        let file = sidecar_path(&doc).unwrap();
+        let base_len = fs::metadata(&file).unwrap().len() as usize;
+        let fill = MAX_BYTES as usize - base_len;
+        let exact_body = "x".repeat(fill);
+        let s = apply(&doc, &[Op::Edit { id: "c_1".into(), mid: "m_c_1".into(), body: exact_body.clone(), at: "2026-11-20T10:01:00+08:00".into() }]);
+        // Edit 会额外加一行 editedAt，所以改为 Upsert 精确命中 MAX_BYTES
+        assert!(s.is_err(), "加 editedAt 应超出 MAX_BYTES");
+        assert_eq!(load(&doc).unwrap().hash, base.hash, "写失败必须保留原文件");
+        // 恰好等于 MAX_BYTES：Upsert 成功且能正常读回
+        let s = apply(&doc, &[Op::Upsert { comment: comment("c_1", &exact_body, "2026-11-20T10:00:00+08:00") }]).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().len(), MAX_BYTES);
+        assert_eq!(load(&doc).unwrap().hash, s.hash);
+        // 再追加一条短回复：越过 MAX_BYTES，拒绝写入且原文件分毫不差
+        let err = apply(&doc, &[reply("c_1", "多一点点", "2026-11-20T10:02:00+08:00", "同事")]).unwrap_err();
+        assert!(err.contains("批注文件太大"), "{err}");
+        assert_eq!(fs::metadata(&file).unwrap().len(), MAX_BYTES);
+        assert_eq!(load(&doc).unwrap().hash, s.hash);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn copy_respects_concurrent_target_under_lock() {
+        let d = tmp("copy-lock");
+        let src = d.join("src.md");
+        let dst = d.join("dst.md");
+        apply(&src, &[Op::Upsert { comment: comment("c_src", "源批注", "2026-11-20T10:00:00+08:00") }]).unwrap();
+        // 另一写入方持有目标目录锁，并在放锁前写入目标批注
+        let lock = DirLock::acquire(&sidecar_dir(&dst)).unwrap();
+        let (s2, d2) = (src.clone(), dst.clone());
+        let t = std::thread::spawn(move || copy(&s2, &d2).unwrap());
+        std::thread::sleep(Duration::from_millis(120));
+        let dst_side = sidecar_path(&dst).unwrap();
+        let other = json!({
+            "schema": SCHEMA, "version": 1, "file": "dst.md",
+            "comments": [comment("c_dst", "并发创建的目标批注", "2026-11-20T10:05:00+08:00")],
+        });
+        write_atomic(&dst_side, &serde_json::to_vec_pretty(&other).unwrap()).unwrap();
+        drop(lock);
+        assert_eq!(t.join().unwrap(), 0, "目标已有并发创建的批注时应返回 0");
+        let loaded = load(&dst).unwrap();
+        let ids: Vec<&str> = loaded.comments.iter().map(|c| c["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["c_dst"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn copy_preserves_future_version_and_top_extensions() {
+        let d = tmp("copy-v2");
+        let src = d.join("orig.md");
+        let dst = d.join("saveas.md");
+        let src_side = sidecar_path(&src).unwrap();
+        fs::create_dir_all(src_side.parent().unwrap()).unwrap();
+        let v2 = json!({
+            "schema": "https://postil.dev/schema/comments-v2.json",
+            "version": 2,
+            "file": "orig.md",
+            "reviewSession": { "id": "rs_42", "owner": "林工" },
+            "comments": [comment("c_v2", "未来版本批注", "2026-11-20T10:00:00+08:00")],
+        });
+        fs::write(&src_side, serde_json::to_vec_pretty(&v2).unwrap()).unwrap();
+        assert_eq!(copy(&src, &dst).unwrap(), 1);
+        let dst_val: Value = serde_json::from_slice(&fs::read(sidecar_path(&dst).unwrap()).unwrap()).unwrap();
+        assert_eq!(dst_val["version"], json!(2));
+        assert_eq!(dst_val["schema"], json!("https://postil.dev/schema/comments-v2.json"));
+        assert_eq!(dst_val["file"], json!("saveas.md"));
+        assert_eq!(dst_val["reviewSession"], json!({ "id": "rs_42", "owner": "林工" }));
+        assert!(load(&dst).unwrap().readonly, "复制后的 v2 目标应保持只读");
+        // v1 自定义顶层扩展字段也应保留
+        let src1 = d.join("v1.md");
+        let dst1 = d.join("v1-copy.md");
+        let v1 = json!({
+            "version": 1, "file": "v1.md", "owner": "林工",
+            "comments": [comment("c_1", "v1 批注", "2026-11-20T10:00:00+08:00")],
+        });
+        fs::write(sidecar_path(&src1).unwrap(), serde_json::to_vec_pretty(&v1).unwrap()).unwrap();
+        assert_eq!(copy(&src1, &dst1).unwrap(), 1);
+        let dst1_val: Value = serde_json::from_slice(&fs::read(sidecar_path(&dst1).unwrap()).unwrap()).unwrap();
+        assert_eq!(dst1_val["owner"], json!("林工"));
+        assert_eq!(dst1_val["file"], json!("v1-copy.md"));
         let _ = fs::remove_dir_all(&d);
     }
 }

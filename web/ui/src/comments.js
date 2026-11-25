@@ -64,6 +64,8 @@ export class Comments {
     this.loc = new Map();
     this.active = null;
     this.undoStack = [];
+    /** 本轮未保存前已应用的修改建议（id → resolution.at）：放弃保存时据此重开 */
+    this.applied = new Map();
     this.idx = null;
     this.idxSeq = -1;
     this.reqSeq = 0;
@@ -240,36 +242,59 @@ export class Comments {
   patch(id, set) { return this.apply([{ op: 'patch', id, set, at: nowIso() }]); }
 
   /** 解决（可附处理说明）；会话内可以撤销 */
-  async resolve(id, note = '', { undo = true } = {}) {
+  async resolve(id, note = '', { undo = true, at = nowIso() } = {}) {
     const c = this.byId(id);
     if (!c || c.status === 'resolved') return false;
-    const at = nowIso();
     const res = { by: human(), at };
     if (note) res.note = note;
     const s = await this.patch(id, { status: 'resolved', resolution: res });
-    if (!s) return false;
+    if (!s || (s.missing && s.missing.includes(id))) return false;
     if (this.active === id && ui.status === 'open') this.active = null;
-    if (undo) this.pushUndo('解决', () => this.reopen(id), '已解决');
+    if (undo) {
+      this.pushUndo('解决', async () => {
+        const cur = this.byId(id);
+        if (!this.error && !this.readonly && (!cur || cur.status !== 'resolved')) return 'quiet';
+        return this.reopen(id);
+      }, '已解决');
+    }
     return true;
   }
 
   async reopen(id) {
+    if (this.error || this.readonly) return !!(await this.patch(id, { status: 'open', resolution: null }));
     const c = this.byId(id);
     if (!c || c.status !== 'resolved') return false;
-    return !!(await this.patch(id, { status: 'open', resolution: null }));
+    const s = await this.patch(id, { status: 'open', resolution: null });
+    if (s) this.applied.delete(id);
+    return !!s;
   }
 
-  /** 删除（从批注文件里移除）；会话内可以撤销 */
+  /** 放弃未保存的文档修改时，把本轮尚未落盘的“已应用修改建议”重新打开 */
+  async discardApplied() {
+    if (!this.applied.size) return;
+    const ops = [];
+    const at = nowIso();
+    for (const [id, resAt] of this.applied) {
+      const c = this.byId(id);
+      if (c && c.status === 'resolved' && c.resolution && c.resolution.at === resAt) {
+        ops.push({ op: 'patch', id, set: { status: 'open', resolution: null }, at });
+      }
+    }
+    this.applied.clear();
+    if (ops.length) await this.apply(ops, { quiet: true });
+  }
+
+  /** 删除（从批注文件里移除）；会话内可以撤销（用锁内实际删除的最新版本恢复） */
   async remove(id) {
     const c = this.byId(id);
     if (!c) return false;
-    const copy = JSON.parse(JSON.stringify(c));
     const s = await this.apply([{ op: 'delete', id }]);
     if (!s) return false;
     if (this.active === id) this.active = null;
-    this.pushUndo('删除', () => this.restore([copy]), '已删除批注');
+    const removed = s.deleted || [];
+    if (removed.length) this.pushUndo('删除', () => this.restore(removed), '已删除批注');
     this.rail.update();
-    return true;
+    return removed.length > 0;
   }
 
   /** 撤销删除：整条写回（批注文件里有同 id 的更新版本时以新的为准） */
@@ -291,69 +316,103 @@ export class Comments {
     const s = await this.apply(open.map((c) => ({ op: 'patch', id: c.id, set: { status: 'resolved', resolution: { by: human(), at } }, at })));
     if (!s) return 0;
     const ids = open.map((c) => c.id);
-    this.pushUndo('全部解决', () => this.apply(ids.map((id) => ({ op: 'patch', id, set: { status: 'open', resolution: null }, at: nowIso() }))), `已解决 ${ids.length} 条批注`);
+    this.pushUndo('全部解决', async () => !!(await this.apply(ids.map((id) => ({ op: 'patch', id, set: { status: 'open', resolution: null }, at: nowIso() })))), `已解决 ${ids.length} 条批注`);
     return ids.length;
   }
 
-  /** 删除所有已解决的批注 */
+  /** 删除所有已解决的批注：锁内复查状态仍为 resolved 才删，用实际删除的最新版本作为撤销依据 */
   async deleteResolved() {
     const done = this.list.filter((c) => c.status === 'resolved');
     if (!done.length) return 0;
-    const copy = JSON.parse(JSON.stringify(done));
-    const s = await this.apply(done.map((c) => ({ op: 'delete', id: c.id })));
+    const s = await this.apply(done.map((c) => ({ op: 'delete', id: c.id, ifStatus: 'resolved' })));
     if (!s) return 0;
-    this.pushUndo('删除已解决的批注', () => this.restore(copy), `已删除 ${done.length} 条已解决的批注`);
-    return done.length;
+    const removed = s.deleted || [];
+    if (!removed.length) {
+      toast('没有可删除的已解决批注（可能已被重新打开或删除）', { ms: 3000 });
+      return 0;
+    }
+    this.pushUndo('删除已解决的批注', () => this.restore(removed), `已删除 ${removed.length} 条已解决的批注`);
+    return removed.length;
   }
 
   // ---------- 会话内撤销（Ctrl+Z） ----------
-  pushUndo(label, run, msg) {
-    const entry = { label, run };
+  pushUndo(label, run, msg, dispose = null) {
+    const entry = { label, run, dispose, running: false };
     this.undoStack.push(entry);
-    if (this.undoStack.length > 50) this.undoStack.shift();
+    if (this.undoStack.length > 50) {
+      const drop = this.undoStack.shift();
+      if (drop && drop.dispose) drop.dispose();
+    }
     if (msg) toast(msg, { action: { label: '撤销', run: () => this.undo(entry) } });
   }
 
   canUndo() { return this.undoStack.length > 0; }
 
-  /** 撤销最近一次（或指定的）批注操作 */
+  /** 撤销最近一次（或指定的）批注操作；写入失败时保留记录，恢复可写后仍可重试 */
   async undo(entry) {
     const i = entry ? this.undoStack.indexOf(entry) : this.undoStack.length - 1;
     if (i < 0) return false;
-    const [e] = this.undoStack.splice(i, 1);
-    await e.run();
-    toast(`已撤销：${e.label}`, { ms: 1600 });
+    const e = this.undoStack[i];
+    if (e.running) return false;
+    e.running = true;
+    let ok;
+    try { ok = await e.run(); } finally { e.running = false; }
+    if (!ok) return false;
+    const j = this.undoStack.indexOf(e);
+    if (j >= 0) this.undoStack.splice(j, 1);
+    if (ok !== 'quiet') toast(`已撤销：${e.label}`, { ms: 1600 });
     return true;
   }
 
   // ---------- 修改建议（F4-04） ----------
-  /** 应用修改建议：改源码（进入未保存状态，可以撤销），批注标为已解决 */
+  /** 应用修改建议：先提交旁路解决，再改源码（进入未保存状态，可以撤销） */
   async applySuggestion(id) {
     const c = this.byId(id);
     const v = this.v;
-    if (!c || c.kind !== 'suggestion' || !c.suggestion) return false;
+    if (!c || c.kind !== 'suggestion' || !c.suggestion || c.status === 'resolved') return false;
     if (!v.data || v.data.readonly) { toast('这种文件只能查看，不能应用修改建议'); return false; }
+    if (this.error) { toast('批注文件格式有误，为免覆盖它，暂时不能修改批注', { error: true, ms: 5000 }); return false; }
+    if (this.readonly) { toast('批注文件是更新版本的 Postil 写的，这个版本只能查看', { error: true, ms: 5000 }); return false; }
     const r = this.loc.get(id);
     if (!r || r.a == null) { toast('找不到这条建议对应的原文，无法自动应用。可以在源码里手动修改', { error: true, ms: 5000 }); return false; }
     const idx = this.index();
     const quote = idx.text.slice(r.a, r.b);
     const s = idx.lineAt(r.a), e = idx.lineAt(Math.max(r.a, r.b - 1));
     const ed = await v.ensureEditor();
-    if (!ed) return false;
+    if (!ed || v.disposed) return false;
     const from = s ? s.line : 0;
     const to = e ? e.end : from + 1;
     const span = sourceSpan(ed.text(), from, to, quote);
     if (span.error) { toast(`无法自动应用：${span.error}。可以在源码里手动修改`, { error: true, ms: 6000 }); return false; }
-    const insert = c.suggestion.replace ?? '';
+    const insert = String(c.suggestion.replace ?? '').replace(/\r\n?/g, '\n');
     const old = ed.text().slice(span.from, span.to);
-    ed.applyChange(span.from, span.to, insert);
-    const ok = await this.resolve(id, '已应用修改建议', { undo: false });
+    const ver0 = ed.version;
+    const at = nowIso();
+    const ok = await this.resolve(id, '已应用修改建议', { undo: false, at });
+    if (!ok) return false;
+    if (v.disposed || v.editor !== ed || ed.version !== ver0 || ed.text().slice(span.from, span.to) !== old || !ed.applyChange(span.from, span.to, insert)) {
+      if (!v.disposed) await this.reopen(id);
+      toast('正文在应用期间发生了变化，请重试', { error: true, ms: 4000 });
+      return false;
+    }
+    const mark = ed.trackRange(span.from, span.from + insert.length);
+    this.applied.set(id, at);
     this.pushUndo('应用修改建议', async () => {
-      // 应用之后又改过这里就不动文字，只重新打开批注
-      if (v.editor && v.editor.text().slice(span.from, span.from + insert.length) === insert) v.editor.applyChange(span.from, span.from + insert.length, old);
-      else toast('原文在应用之后又改过，文字没有恢复', { ms: 4000 });
-      if (ok) await this.reopen(id);
-    }, '已应用修改建议（文档未保存）');
+      const cur = this.byId(id);
+      if (this.error || this.readonly || (cur && cur.status === 'resolved')) {
+        if (!(await this.reopen(id))) return false;
+      } else {
+        this.applied.delete(id);
+      }
+      if (v.editor === ed && !mark.touched && mark.to - mark.from === insert.length && ed.text().slice(mark.from, mark.to) === insert) {
+        ed.applyChange(mark.from, mark.to, old);
+        mark.release();
+        return true;
+      }
+      mark.release();
+      toast('原文在应用之后又改过，文字没有恢复', { ms: 4000 });
+      return 'quiet';
+    }, '已应用修改建议（文档未保存）', () => mark.release());
     return true;
   }
 
@@ -469,17 +528,33 @@ export class Comments {
     return best;
   }
 
-  /** 另存为之后：批注复制到新文件（新文件已经有批注时不动），之后跟着新文件 */
+  /** 另存为之后：批注复制到新文件（新文件已经有批注时不动），原文件上未落盘的已应用建议恢复待处理，之后跟着新文件 */
   async renamed(from) {
+    const applied = new Map(this.applied);
+    this.applied.clear();
     if (from && this.list.length) {
       try {
         const n = await invoke('comments_copy', { from, to: this.path });
         if (n) toast(`已把 ${n} 条批注复制到新文件`, { ms: 2500 });
-      } catch (e) { log('error', `复制批注失败：${e}`); }
+      } catch (e) {
+        log('error', `复制批注失败：${e}`);
+        toast(`复制批注失败：${e}`, { error: true, ms: 5000 });
+      }
+      if (applied.size) {
+        const at = nowIso();
+        const ops = [];
+        for (const [id, resAt] of applied) {
+          const c = this.byId(id);
+          if (c && c.status === 'resolved' && c.resolution && c.resolution.at === resAt) {
+            ops.push({ op: 'patch', id, set: { status: 'open', resolution: null }, at });
+          }
+        }
+        if (ops.length) await invoke('comments_apply', { path: from, ops }).catch((e) => log('error', `恢复原文件批注状态失败：${e}`));
+      }
     }
     this.hash = null;
     this.list = [];
-    this.undoStack = [];
+    this.undoStack.splice(0).forEach((e) => e.dispose && e.dispose());
     await this.load();
   }
 
@@ -506,6 +581,7 @@ export class Comments {
 
   dispose() {
     cancelAnimationFrame(this.relocRaf);
+    this.undoStack.splice(0).forEach((e) => e.dispose && e.dispose());
     this.rail.dispose();
   }
 }

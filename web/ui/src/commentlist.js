@@ -8,6 +8,13 @@ import { cardEl, bindCards } from './cards.js';
 
 const STATUS = { open: '待处理', resolved: '已解决', all: '全部状态' };
 
+/** 批注创建时刻（UTC 毫秒，无法解析时为 -Infinity，排在最后） */
+function timeMs(c) {
+  const s = c.createdAt || (c.thread && c.thread[0] && c.thread[0].at) || '';
+  const t = s ? Date.parse(s) : NaN;
+  return Number.isFinite(t) ? t : -Infinity;
+}
+
 export class CommentList {
   /**
    * @param box      面板容器
@@ -56,7 +63,10 @@ export class CommentList {
       const order = new Map(cm.ordered().map((c, i) => [c.id, i]));
       placed = placed.slice().sort((a, b) => (order.get(a.id) ?? 1e9) - (order.get(b.id) ?? 1e9));
     } else {
-      placed = placed.slice().sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      placed = placed.slice().sort((a, b) => {
+        const tb = timeMs(b), ta = timeMs(a);
+        return tb !== ta ? (tb > ta ? 1 : -1) : String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
+      });
     }
     // 激活的卡片展开（全部回复、回复、解决、删除）
     const card = (c) => cardEl(cm, c, { variant: 'list', active: c.id === cm.active });
