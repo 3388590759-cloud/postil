@@ -22,7 +22,8 @@
 | `ui/src/sync.js` | 分屏同步：双向同步滚动、光标所在块在预览里的高亮 |
 | `ui/src/save.js` | 保存：外部修改时询问、写不出的字符、转换编码、关闭前询问保存 |
 | `ui/src/dialog.js`、`settings.js` | 应用内对话框（可带单行或多行输入框、异步校验）；设置（编辑器的自动换行、自动保存，批注的作者名和提示词模板，AI 跟随的自动重载），所有窗口同步 |
-| `ui/src/sidebar.js` | 左侧栏：目录 / 批注两个面板（当前章节高亮、折叠）、开关、宽度、当前面板和批注栏开关（按窗口记住）、窄窗口浮层 |
+| `ui/src/sidebar.js` | 左侧栏：顶部图标切换目录 / 文件 / 批注三个面板（目录的当前章节高亮、折叠）、开关、宽度、当前面板和批注栏开关（按窗口记住）、窄窗口浮层 |
+| `ui/src/filetree.js` | 左侧栏的文件面板（F9-02）：工作区或当前文档所在文件夹的文件夹树，按需列出与展开、跟随当前文件、新增和修改的标记、右键菜单（设为工作区、在资源管理器中显示、复制路径和相对路径、在新窗口中打开）、键盘操作、向 Rust 登记展开着的文件夹 |
 | `ui/src/comments.js` | 批注（F4）：每个文档视图一个 `Comments`，读写批注文件（经 Rust，排队执行）、渲染后重新定位、新建与修改、会话内撤销、应用修改建议、跳转 |
 | `ui/src/anchor.js` | 批注锚点：阅读视图的文字索引、建锚点（文字 / 整块 / 单元格 / 图表元素）、重新定位（精确 → 原文 → 模糊匹配 → 按块回退）、从显示文字找回源码范围 |
 | `ui/src/rail.js`、`cards.js` | 右侧批注栏：显示条件、卡片和正文对齐、正文里的标记（CSS Custom Highlight、类名、修改建议的预览）；卡片（批注栏和列表共用）与键盘操作 |
@@ -33,6 +34,6 @@
 | `ui/src/lightbox.js` | 看大图：图片和 Mermaid 图的缩放、拖动、定位源码、复制为 PNG |
 | `ui/src/startpage.js` | 起始页：打开文件、最近打开、工作区文件 |
 | `ui/src/render.js`、`mermaid.js`、`linemap.js` | 从 MdReader 0.2 迁移的渲染核心：Markdown → 安全 HTML（块带源码起止行号）、Mermaid（按需加载、缓存）、源码行号与页面位置映射（位置缓存 + 二分查找） |
-| `ui/src/ipc.js`、`menu.js`、`util.js` | 与 Rust 通信、弹出菜单、小工具 |
+| `ui/src/ipc.js`、`menu.js`、`util.js` | 与 Rust 通信、弹出菜单、小工具（含与 Rust 一致的路径键 `pathKey`） |
 | `ui/themes/` | `base.css` 正文排版、`report.css` 0.5 默认主题、`app.css` 应用外壳、`print.css` 打印与 PDF 分页样式 |
 | `vendor-src/entry.mjs`、`editor.mjs` | 第三方库打包入口（阅读视图用的库、CodeMirror 编辑器） |
