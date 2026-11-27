@@ -1,10 +1,12 @@
-// 设置（数据目录里的 settings.json，由 Rust 读写；0.5 只有编辑器的几项，从菜单修改）。
+// 设置（数据目录里的 settings.json，由 Rust 读写；0.5 只有编辑器、批注、跟随和外观的几项，从菜单修改）。
 // 任何窗口改了设置，Rust 通知所有窗口（postil://settings），各窗口在这里更新并通知订阅者
 import { invoke } from './ipc.js';
 
 export const settings = {
   editor: { wordWrap: true, autoSave: 'off', autoSaveDelay: 1000 },
   follow: { autoReload: true },
+  // 外观（F12，appearance.js）
+  appearance: { theme: 'postil', scheme: 'system', contentWidth: 860, freezeFirstColumn: false },
 };
 
 const subs = new Set();

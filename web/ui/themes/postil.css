@@ -1,0 +1,87 @@
+/* ==========================================================================
+   Postil 默认主题（F12-01）：紧凑的版式尺度（见 base.css）+ 中性灰的正文 + 靛蓝强调色。
+   亮色、暗色两套；代码高亮（--hl-*）、Mermaid 图（--mm-*）的配色跟着一起切换（F12-06）。
+   变量的含义见 docs/方案/Postil-F12-主题与外观设计.md §4
+   ========================================================================== */
+html[data-theme="postil"] {
+  --bg: #ffffff; --fg: #262a31; --muted: #6b7280; --border: #e3e6eb;
+  --heading: #15181d; --strong: #15181d; --accent: #3e63dd; --accent-soft: #eef2fd; --accent-strong: #2c4cb8; --link: #3557d0;
+  --code-bg: #f6f7f9; --code-fg: #262a31; --ic-bg: #f0f2f5; --ic-fg: #2b3039; --ic-border: #e3e6eb;
+  --th-bg: #f4f5f7; --th-fg: #15181d; --table-border: #e0e3e8; --table-stripe: #ffffff; --row-hover: #f6f8fb;
+  --quote-bg: transparent; --quote-border: #d2d7df; --quote-fg: #4b5260; --diagram-bg: #ffffff;
+  --mark-bg: #fff1a6; --selection: #d5defa; --hover: rgba(21, 28, 45, .06);
+  --toc-bg: #f7f8fa; --ui-bg: rgba(255, 255, 255, .9); --ui-solid: #ffffff; --ui-border: #e0e3e8;
+  --shadow: 0 6px 24px rgba(21, 28, 45, .12);
+  --find-bg: #ffe58a; --find-cur-bg: #ff9d3d; --flash-bg: rgba(62, 99, 221, .14); --lb-bg: rgba(250, 250, 251, .97);
+  --c-note: #3e63dd; --c-note-bg: #f0f3fd; --c-tip: #0d8466; --c-tip-bg: #ebf6f2;
+  --c-important: #7748d6; --c-important-bg: #f4f0fc; --c-warn: #b3610a; --c-warn-bg: #fdf5e8;
+  --c-danger: #cf3540; --c-danger-bg: #fdeff0; --c-success: #2c8a3c; --c-success-bg: #edf6ee;
+  --scroll-shadow: rgba(21, 28, 45, .14);
+  /* 代码高亮 */
+  --hl-keyword: #8b3fc9; --hl-string: #1f7a3a; --hl-comment: #8a919c; --hl-number: #b04f07;
+  --hl-title: #2f5bd3; --hl-type: #0d7486; --hl-attr: #a8325a; --hl-meta: #946200; --hl-deletion: #c2303a;
+  /* Mermaid 图 */
+  --mm-dark: 0;
+  --mm-bg: #ffffff; --mm-text: #262a31; --mm-title: #15181d; --mm-line: #6b7383;
+  --mm-primary: #eef2fd; --mm-primary-border: #6f86d9; --mm-primary-text: #1b2233;
+  --mm-secondary: #f2f4f7; --mm-tertiary: #ffffff;
+  --mm-cluster-bg: #f7f8fa; --mm-cluster-border: #c8ced8; --mm-label-bg: #ffffff;
+  --mm-note-bg: #fff7df; --mm-note-border: #ddb03f; --mm-note-text: #3b2d06;
+  --mm-pie1: #5b7be8; --mm-pie2: #36a389; --mm-pie3: #e09a3a; --mm-pie4: #9b6fe0; --mm-pie5: #d9596a; --mm-pie6: #4fa8c9; --mm-pie7: #8b97a8; --mm-pie8: #c6a03c;
+}
+html[data-theme="postil"][data-scheme="dark"] {
+  --bg: #1c1e22; --fg: #d5d8de; --muted: #8b919c; --border: #33373e;
+  --heading: #eceef1; --strong: #f1f3f5; --accent: #7c9cff; --accent-soft: #252c40; --accent-strong: #a6b9ff; --link: #8ba7ff;
+  --code-bg: #17191c; --code-fg: #d5d8de; --ic-bg: #2a2d33; --ic-fg: #e2e5ea; --ic-border: #383c43;
+  --th-bg: #24272c; --th-fg: #eceef1; --table-border: #34383f; --table-stripe: #1c1e22; --row-hover: #23262b;
+  --quote-bg: transparent; --quote-border: #474c55; --quote-fg: #aab0ba; --diagram-bg: #1f2125;
+  --mark-bg: #5b5115; --selection: #2f3d66; --hover: rgba(255, 255, 255, .06);
+  --toc-bg: #18191c; --ui-bg: rgba(36, 38, 43, .92); --ui-solid: #24262b; --ui-border: #383c43;
+  --shadow: 0 8px 28px rgba(0, 0, 0, .5);
+  --find-bg: #7a6312; --find-cur-bg: #ff9d3d; --flash-bg: rgba(124, 156, 255, .22); --lb-bg: rgba(20, 21, 24, .97);
+  --c-note: #8ba7ff; --c-note-bg: #1f2639; --c-tip: #4cc7a4; --c-tip-bg: #16292a;
+  --c-important: #b597f6; --c-important-bg: #251f38; --c-warn: #f0a75a; --c-warn-bg: #2d2418;
+  --c-danger: #ff7b80; --c-danger-bg: #341d20; --c-success: #6fcf7c; --c-success-bg: #18291c;
+  --scroll-shadow: rgba(0, 0, 0, .55);
+  --hl-keyword: #c99bf0; --hl-string: #a3d68f; --hl-comment: #7e8591; --hl-number: #f2aa66;
+  --hl-title: #8fb0ff; --hl-type: #6fd3df; --hl-attr: #f394b4; --hl-meta: #e8bd7a; --hl-deletion: #ff8a8f;
+  --mm-dark: 1;
+  --mm-bg: #1f2125; --mm-text: #d5d8de; --mm-title: #eceef1; --mm-line: #8f97a6;
+  --mm-primary: #26304a; --mm-primary-border: #7c9cff; --mm-primary-text: #e6ebff;
+  --mm-secondary: #262a31; --mm-tertiary: #1f2125;
+  --mm-cluster-bg: #1a1c20; --mm-cluster-border: #434955; --mm-label-bg: #1f2125;
+  --mm-note-bg: #3a3016; --mm-note-border: #c79a2e; --mm-note-text: #f1e7cc;
+  --mm-pie1: #7c9cff; --mm-pie2: #4cc7a4; --mm-pie3: #f0a75a; --mm-pie4: #b597f6; --mm-pie5: #ff7b80; --mm-pie6: #66c3e0; --mm-pie7: #a3acba; --mm-pie8: #d9b85a;
+}
+
+/* ---------- 组件 ---------- */
+/* 标题：一级标题下方一条细线，其余靠字号和字重区分；五、六级与正文同号，六级用次要色 */
+html[data-theme="postil"] .content h1 { padding-bottom: .4em; border-bottom: 1px solid var(--border); }
+html[data-theme="postil"] .content h2 { margin-top: 1.5em; }
+html[data-theme="postil"] .content h4 { margin-top: 1.4em; }
+
+/* 链接：常显细下划线（比颜色更容易认出是链接），悬停加深 */
+html[data-theme="postil"] .content a {
+  border-bottom: 0; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px;
+  text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+}
+html[data-theme="postil"] .content a:hover { text-decoration-color: currentColor; }
+html[data-theme="postil"] .content .footnote-ref a, html[data-theme="postil"] .content .footnote-backref,
+html[data-theme="postil"] .content .header-anchor { text-decoration: none; }
+
+/* 引用：不加底色，只有左边线；提示卡片用浅底色 */
+html[data-theme="postil"] .content blockquote { padding: .2em 1em; border-radius: 0; }
+html[data-theme="postil"] .content blockquote.callout { padding: .6em 1em; border-radius: 0 var(--radius) var(--radius) 0; }
+html[data-theme="postil"] .callout-title { font-size: 13px; letter-spacing: .04em; }
+
+/* 表格：不隔行换色，表头浅灰；悬停整行淡色 */
+html[data-theme="postil"] .content thead th { font-weight: 600; }
+
+/* 代码块：头部和正文同底色，语言名小写灰色 */
+html[data-theme="postil"] .code-head { background: transparent; text-transform: lowercase; }
+
+/* 列表符号用强调色的淡色 */
+html[data-theme="postil"] .content ul > li::marker { color: color-mix(in srgb, var(--accent) 55%, var(--muted)); }
+
+/* 分隔线 */
+html[data-theme="postil"] .content hr { margin-block: 28px; }

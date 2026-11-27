@@ -1,27 +1,52 @@
 /* ==========================================================================
-   Postil 正文基础样式（从 MdReader 0.2 迁移）：版心、排版、代码、图表、公式、通用菜单。
-   颜色全部来自主题变量；应用外壳（标签栏、状态栏）见 app.css。
+   Postil 正文基础样式：版心、版式尺度、排版、代码、表格、图表、公式、通用菜单。
+   版式尺度（F12-02）是所有主题共用的基准，主题只改颜色和组件细节（字号最多 ±1px）；
+   颜色全部来自主题变量（postil.css、report.css）；应用外壳（标签栏、状态栏）见 app.css。
+   主题变量的完整列表和含义见 docs/方案/Postil-F12-主题与外观设计.md §4
    ========================================================================== */
 :root {
+  /* ---------- 版式尺度（F12-02） ---------- */
+  --fs-body: 14px;
+  --lh-body: 1.625;
+  --fs-h1: 20px;
+  --fs-h2: 18px;
+  --fs-h3: 16px;
+  --fs-h4: 14px;
+  --fs-h5: 14px;
+  --fs-h6: 14px;
+  /* H1–H4 用 --fw-h，H5–H6 用 --fw-h-minor */
+  --fw-h: 550;
+  --fw-h-minor: 450;
+  --lh-heading: 1.4;
+  --fs-code: 13px;
+  --lh-code: 1.6;
+  --fs-table: 13px;
+  --fs-small: 12px;
+  /* 正文最大宽度：设置（--user-content-max）> 主题（--theme-content-max）> 860px */
+  --content-max: var(--user-content-max, var(--theme-content-max, 860px));
   --gutter: 28px;
-  --content-max: var(--user-content-max, var(--theme-content-max, 900px));
-  --wide-max: 1400px;
-  --radius: 8px;
-  --font-body: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "Segoe UI", system-ui, sans-serif;
+  --radius: 6px;
+  /* 段落、块之间的间距 */
+  --gap: 12px;
+  --gap-block: 16px;
+
+  /* ---------- 字体（主题可以换；F12-08 的自定义字体在 0.8） ---------- */
+  --font-body: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", "Source Han Sans SC", "Noto Sans CJK SC", "Segoe UI", system-ui, sans-serif;
   --font-heading: var(--font-body);
-  --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, "Courier New", "Microsoft YaHei UI", monospace;
-  --fs-body: 15px;
-  --lh-body: 1.75;
+  --font-mono: "Cascadia Mono", "Cascadia Code", "JetBrains Mono", Consolas, "Courier New", "Microsoft YaHei UI", monospace;
+
+  --scroll-shadow: rgba(15, 23, 42, .16);
   color-scheme: light;
   -webkit-print-color-adjust: exact;
   print-color-adjust: exact;
 
-  /* 代码高亮（浅色） */
+  /* 代码高亮的默认值（主题会覆盖） */
   --hl-keyword: #cf222e; --hl-string: #0a3069; --hl-comment: #6e7781; --hl-number: #0550ae;
   --hl-title: #8250df; --hl-type: #953800; --hl-attr: #0550ae; --hl-meta: #116329; --hl-deletion: #82071e;
 }
 html[data-scheme="dark"] {
   color-scheme: dark;
+  --scroll-shadow: rgba(0, 0, 0, .5);
   --hl-keyword: #ff7b72; --hl-string: #a5d6ff; --hl-comment: #8b949e; --hl-number: #79c0ff;
   --hl-title: #d2a8ff; --hl-type: #ffa657; --hl-attr: #79c0ff; --hl-meta: #7ee787; --hl-deletion: #ffa198;
 }
@@ -41,46 +66,45 @@ body {
 ::selection { background: var(--selection); }
 button { font: inherit; }
 
-/* ---------- 版心 ---------- */
-.content { padding: 40px var(--gutter) 45vh; overflow-wrap: break-word; }
+/* ---------- 版心：任何块都不超出正文宽度（F12-03、F12-04） ---------- */
+.content { padding: 32px var(--gutter) 45vh; overflow-wrap: break-word; }
 .content > * { max-width: var(--content-max); margin-left: auto; margin-right: auto; }
-.content > .table-wrap { width: max-content; min-width: min(var(--content-max), 100%); max-width: min(var(--wide-max), 100%); }
-.content > .mermaid-block { max-width: min(var(--wide-max), 100%); }
 .content > :first-child { margin-top: 0; }
 
 /* ---------- 排版 ---------- */
 .content h1, .content h2, .content h3, .content h4, .content h5, .content h6 {
-  font-family: var(--font-heading); color: var(--heading); line-height: 1.38; font-weight: 700;
-  margin-block: 1.6em .7em; scroll-margin-top: 16px;
+  font-family: var(--font-heading); color: var(--heading); line-height: var(--lh-heading); font-weight: var(--fw-h);
+  margin-block: 1.6em .6em; scroll-margin-top: 16px;
 }
-.content h1 { font-size: 1.9em; }
-.content h2 { font-size: 1.45em; }
-.content h3 { font-size: 1.2em; }
-.content h4 { font-size: 1.05em; }
-.content h5, .content h6 { font-size: 1em; color: var(--muted); }
-.content p { margin-block: 0 1em; }
-.content ul, .content ol { margin-block: 0 1em; padding-left: 1.7em; }
-.content li { margin-block: .28em; }
-.content li > p { margin-block: .28em; }
-.content li > ul, .content li > ol { margin-block: .28em; }
+.content h1 { font-size: var(--fs-h1); margin-block: 1.4em .7em; }
+.content h2 { font-size: var(--fs-h2); }
+.content h3 { font-size: var(--fs-h3); }
+.content h4 { font-size: var(--fs-h4); }
+.content h5 { font-size: var(--fs-h5); font-weight: var(--fw-h-minor); }
+.content h6 { font-size: var(--fs-h6); font-weight: var(--fw-h-minor); color: var(--muted); }
+.content p { margin-block: 0 var(--gap); }
+.content ul, .content ol { margin-block: 0 var(--gap); padding-left: 1.6em; }
+.content li { margin-block: .25em; }
+.content li > p { margin-block: .25em; }
+.content li > ul, .content li > ol { margin-block: .25em; }
 .content li::marker { color: var(--muted); }
 .content strong { color: var(--strong); font-weight: 700; }
 .content em { font-style: italic; }
 .content del, .content s { color: var(--muted); }
 .content a { color: var(--link); text-decoration: none; border-bottom: 1px solid transparent; cursor: pointer; }
 .content a:hover { border-bottom-color: currentColor; }
-.content hr { border: 0; height: 1px; background: var(--border); margin-block: 2.2em; }
+.content hr { border: 0; height: 1px; background: var(--border); margin-block: 24px; }
 .content img { max-width: 100%; height: auto; border-radius: 4px; cursor: zoom-in; vertical-align: middle; }
 .content mark { background: var(--mark-bg); color: inherit; padding: 0 .15em; border-radius: 3px; }
 .content kbd {
-  font: .82em var(--font-mono); padding: .1em .45em; border: 1px solid var(--border);
+  font: .85em var(--font-mono); padding: .1em .45em; border: 1px solid var(--border);
   border-bottom-width: 2px; border-radius: 5px; background: var(--code-bg);
 }
 .content sup, .content sub { line-height: 0; }
 
-/* 行内代码：型号、参数标签 */
+/* 行内代码：13px（相对正文 .93em，标题里的跟着标题放大） */
 .content code {
-  font-family: var(--font-mono); font-size: .88em; padding: .1em .38em; border-radius: 4px;
+  font-family: var(--font-mono); font-size: .93em; padding: .1em .36em; border-radius: 4px;
   background: var(--ic-bg); color: var(--ic-fg); border: 1px solid var(--ic-border);
   -webkit-box-decoration-break: clone; box-decoration-break: clone;
 }
@@ -88,11 +112,13 @@ button { font: inherit; }
 
 /* 引用与提示卡片 */
 .content blockquote {
-  margin-block: 1.2em; padding: .75em 1.1em; border-left: 4px solid var(--quote-border);
+  margin-block: 0 var(--gap-block); padding: .6em 1em; border-left: 3px solid var(--quote-border);
   background: var(--quote-bg); color: var(--quote-fg); border-radius: 0 var(--radius) var(--radius) 0;
 }
 .content blockquote > :last-child { margin-bottom: 0; }
-.content blockquote p { margin-block: 0 .6em; }
+/* 嵌套在其他块里的引用不要浏览器默认的左右 40px 外边距（顶层的引用由版心居中） */
+.content * blockquote { margin-inline: 0; }
+.content blockquote p { margin-block: 0 .5em; }
 .content blockquote.callout { --cc: var(--c-note); --cb: var(--c-note-bg); border-left-color: var(--cc); background: var(--cb); }
 .content blockquote.callout-tip { --cc: var(--c-tip); --cb: var(--c-tip-bg); }
 .content blockquote.callout-important { --cc: var(--c-important); --cb: var(--c-important-bg); }
@@ -100,17 +126,31 @@ button { font: inherit; }
 .content blockquote.callout-danger { --cc: var(--c-danger); --cb: var(--c-danger-bg); }
 .content blockquote.callout-success { --cc: var(--c-success); --cb: var(--c-success-bg); }
 .content blockquote.callout > p:first-of-type > strong:first-child { color: var(--cc); }
-.callout-title { font-weight: 700; color: var(--cc); margin-bottom: .35em; letter-spacing: .02em; }
+.callout-title { font-weight: 700; color: var(--cc); margin-bottom: .3em; letter-spacing: .02em; }
 .callout-title .ct-en { display: none; }
 
-/* 表格 */
-.table-wrap { margin-block: 1.3em; }
-.table-wrap.scroll { overflow-x: auto; }
+/* ---------- 表格（F12-03）：宽度不超过正文；放不下时在容器里横向滚动，两侧显示滚动阴影 ---------- */
+.table-wrap { margin-block: 0 var(--gap-block); }
+/* 放不下（docview.markTables 判断）：容器横向滚动；表格和两侧的阴影叠在同一个网格单元里，
+   阴影用 sticky 贴住容器的左右边，sh-l / sh-r 表示左边 / 右边还有内容 */
+.table-wrap.scroll { display: grid; grid-template-columns: auto; overflow-x: auto; overscroll-behavior-x: contain; }
+.table-wrap.scroll > table { grid-area: 1 / 1; }
+.table-wrap.scroll::before, .table-wrap.scroll::after {
+  content: ""; grid-area: 1 / 1; position: sticky; z-index: 4; width: 14px; pointer-events: none;
+  opacity: 0; transition: opacity .15s;
+}
+.table-wrap.scroll::before { justify-self: start; left: 0; background: linear-gradient(to right, var(--scroll-shadow), transparent); border-radius: var(--radius) 0 0 var(--radius); }
+.table-wrap.scroll::after { justify-self: end; right: 0; background: linear-gradient(to left, var(--scroll-shadow), transparent); border-radius: 0 var(--radius) var(--radius) 0; }
+.table-wrap.sh-l::before, .table-wrap.sh-r::after { opacity: 1; }
 .content table {
-  border-collapse: separate; border-spacing: 0; font-size: .94em; line-height: 1.62;
+  border-collapse: separate; border-spacing: 0; font-size: var(--fs-table); line-height: 1.55;
   border: 1px solid var(--table-border); border-radius: var(--radius);
 }
-.content th, .content td { padding: .55em .85em; text-align: left; vertical-align: top; border-top: 1px solid var(--table-border); }
+.content th, .content td { padding: .5em .8em; text-align: left; vertical-align: top; border-top: 1px solid var(--table-border); }
+/* 列很多时宁可横向滚动，也不把中文挤成一字一行（render.js 给 Markdown 表格标 cells、长内容标 wr）：
+   单元格默认不折行，长内容可以折行、至少留 8 个字宽；原样写的 HTML 表格按浏览器默认排 */
+.content table.cells :is(th, td) { white-space: nowrap; }
+.content table.cells :is(th, td).wr { white-space: normal; min-width: 8em; }
 .content th + th, .content td + td { border-left: 1px solid var(--table-border); }
 .content thead th { background: var(--th-bg); color: var(--th-fg); font-weight: 600; border-top: 0; position: sticky; top: 0; z-index: 2; }
 .content thead th strong { color: inherit; }
@@ -121,24 +161,35 @@ button { font: inherit; }
 .content tbody tr:nth-child(even) td { background: var(--table-stripe); }
 .content tbody tr:hover td { background: var(--row-hover); }
 .content table code { white-space: nowrap; }
+/* 冻结首列（设置“冻结表格首列”）：只在横向滚动的表格上生效；首列要有不透明的底色，分隔线挪到首列右边 */
+html.freeze-col .content .table-wrap.scroll :is(th, td):first-child {
+  position: sticky; left: 0; z-index: 1; border-right: 1px solid var(--table-border);
+}
+html.freeze-col .content .table-wrap.scroll :is(th, td):first-child + :is(th, td) { border-left: 0; }
+html.freeze-col .content .table-wrap.scroll thead th:first-child { z-index: 3; }
+html.freeze-col .content .table-wrap.scroll tbody td:first-child { background-color: var(--bg); }
+html.freeze-col .content .table-wrap.scroll tbody tr:nth-child(even) td:first-child { background-color: var(--table-stripe); }
+html.freeze-col .content .table-wrap.scroll tbody tr:hover td:first-child { background-color: var(--row-hover); }
+html.freeze-col .content .table-wrap.scroll.sh-l :is(th, td):first-child { box-shadow: 8px 0 8px -8px var(--scroll-shadow); }
+html.freeze-col .content .table-wrap.scroll.sh-l::before { opacity: 0; }
 
-/* 代码块 */
-.code-block { margin-block: 1.2em; border: 1px solid var(--border); border-radius: var(--radius); background: var(--code-bg); overflow: hidden; }
+/* ---------- 代码块 ---------- */
+.code-block { margin-block: 0 var(--gap-block); border: 1px solid var(--border); border-radius: var(--radius); background: var(--code-bg); overflow: hidden; }
 .code-head {
-  display: flex; align-items: center; justify-content: space-between; padding: 3px 6px 3px 12px;
-  font: 12px/1.6 var(--font-mono); color: var(--muted); border-bottom: 1px solid var(--border); user-select: none;
+  display: flex; align-items: center; justify-content: space-between; padding: 2px 6px 2px 12px;
+  font: var(--fs-small)/1.6 var(--font-mono); color: var(--muted); border-bottom: 1px solid var(--border); user-select: none;
 }
 .code-copy {
   border: 0; background: none; cursor: pointer; padding: 2px 8px; border-radius: 5px;
-  font: 12px/1.6 var(--font-body); color: var(--muted);
+  font: var(--fs-small)/1.6 var(--font-body); color: var(--muted);
 }
 .code-copy:hover { background: var(--hover); color: var(--fg); }
 .code-body { display: flex; overflow-x: auto; }
 .code-body .ln {
-  flex: none; padding: 12px 10px 12px 12px; text-align: right; color: var(--muted); opacity: .65;
-  border-right: 1px solid var(--border); font: 13px/1.6 var(--font-mono); white-space: pre; user-select: none;
+  flex: none; padding: 10px 10px 10px 12px; text-align: right; color: var(--muted); opacity: .65;
+  border-right: 1px solid var(--border); font: var(--fs-code)/var(--lh-code) var(--font-mono); white-space: pre; user-select: none;
 }
-.code-body pre { flex: 1; margin: 0; padding: 12px 16px; font: 13px/1.6 var(--font-mono); color: var(--code-fg); tab-size: 4; }
+.code-body pre { flex: 1; margin: 0; padding: 10px 14px; font: var(--fs-code)/var(--lh-code) var(--font-mono); color: var(--code-fg); tab-size: 4; }
 
 .hljs-comment, .hljs-quote { color: var(--hl-comment); font-style: italic; }
 .hljs-keyword, .hljs-selector-tag, .hljs-literal, .hljs-doctag, .hljs-meta .hljs-keyword { color: var(--hl-keyword); }
@@ -152,35 +203,43 @@ button { font: inherit; }
 .hljs-emphasis { font-style: italic; }
 .hljs-strong { font-weight: 700; }
 
-/* Mermaid 图 */
+/* ---------- Mermaid 图（F12-04）：按自然尺寸显示、绝不放大，比正文宽时等比缩小 ---------- */
+/* overflow-x: clip 而不是 auto：不形成滚动容器，“点击查看大图”的提示才能贴住页面顶部 */
 .mermaid-block {
-  margin-block: 1.4em; padding: 18px; border: 1px solid var(--border); border-radius: var(--radius);
-  background: var(--diagram-bg); overflow-x: auto; cursor: zoom-in;
+  position: relative; margin-block: 0 var(--gap-block); padding: 16px; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--diagram-bg); overflow-x: clip; cursor: zoom-in;
 }
 .mermaid-block .mermaid-src { display: none; }
+/* 宽度是图的自然宽度（mermaid.js 按 viewBox 写进 width 属性），容器不够宽时 max-width 等比缩小 */
 .mermaid-block svg { display: block; margin: 0 auto; height: auto; max-width: 100%; }
 .mermaid-block:not([data-rendered]) .mermaid-svg::before { content: "正在绘制图表…"; display: block; text-align: center; color: var(--muted); font-size: 13px; padding: 24px 0; }
+/* 显示高度超过阅读区 70%、或缩得太小的图（docview.markDiagrams）：右上角提示点击看大图（占自己的一行，不压住图），滚动时贴在顶部 */
+.mermaid-block.mm-tall::before {
+  content: "点击查看大图"; display: block; position: sticky; top: 8px; z-index: 2; width: max-content;
+  margin: -8px -8px 6px auto; padding: 1px 8px; border-radius: 5px; pointer-events: none;
+  font: var(--fs-small)/1.5 var(--font-body); color: var(--muted); background: var(--ui-solid); border: 1px solid var(--ui-border);
+}
 .mermaid-error { cursor: auto; text-align: left; color: var(--c-danger); font-size: 13px; }
 .mermaid-error-title { font-weight: 700; margin-bottom: 6px; }
 .mermaid-error pre { margin: 0; white-space: pre-wrap; font: 12px/1.55 var(--font-mono); color: var(--fg); background: var(--c-danger-bg); padding: 10px 12px; border-radius: 6px; }
 
 /* 公式 */
-.math-block { margin-block: 1em; overflow-x: auto; overflow-y: hidden; text-align: center; padding: .2em 0; }
+.math-block { margin-block: 0 var(--gap-block); overflow-x: auto; overflow-y: hidden; text-align: center; padding: .2em 0; }
 .math-block .katex-display { margin: 0; }
-.content .katex { font-size: 1.08em; }
+.content .katex { font-size: 1.05em; }
 .math-error { color: var(--c-danger); font-family: var(--font-mono); font-size: .9em; }
 
 /* 任务列表、脚注、Front matter、details */
 .content .contains-task-list { list-style: none; padding-left: 1.2em; }
 .content .task-list-item { position: relative; }
 .content .task-list-item-checkbox { margin: 0 .45em 0 -1.25em; vertical-align: -1px; accent-color: var(--accent); }
-.content .footnotes { font-size: .9em; color: var(--muted); }
-.content .footnotes-sep { margin-block: 2.5em 1em; }
+.content .footnotes { font-size: 13px; color: var(--muted); }
+.content .footnotes-sep { margin-block: 32px 12px; }
 .content .footnote-ref a, .content .footnote-backref { border: 0; }
-.content details { margin-block: 0 1em; border: 1px solid var(--border); border-radius: var(--radius); padding: .5em .9em; }
+.content details { margin-block: 0 var(--gap); border: 1px solid var(--border); border-radius: var(--radius); padding: .45em .9em; }
 .content details > summary { cursor: pointer; color: var(--heading); font-weight: 600; }
-.content details.front-matter { font-size: .9em; background: var(--code-bg); }
-.content details.front-matter pre { margin: .5em 0 0; font: 12.5px/1.6 var(--font-mono); white-space: pre-wrap; }
+.content details.front-matter { font-size: 13px; background: var(--code-bg); }
+.content details.front-matter pre { margin: .5em 0 0; font: var(--fs-small)/1.6 var(--font-mono); white-space: pre-wrap; }
 
 /* ---------- 交互反馈 ---------- */
 .postil-flash { animation: postilFlash 1.6s ease; }

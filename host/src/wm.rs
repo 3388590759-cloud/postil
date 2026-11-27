@@ -56,6 +56,26 @@ pub fn broadcast<R: Runtime, S: Serialize + Clone>(app: &AppHandle<R>, ev: &str,
     }
 }
 
+/// 设置里的明暗（F12-06）对应的窗口主题：跟随系统时为 None。窗口主题只决定标题栏的明暗
+/// （实测不改 WebView 的 `prefers-color-scheme`）；页面的明暗由前端按同一设置决定（appearance.js）
+pub fn window_theme(scheme: &str) -> Option<tauri::Theme> {
+    match scheme {
+        "light" => Some(tauri::Theme::Light),
+        "dark" => Some(tauri::Theme::Dark),
+        _ => None,
+    }
+}
+
+/// 把明暗设置应用到所有窗口（设置变化时调用）
+pub fn apply_theme_all<R: Runtime>(app: &AppHandle<R>, scheme: &str) {
+    let theme = window_theme(scheme);
+    for (_, w) in app.webview_windows() {
+        if let Err(e) = w.set_theme(theme) {
+            crate::log_err!("设置窗口 {} 的明暗失败：{e}", w.label());
+        }
+    }
+}
+
 /// 文档、批注和审阅文件的监视跟着所有窗口里打开的文档走：标签变化（report_window）和窗口关闭时调用。
 /// 被关掉的窗口不会再上报，其他窗口不操作也不会上报，所以关窗口时要在这里重算
 pub fn sync_watch<R: Runtime>(app: &AppHandle<R>) {
@@ -160,8 +180,10 @@ pub fn create_window<R: Runtime>(app: &AppHandle<R>, init: WinInit) -> Result<St
         st.touch_focus(&label);
         (label, cascade)
     };
+    let scheme = crate::settings::scheme(&core.settings.lock().unwrap_or_else(|e| e.into_inner()));
     let mut b = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
         .title("Postil")
+        .theme(window_theme(&scheme))
         .inner_size(DEFAULT_W, DEFAULT_H)
         .min_inner_size(520.0, 360.0)
         .visible(false)

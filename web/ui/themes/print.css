@@ -50,7 +50,9 @@
   .content { padding: 0 !important; }
   .content > * { max-width: none !important; }
   .content .table-wrap { width: auto !important; min-width: 0 !important; max-width: 100% !important; }
-  .table-wrap, .table-wrap.scroll { overflow: visible !important; }
+  .table-wrap, .table-wrap.scroll { overflow: visible !important; display: block !important; }
+  .table-wrap::before, .table-wrap::after, .mermaid-block.mm-tall::before { display: none !important; }
+  .content th, .content td { min-width: 0 !important; white-space: normal !important; }
   .content table { max-width: 100% !important; }
   .content th, .content td { overflow-wrap: anywhere; word-break: break-word; }
   .content table code { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -75,7 +77,8 @@
   .content .cursor-block { background: none !important; outline: none !important; }
   .content .postil-flash { animation: none !important; background: none !important; box-shadow: none !important; }
   .content .cmt-block { outline: none !important; background: none !important; }
-  .content td.cmt-cell { background-color: transparent !important; box-shadow: none !important; }
+  .content td.cmt-cell { background-color: transparent !important; background-image: none !important; box-shadow: none !important; }
+  .content .table-wrap :is(th, td):first-child { box-shadow: none !important; }
   .content thead th.cmt-cell { background-color: var(--th-bg) !important; box-shadow: none !important; }
   .content tbody tr:nth-child(even) td.cmt-cell { background-color: var(--table-stripe) !important; }
   .content g.cmt-el { filter: none !important; }

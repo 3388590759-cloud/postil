@@ -2,7 +2,9 @@
 import { invoke, on, report, label } from './ipc.js';
 import { $, basename, toast, fmtInt, pathKey } from './util.js';
 import { TabManager } from './tabs.js';
-import { appearance } from './docview.js';
+import {
+  appearance, onAppearance, forceScheme, THEMES, SCHEMES, WIDTH_PRESETS, WIDTH_MIN, WIDTH_MAX, WIDTH_DEFAULT, themeLabel, schemeLabel,
+} from './appearance.js';
 import { showMenu, closeMenu } from './menu.js';
 import { Sidebar } from './sidebar.js';
 import { FindBar } from './find.js';
@@ -26,19 +28,6 @@ const MODE_NAMES = { read: '阅读', source: '源码', split: '分屏' };
 let init = null;
 let readyResolve;
 const ready = new Promise((r) => { readyResolve = r; });
-
-// ---------- 外观：跟随系统明暗 ----------
-const darkMq = window.matchMedia('(prefers-color-scheme: dark)');
-function applyScheme() {
-  appearance.scheme = darkMq.matches ? 'dark' : 'light';
-  document.documentElement.dataset.scheme = appearance.scheme;
-  document.documentElement.dataset.theme = appearance.theme;
-}
-applyScheme();
-darkMq.addEventListener('change', () => {
-  applyScheme();
-  for (const t of mgr.tabs) if (t.view && t.view.data) t.view.rerenderDiagrams();
-});
 
 // ---------- 标签、侧栏、查找、状态栏 ----------
 const mgr = new TabManager({
@@ -79,6 +68,59 @@ const sidebar = new Sidebar($('#sidebar'), {
     openFolder: () => runCommand('openFolder'),
   },
 });
+
+// ---------- 外观（F12）：主题、明暗、正文宽度、冻结表格首列（appearance.js 落到页面上） ----------
+onAppearance((c) => {
+  for (const t of mgr.tabs) {
+    if (!t.view || !t.view.data) continue;
+    // 主题或明暗变了：Mermaid 图按新配色重画（视口附近的马上画，其余进入视口时再画）
+    if (c.diagrams) t.view.rerenderDiagrams();
+    // 正文宽度、冻结首列变了：重新判断宽表格（后台标签再显示时会自己判断）
+    if (c.layout && t.view.visible()) t.view.markLayout();
+  }
+});
+
+function setAppearance(patch, msg) {
+  return setSettings({ appearance: patch }).then(() => { if (msg) toast(msg, { ms: 1600 }); }, (e) => toast(String(e), { error: true }));
+}
+
+async function widthDialog() {
+  const r = await ask({
+    title: '正文宽度', message: `正文最大宽度，单位像素（${WIDTH_MIN}–${WIDTH_MAX}，默认 ${WIDTH_DEFAULT}）。窗口比它窄时正文跟着窗口变窄。`,
+    input: {
+      value: String(appearance.width),
+      validate: (s) => {
+        const n = Number(s.trim());
+        return /^\d+$/.test(s.trim()) && n >= WIDTH_MIN && n <= WIDTH_MAX ? '' : `请输入 ${WIDTH_MIN} 到 ${WIDTH_MAX} 之间的整数`;
+      },
+    },
+    buttons: [{ id: 'ok', label: '确定', primary: true }, { id: 'cancel', label: '取消' }], cancel: 'cancel',
+  });
+  if (r.id === 'ok') setAppearance({ contentWidth: Number(r.value.trim()) }, `正文宽度：${Number(r.value.trim())}px`);
+}
+
+/** 外观菜单：主题、明暗、正文宽度、冻结表格首列（设置所有窗口同步） */
+function appearanceMenu(at = $('#menu-btn'), opts = { align: 'right' }) {
+  const a = appearance;
+  const preset = WIDTH_PRESETS.some((w) => w.width === a.width);
+  const sysDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+  showMenu([
+    { title: '主题' },
+    ...THEMES.map((t) => ({ label: t.label, note: t.note || '', checked: a.theme === t.id, action: () => setAppearance({ theme: t.id }, `主题：${t.label}`) })),
+    { sep: true },
+    { title: '明暗' },
+    ...SCHEMES.map((x) => ({
+      label: x.label, note: x.id === 'system' && a.pref === 'system' ? `现在是${a.scheme === 'dark' ? '暗色' : '亮色'}` : '',
+      checked: a.pref === x.id, action: () => setAppearance({ scheme: x.id }, x.id === 'system' ? `明暗跟随系统（${sysDark ? '暗色' : '亮色'}）` : `已切换为${x.label}`),
+    })),
+    { sep: true },
+    { title: '正文宽度' },
+    ...WIDTH_PRESETS.map((w) => ({ label: `${w.label}（${w.width}px）`, checked: a.width === w.width, action: () => setAppearance({ contentWidth: w.width }) })),
+    { label: '自定义…', note: preset ? '' : `${a.width}px`, checked: !preset, action: () => widthDialog() },
+    { sep: true },
+    { label: '冻结表格首列', note: '宽表格横向滚动时', checked: a.freeze, action: () => setAppearance({ freezeFirstColumn: !a.freeze }) },
+  ], at, opts);
+}
 
 /** 设置或关闭本窗口的工作区；返回新的工作区（关闭时为 null），失败时为 undefined */
 async function setWorkspace(path) {
@@ -542,6 +584,7 @@ function runCommand(name) {
     case 'exportPdf': return exportPdf(activeView(), {}, exportHooks);
     case 'exportPng': return exportLongImage(activeView(), { scope: 'all', dest: 'file' }, exportHooks);
     case 'print': return printDocument(activeView(), exportHooks);
+    case 'appearance': return appearanceMenu();
     default: return null;
   }
 }
@@ -577,6 +620,7 @@ function mainMenu() {
     { label: '转到行…', kbd: 'Ctrl+G', disabled: !doc, action: () => runCommand('gotoLine') },
     { label: sidebar.shown() ? '收起侧栏' : '显示侧栏', kbd: 'Ctrl+B', action: () => runCommand('sidebar') },
     { label: '文件夹树', action: () => runCommand('fileTree') },
+    { label: '外观…', note: `${themeLabel()} · ${schemeLabel()}`, action: () => runCommand('appearance') },
     { sep: true },
     { title: '批注' },
     { label: '新建批注', kbd: 'Ctrl+Alt+M', disabled: !doc, action: () => runCommand('newComment') },
@@ -756,13 +800,6 @@ window.addEventListener('mouseup', (e) => {
   e.preventDefault();
   const v = activeView();
   if (v) { if (e.button === 3) v.goBack(); else v.goForward(); }
-});
-
-// 窗口宽度变化：重新判断宽表格要不要横向滚动
-let resizeTimer = 0;
-window.addEventListener('resize', () => {
-  clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => { const v = activeView(); if (v && v.data) v.markTables(); }, 150);
 });
 
 // 自动保存（窗口失去焦点时）
@@ -1022,11 +1059,12 @@ window.__postil = {
   exportLongImage: (opts) => exportLongImage(activeView(), opts, exportHooks),
   exportPdf: (path) => exportPdf(activeView(), { path }, exportHooks),
   printDoc: () => printDocument(activeView(), exportHooks),
-  setSchemeForTest: (scheme) => {
-    appearance.scheme = scheme === 'dark' ? 'dark' : 'light';
-    document.documentElement.dataset.scheme = appearance.scheme;
-    for (const t of mgr.tabs) if (t.view && t.view.data) t.view.rerenderDiagrams();
-  },
+  /** 测试用：不改设置、强制亮色或暗色（null 恢复按设置） */
+  setSchemeForTest: (scheme) => forceScheme(scheme),
+  /** 外观（F12） */
+  appearance: () => ({ ...appearance }),
+  /** 测试用：当前标签的阅读视图，按当前主题和明暗把全部 Mermaid 图画完 */
+  drawAllDiagrams: () => { const v = activeView(); return v && v.data ? v.drawAllDiagrams() : null; },
 };
 
 boot().catch((e) => {

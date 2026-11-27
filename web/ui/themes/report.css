@@ -1,6 +1,6 @@
-/* 正式报告风（0.5 默认主题，从 MdReader 0.2 迁移；新的 Postil 默认主题见 PRD F12-01） */
+/* 正式报告风（从 MdReader 0.2 迁移，V0.4.10 起按 F12-02 的共用版式尺度显示；默认主题是 postil.css）。
+   F12-05 的全面精修在 0.8 */
 html[data-theme="report"] {
-  --theme-content-max: 900px;
   --bg: #ffffff; --fg: #1f2933; --muted: #6b7785; --border: #dfe5ec;
   --heading: #0f2a4a; --strong: #0f2a4a; --accent: #1d5fa8; --accent-soft: #edf3fb; --accent-strong: #174d89; --link: #1d5fa8;
   --code-bg: #f7f9fb; --code-fg: #24292f; --ic-bg: #eef3f9; --ic-fg: #1a4f86; --ic-border: #d6e2ef;
@@ -13,6 +13,14 @@ html[data-theme="report"] {
   --c-note: #1d5fa8; --c-note-bg: #eef4fb; --c-tip: #0e7c66; --c-tip-bg: #e8f6f2;
   --c-important: #6f42c1; --c-important-bg: #f3eefc; --c-warn: #b35c00; --c-warn-bg: #fff5e6;
   --c-danger: #c62828; --c-danger-bg: #fdeeee; --c-success: #2e7d32; --c-success-bg: #edf7ee;
+  --scroll-shadow: rgba(15, 42, 74, .16);
+  --mm-dark: 0;
+  --mm-bg: #fbfcfe; --mm-text: #1f2933; --mm-title: #0f2a4a; --mm-line: #5c6f84;
+  --mm-primary: #eaf2fb; --mm-primary-border: #3b78bf; --mm-primary-text: #0f2a4a;
+  --mm-secondary: #f3f7fb; --mm-tertiary: #ffffff;
+  --mm-cluster-bg: #f5f8fc; --mm-cluster-border: #a9bfd6; --mm-label-bg: #ffffff;
+  --mm-note-bg: #fff6e5; --mm-note-border: #e0a43a; --mm-note-text: #3d2c08;
+  --mm-pie1: #1d5fa8; --mm-pie2: #3b8f7a; --mm-pie3: #c98a2b; --mm-pie4: #6f42c1; --mm-pie5: #c62828; --mm-pie6: #2b8cbe; --mm-pie7: #7a8696; --mm-pie8: #a68a28;
 }
 html[data-theme="report"][data-scheme="dark"] {
   --bg: #1b1f24; --fg: #d5dde6; --muted: #8b97a5; --border: #313a45;
@@ -27,14 +35,24 @@ html[data-theme="report"][data-scheme="dark"] {
   --c-note: #6cb0f5; --c-note-bg: #1c2836; --c-tip: #3fc2a5; --c-tip-bg: #172b27;
   --c-important: #b392f0; --c-important-bg: #251f36; --c-warn: #f0a050; --c-warn-bg: #2e2416;
   --c-danger: #ff7b72; --c-danger-bg: #331c1c; --c-success: #6bcf73; --c-success-bg: #19291b;
+  --scroll-shadow: rgba(0, 0, 0, .5);
+  --mm-dark: 1;
+  --mm-bg: #1e232a; --mm-text: #d5dde6; --mm-title: #e9f0f7; --mm-line: #8aa0b8;
+  --mm-primary: #1f3550; --mm-primary-border: #5ea4ef; --mm-primary-text: #e6eef7;
+  --mm-secondary: #22303f; --mm-tertiary: #1e252e;
+  --mm-cluster-bg: #1a2028; --mm-cluster-border: #3d5470; --mm-label-bg: #1e232a;
+  --mm-note-bg: #3a2f15; --mm-note-border: #c58a2a; --mm-note-text: #f0e6d2;
+  --mm-pie1: #5ea4ef; --mm-pie2: #3fc2a5; --mm-pie3: #f0a050; --mm-pie4: #b392f0; --mm-pie5: #ff7b72; --mm-pie6: #59b7e8; --mm-pie7: #9aa6b4; --mm-pie8: #d6b44a;
 }
 
+/* 字号用共用尺度（base.css）；报告风的标题更醒目：字重 700、一级标题粗下划线、二级标题色带、三级标题左边线 */
+html[data-theme="report"] { --fw-h: 700; }
 html[data-theme="report"] .content h1 {
-  font-size: 1.95em; padding-bottom: .42em; border-bottom: 3px solid var(--accent); letter-spacing: .02em; margin-bottom: 1em;
+  font-size: calc(var(--fs-h1) + 1px); padding-bottom: .42em; border-bottom: 3px solid var(--accent); letter-spacing: .02em; margin-bottom: .9em;
 }
 html[data-theme="report"] .content h2 {
-  padding: .42em .85em; background: var(--accent-soft); border-left: 5px solid var(--accent);
-  border-radius: 0 6px 6px 0; margin-block: 2em .9em;
+  padding: .38em .8em; background: var(--accent-soft); border-left: 5px solid var(--accent);
+  border-radius: 0 6px 6px 0; margin-block: 1.8em .8em;
 }
 html[data-theme="report"] .content h3 { color: var(--accent-strong); padding-left: .65em; border-left: 3px solid var(--accent); line-height: 1.3; }
 html[data-theme="report"] .content h4 { color: var(--heading); }

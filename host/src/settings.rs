@@ -1,4 +1,4 @@
-//! 设置：数据目录里的 `settings.json`（F13 设置界面的 JSON 通道；0.5 只有编辑器的几项，从菜单修改）
+//! 设置：数据目录里的 `settings.json`（F13 设置界面的 JSON 通道；0.5 只有编辑器、批注、跟随和外观的几项，从菜单修改）
 //!
 //! 按“默认值 + 文件里的值”合并；认识的字段校验类型和取值，不认识的字段原样保留（后续版本加的设置项不会被旧版本删掉）。
 use serde_json::{json, Map, Value};
@@ -22,8 +22,33 @@ pub fn defaults() -> Value {
         "follow": {
             // 文件被外部修改时静默自动重载（F6-02）
             "autoReload": true
+        },
+        "appearance": {
+            // 主题（F12-01、F12-05）：postil 默认主题 · report 正式报告；更新版本加的主题名原样保留，页面不认识时按默认主题显示
+            "theme": "postil",
+            // 明暗（F12-06）：system 跟随系统 · light 亮色 · dark 暗色
+            "scheme": "system",
+            // 正文最大宽度（F12-02，CSS 像素）
+            "contentWidth": 860,
+            // 宽表格横向滚动时冻结首列（F12-03）
+            "freezeFirstColumn": false
         }
     })
+}
+
+/// 正文最大宽度的范围（CSS 像素）
+pub const WIDTH_MIN: u64 = 560;
+pub const WIDTH_MAX: u64 = 1600;
+
+/// 主题名：小写字母开头，字母、数字和连字符，最长 32 个字（防止把任意字符串写进页面的 data-theme）
+fn theme_name_ok(s: &str) -> bool {
+    let mut cs = s.chars();
+    matches!(cs.next(), Some(c) if c.is_ascii_lowercase()) && s.len() <= 32 && cs.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// 设置里的明暗（system | light | dark），决定窗口标题栏的明暗
+pub fn scheme(v: &Value) -> String {
+    v.get("appearance").and_then(|a| a.get("scheme")).and_then(Value::as_str).unwrap_or("system").to_string()
 }
 
 /// 提示词模板最多这么多字
@@ -88,6 +113,21 @@ pub fn sanitize(v: &mut Value) {
     let fl = out["follow"].as_object_mut().expect("follow 是对象");
     if !fl.get("autoReload").is_some_and(Value::is_boolean) {
         fl.insert("autoReload".into(), def["follow"]["autoReload"].clone());
+    }
+    if !out["appearance"].is_object() {
+        out["appearance"] = def["appearance"].clone();
+    }
+    let ap = out["appearance"].as_object_mut().expect("appearance 是对象");
+    if !ap.get("theme").and_then(Value::as_str).is_some_and(theme_name_ok) {
+        ap.insert("theme".into(), def["appearance"]["theme"].clone());
+    }
+    if !ap.get("scheme").and_then(Value::as_str).is_some_and(|s| ["system", "light", "dark"].contains(&s)) {
+        ap.insert("scheme".into(), def["appearance"]["scheme"].clone());
+    }
+    let width = ap.get("contentWidth").and_then(Value::as_f64).filter(|w| w.is_finite()).map(|w| (w.round().max(0.0) as u64).clamp(WIDTH_MIN, WIDTH_MAX)).unwrap_or(860);
+    ap.insert("contentWidth".into(), json!(width));
+    if !ap.get("freezeFirstColumn").is_some_and(Value::is_boolean) {
+        ap.insert("freezeFirstColumn".into(), def["appearance"]["freezeFirstColumn"].clone());
     }
     *v = out;
 }
@@ -155,5 +195,51 @@ mod tests {
         let mut f = json!({ "follow": 123 });
         sanitize(&mut f);
         assert_eq!(f["follow"]["autoReload"], json!(true));
+    }
+
+    #[test]
+    fn appearance_defaults_and_sanitize() {
+        // 没写过外观：默认 Postil 主题、跟随系统、860px、不冻结首列
+        let mut v = Value::Null;
+        sanitize(&mut v);
+        assert_eq!(v["appearance"], json!({ "theme": "postil", "scheme": "system", "contentWidth": 860, "freezeFirstColumn": false }));
+        assert_eq!(scheme(&v), "system");
+        // 合法值原样保留；更新版本的主题名（合法的名字）保留，交给页面按默认主题显示
+        let mut v = json!({ "appearance": { "theme": "report", "scheme": "dark", "contentWidth": 1000, "freezeFirstColumn": true } });
+        sanitize(&mut v);
+        assert_eq!(v["appearance"], json!({ "theme": "report", "scheme": "dark", "contentWidth": 1000, "freezeFirstColumn": true }));
+        assert_eq!(scheme(&v), "dark");
+        let mut v = json!({ "appearance": { "theme": "github-2" } });
+        sanitize(&mut v);
+        assert_eq!(v["appearance"]["theme"], json!("github-2"));
+        // 不合法：主题名带引号或大写、明暗取值不对、宽度越界或不是数字、冻结首列不是布尔值
+        for bad in [json!("\"><x"), json!("Report"), json!(""), json!(3), json!("a".repeat(33))] {
+            let mut v = json!({ "appearance": { "theme": bad } });
+            sanitize(&mut v);
+            assert_eq!(v["appearance"]["theme"], json!("postil"));
+        }
+        let mut v = json!({ "appearance": { "scheme": "auto", "contentWidth": 99999, "freezeFirstColumn": "yes" } });
+        sanitize(&mut v);
+        assert_eq!(v["appearance"]["scheme"], json!("system"));
+        assert_eq!(v["appearance"]["contentWidth"], json!(WIDTH_MAX));
+        assert_eq!(v["appearance"]["freezeFirstColumn"], json!(false));
+        let mut v = json!({ "appearance": { "contentWidth": 100 } });
+        sanitize(&mut v);
+        assert_eq!(v["appearance"]["contentWidth"], json!(WIDTH_MIN));
+        let mut v = json!({ "appearance": { "contentWidth": 912.6 } });
+        sanitize(&mut v);
+        assert_eq!(v["appearance"]["contentWidth"], json!(913));
+        let mut v = json!({ "appearance": { "contentWidth": "wide" } });
+        sanitize(&mut v);
+        assert_eq!(v["appearance"]["contentWidth"], json!(860));
+        let mut v = json!({ "appearance": "dark" });
+        sanitize(&mut v);
+        assert_eq!(v["appearance"]["scheme"], json!("system"));
+        // 只改一项：其余保留
+        let mut v = json!({ "appearance": { "theme": "report", "contentWidth": 720 } });
+        sanitize(&mut v);
+        merge(&mut v, &json!({ "appearance": { "scheme": "light" } }));
+        sanitize(&mut v);
+        assert_eq!(v["appearance"], json!({ "theme": "report", "scheme": "light", "contentWidth": 720, "freezeFirstColumn": false }));
     }
 }

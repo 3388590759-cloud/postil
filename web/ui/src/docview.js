@@ -15,13 +15,24 @@ import { settings } from './settings.js';
 import { Comments } from './comments.js';
 import { choose } from './dialog.js';
 import { captureAnchor, restoreAnchor, captureSourceAnchor, restoreSourceAnchor } from './follow.js';
+import { appearance } from './appearance.js';
 
 const { morphdom } = window.PostilV;
 
 const DOC_EXT = /\.(md|markdown|mdown|mkd|mkdn|mdx|mmd|mermaid|dot|gv|csv|tsv|json|ya?ml|log|txt)$/i;
 export const isDocPath = (p) => DOC_EXT.test(String(p).split(/[?#]/)[0]);
 
-export const appearance = { theme: 'report', scheme: 'light' };
+/** 显示高度超过阅读区高度的这个比例的图表，提示点击看大图（F12-04） */
+const TALL_DIAGRAM = 0.7;
+/** 比正文宽、缩小到自然尺寸的这个比例以下的图表，同样提示点击看大图 */
+const SMALL_DIAGRAM = 0.6;
+
+/** 宽表格的滚动阴影（F12-03）：左边 / 右边还有内容时显示 */
+function tableShadow(w) {
+  const max = w.scrollWidth - w.clientWidth;
+  w.classList.toggle('sh-l', w.scrollLeft > 1);
+  w.classList.toggle('sh-r', w.scrollLeft < max - 1);
+}
 
 /** 超过这个大小（字节）的文档先提示，不直接渲染（F2-14） */
 export const LARGE_DOC = 5 * 1024 * 1024;
@@ -59,7 +70,7 @@ function kindOfPath(p) {
   return code[ext] ? { kind: 'code', lang: code[ext], readonly } : { kind: 'markdown', lang: '', readonly };
 }
 
-/** 增量渲染时保留没变的节点：画好的 Mermaid 图、展开的 details、表格的横向滚动标记 */
+/** 增量渲染时保留没变的节点：画好的 Mermaid 图（连同“点击查看大图”标记）、展开的 details、表格的横向滚动和阴影标记 */
 function keepNode(from, to) {
   if (from.nodeType !== 1) return true;
   const cl = from.classList;
@@ -70,7 +81,7 @@ function keepNode(from, to) {
     }
     return false;
   }
-  if (cl.contains('table-wrap') && cl.contains('scroll')) to.classList.add('scroll');
+  if (cl.contains('table-wrap')) for (const c of ['scroll', 'sh-l', 'sh-r']) if (cl.contains(c)) to.classList.add(c);
   if (from.tagName === 'DETAILS') to.toggleAttribute('open', from.open);
   return !from.isEqualNode(to);
 }
@@ -189,6 +200,20 @@ export class DocView {
       p.addEventListener('keydown', touch, { capture });
       p.addEventListener('scroll', () => this.saveLine(), { passive: true, capture });
     }
+    // 宽表格在容器里横向滚动：滚动事件不冒泡，用捕获阶段收，更新两侧的滚动阴影（F12-03）
+    this.content.addEventListener('scroll', (e) => {
+      const w = e.target;
+      if (w.classList && w.classList.contains('table-wrap')) tableShadow(w);
+    }, { passive: true, capture: true });
+    // 正文或阅读区的大小变了（窗口、批注栏、分屏、缩放、切回这个标签）：重新判断宽表格和高图表。
+    // 放到下一帧做，避免在 ResizeObserver 回调里改布局引起循环通知
+    this.layoutRaf = 0;
+    this.ro = new ResizeObserver(() => {
+      if (this.layoutRaf || this.disposed) return;
+      this.layoutRaf = requestAnimationFrame(() => { this.layoutRaf = 0; if (!this.disposed) this.markLayout(); });
+    });
+    this.ro.observe(this.content);
+    this.ro.observe(this.read);
     this.content.addEventListener('click', (e) => this.onClick(e));
     this.content.addEventListener('dblclick', (e) => this.onDblClick(e));
     this.content.addEventListener('mouseover', (e) => this.onHover(e));
@@ -581,7 +606,7 @@ export class DocView {
 
   afterContent() {
     this.map.invalidate();
-    this.markTables();
+    this.markLayout();
     this.watchDiagrams();
     this.computeStats();
     this.renderSeq++;
@@ -606,8 +631,9 @@ export class DocView {
   drawNear() {
     if (!this.near.size) return;
     renderMermaidBlocks(this.near, appearance.theme, appearance.scheme).then(() => {
+      if (this.disposed) return;
       this.map.invalidate();
-      this.markTables();
+      this.markLayout();
       // 图表绘制完成后高度变化：外部自动重载后按锚点块保持位置；首次打开用户还没动过时按行号重新定位
       if (this.reloadAnchor && this.visible() && this.tab.mode !== 'source') {
         restoreAnchor(this, this.reloadAnchor);
@@ -619,15 +645,64 @@ export class DocView {
     });
   }
 
-  /** 明暗切换后重画：视口附近的马上画，其余的进入视口时再画 */
+  /** 主题或明暗切换后重画：视口附近的马上画，其余的进入视口时再画 */
   rerenderDiagrams() {
     if (this.data) this.drawNear();
   }
 
+  /** 按当前主题和明暗把全部图画完（视觉回归截图用） */
+  async drawAllDiagrams() {
+    await renderMermaidBlocks(this.content.querySelectorAll('.mermaid-block'), appearance.theme, appearance.scheme);
+    if (this.disposed) return false;
+    this.map.invalidate();
+    this.markLayout();
+    return true;
+  }
+
+  /** 宽表格和高图表的标记（排版或可用宽度变化后调用） */
+  markLayout() {
+    this.markTables();
+    this.markDiagrams();
+  }
+
+  /**
+   * 宽表格（F12-03）：表格最窄也放不下时容器横向滚动（scroll），并按滚动位置显示两侧阴影。
+   * 不滚动和滚动两种排法下表格的宽度都是 max(最窄宽度, min(自然宽度, 容器宽度))，所以判断结果一致、不会来回切换。
+   * 看不见（后台标签）时量不出宽度，等再显示时 ResizeObserver 触发重新判断。
+   * 没有表格时不读任何尺寸（读尺寸会强制整篇同步排版，大文档每次刷新都要多付这一次）
+   */
   markTables() {
-    for (const w of this.content.querySelectorAll('.table-wrap')) {
-      const t = w.firstElementChild;
-      w.classList.toggle('scroll', !!t && t.scrollWidth > w.clientWidth + 1);
+    const wraps = this.content.querySelectorAll('.table-wrap');
+    if (!wraps.length || !this.content.clientWidth) return;
+    for (const w of wraps) {
+      const t = w.querySelector(':scope > table');
+      const wide = !!t && t.offsetWidth > w.clientWidth + 1;
+      w.classList.toggle('scroll', wide);
+      if (wide) tableShadow(w);
+      else w.classList.remove('sh-l', 'sh-r');
+    }
+  }
+
+  /**
+   * 需要看大图的 Mermaid 图（F12-04）：显示高度超过阅读区的 70%，或者比正文宽、缩小到不足自然尺寸的 60%（字小于约 8px）。
+   * 标出来，CSS 在右上角提示“点击查看大图”
+   */
+  markDiagrams() {
+    const blocks = this.content.querySelectorAll('.mermaid-block');
+    if (!blocks.length) return;
+    const vh = this.read.clientHeight;
+    if (!vh) return;
+    for (const b of blocks) {
+      const svg = b.dataset.rendered ? b.querySelector('.mermaid-svg svg') : null;
+      let big = false;
+      if (svg) {
+        const r = svg.getBoundingClientRect();
+        const natural = parseFloat(svg.getAttribute('width')) || 0;
+        // 正文的 zoom 也算进来：r 是缩放后的大小，自然宽度要乘上同样的缩放比例再比
+        const zoom = this.tab.zoom || 1;
+        big = r.height > vh * TALL_DIAGRAM || (natural > 0 && r.width < natural * zoom * SMALL_DIAGRAM);
+      }
+      b.classList.toggle('mm-tall', big);
     }
   }
 
@@ -1361,6 +1436,8 @@ export class DocView {
     clearTimeout(this.backupTimer);
     closeLightboxOf(this);
     this.io.disconnect();
+    this.ro.disconnect();
+    cancelAnimationFrame(this.layoutRaf);
     this.map.dispose();
     this.cmts.dispose();
     if (this.editor) this.editor.destroy();

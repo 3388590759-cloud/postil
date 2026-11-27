@@ -173,6 +173,38 @@ function imgLines(state) {
   }
 }
 
+// 表格单元格（F12-03）：表格标 cells，单元格默认不折行；长内容（显示宽度超过 CELL_SHORT 个半角字，汉字算两个）标 wr，
+// 可以折行、保留最小宽度。列很多时表格宁可在容器里横向滚动，也不把中文挤成一字一行（中文在任意两个字之间都能折行，
+// 表格会被压到每列一个字宽）。只给长内容加属性：几千行的表格每格都带属性，渲染和净化要多花三成时间
+const CELL_SHORT = 20;
+
+function cellUnits(src) {
+  // 链接和图片只算文字，去掉强调、代码和 HTML 标记
+  const s = String(src).replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/<[^>]*>/g, '').replace(/[`*_~]/g, '');
+  let n = 0;
+  for (const ch of s) {
+    n += ch.codePointAt(0) >= 0x1100 ? 2 : 1;
+    if (n > CELL_SHORT) break;
+  }
+  return n;
+}
+
+/** 长内容：不超过 CELL_SHORT / 2 个字的一定是短内容（每个字最多算 2），不用细算 */
+function cellLong(src) {
+  return src.length > CELL_SHORT / 2 && cellUnits(src) > CELL_SHORT;
+}
+
+function tableCells(state) {
+  const toks = state.tokens;
+  for (let i = 0; i + 1 < toks.length; i++) {
+    const t = toks[i];
+    if (t.type === 'table_open') t.attrJoin('class', 'cells');
+    else if ((t.type === 'td_open' || t.type === 'th_open') && toks[i + 1].type === 'inline' && cellLong(toks[i + 1].content)) {
+      t.attrJoin('class', 'wr');
+    }
+  }
+}
+
 // 超过这个长度的代码块不做语法高亮（整篇几 MB 的 JSON、日志也是一个代码块，高亮会卡住页面）
 const HIGHLIGHT_MAX = 300000;
 
@@ -232,6 +264,7 @@ function createMd() {
   md.core.ruler.push('postil_callout', calloutRule);
   md.core.ruler.push('postil_cjk_break', cjkSoftBreak);
   md.core.ruler.push('postil_lines', lineAttrs);
+  md.core.ruler.push('postil_table_cells', tableCells);
 
   const r = md.renderer.rules;
   r.fence = fenceRenderer;

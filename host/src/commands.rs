@@ -349,14 +349,20 @@ pub fn get_settings<R: Runtime>(app: AppHandle<R>) -> Value {
 pub fn set_settings<R: Runtime>(app: AppHandle<R>, patch: Value) -> Result<Value, String> {
     crate::settings::check_patch(&patch)?;
     let c = core(&app);
-    let v = {
+    let (v, scheme_before) = {
         let mut s = c.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let before = crate::settings::scheme(&s);
         crate::settings::merge(&mut s, &patch);
         crate::settings::sanitize(&mut s);
-        s.clone()
+        (s.clone(), before)
     };
     let j = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
     crate::util::write_atomic(&c.paths.settings_file(), &j).map_err(|e| format!("保存设置失败：{e}"))?;
+    // 明暗变了：所有窗口的标题栏一起切换（F12-06；页面由各窗口收到设置广播后自己切换）
+    let scheme = crate::settings::scheme(&v);
+    if scheme != scheme_before {
+        wm::apply_theme_all(&app, &scheme);
+    }
     wm::broadcast(&app, wm::EV_SETTINGS, v.clone(), None);
     Ok(v)
 }
@@ -717,6 +723,8 @@ pub fn debug_state<R: Runtime>(app: AppHandle<R>) -> Value {
         "windows": st.windows.iter().map(|w| json!({
             "label": w.label, "tabs": w.tabs, "active": w.active, "workspace": w.workspace,
             "ready": w.ready, "shown": w.shown, "bounds": w.bounds, "maximized": w.maximized, "side": w.side, "dirty": w.dirty,
+            // 窗口（标题栏）当前的明暗：Light | Dark（F12-06）
+            "theme": app.get_webview_window(&w.label).and_then(|x| x.theme().ok()).map(|t| format!("{t:?}")),
         })).collect::<Vec<_>>(),
         "closed": st.closed.len(),
         "files": st.files.len(),

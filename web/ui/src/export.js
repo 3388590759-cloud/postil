@@ -7,7 +7,7 @@
 // 所有导出默认不包含批注标记、批注栏、查找高亮、光标块及界面元素（PRD F8-11）
 import { invoke, log } from './ipc.js';
 import { esc, basename, nextFrame, toast, textWalker } from './util.js';
-import { appearance } from './docview.js';
+import { appearance } from './appearance.js';
 import { renderMermaid, mermaidIdle } from './mermaid.js';
 import { clearPaint as clearCommentPaint } from './rail.js';
 
@@ -293,9 +293,11 @@ async function prepareForExport(v, hooks = {}) {
     docEl.classList.remove('export-capture', 'export-prepare');
     if (hooks.restoreTitle) hooks.restoreTitle();
     else document.title = origTitle;
-    docEl.dataset.scheme = origScheme;
+    // 按现在的外观恢复（导出期间明暗设置可能变了，appearance.js 在导出期间不改 data-scheme）
+    const scheme = appearance.scheme || origScheme;
+    docEl.dataset.scheme = scheme;
     if (!v.disposed) {
-      if (origScheme !== 'light') {
+      if (scheme !== 'light') {
         v.rerenderDiagrams();
       }
       if (v.visible()) {
@@ -692,6 +694,10 @@ document.addEventListener('click',function(e){
   st.addEventListener('mouseup',function(ev){var moved=d&&d.m;d=null;if(!moved&&ev.target===st)close();});
 });
 document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+function sh(w){var m=w.scrollWidth-w.clientWidth;w.classList.toggle('sh-l',w.scrollLeft>1);w.classList.toggle('sh-r',w.scrollLeft<m-1);}
+function mark(){document.querySelectorAll('.content .table-wrap').forEach(function(w){var t=w.querySelector(':scope>table'),wide=!!t&&t.offsetWidth>w.clientWidth+1;w.classList.toggle('scroll',wide);if(wide)sh(w);else w.classList.remove('sh-l','sh-r');});}
+mark();addEventListener('resize',mark);
+document.addEventListener('scroll',function(e){var w=e.target;if(w&&w.classList&&w.classList.contains('table-wrap'))sh(w);},true);
 })();`;
 
 function staticToc(content) {
@@ -715,7 +721,7 @@ export async function buildExportHtml(v, hooks = {}) {
   const restore = await prepareForExport(v, hooks);
   try {
     if (v.disposed) return null;
-    const theme = appearance.theme || 'report';
+    const theme = appearance.theme || 'postil';
     const [base, themeCss, printCss] = await Promise.all([
       fetchText('themes/base.css'),
       fetchText(`themes/${theme}.css`),
@@ -724,8 +730,8 @@ export async function buildExportHtml(v, hooks = {}) {
     if (v.disposed) return null;
     const clone = v.content.cloneNode(true);
     clone.querySelectorAll('.code-copy, .mermaid-src, .cmt-ins, .doc-gate').forEach((n) => n.remove());
-    clone.querySelectorAll('.cursor-block, .postil-flash, .cmt-block, .cmt-cell, .cmt-el, .cmt-on, .cmt-done').forEach((n) => {
-      n.classList.remove('cursor-block', 'postil-flash', 'cmt-block', 'cmt-cell', 'cmt-el', 'cmt-on', 'cmt-done');
+    clone.querySelectorAll('.cursor-block, .postil-flash, .cmt-block, .cmt-cell, .cmt-el, .cmt-on, .cmt-done, .sh-l, .sh-r, .mm-tall').forEach((n) => {
+      n.classList.remove('cursor-block', 'postil-flash', 'cmt-block', 'cmt-cell', 'cmt-el', 'cmt-on', 'cmt-done', 'sh-l', 'sh-r', 'mm-tall');
     });
     const imgCache = new Map();
     for (const img of Array.from(clone.querySelectorAll('img'))) {

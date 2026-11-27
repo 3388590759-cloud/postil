@@ -345,6 +345,13 @@ html[data-scheme="dark"] {
 .content td.cmt-cell, .content th.cmt-cell { background-color: var(--cmt-hl); box-shadow: inset 0 0 0 1.5px var(--cmt-line); }
 .content .cmt-cell.cmt-on { background-color: var(--cmt-hl-on); }
 .content .cmt-cell.cmt-done { background-color: transparent; box-shadow: inset 0 0 0 1px var(--cmt-done); }
+/* 冻结表格首列（F12-03）时首列是不透明底色：批注单元格的高亮叠在底色上面，滚动后的阴影和批注框同时显示 */
+html.freeze-col .content .table-wrap.scroll thead th.cmt-cell:first-child { background-color: var(--th-bg); }
+html.freeze-col .content .table-wrap.scroll :is(th, td).cmt-cell:first-child { background-image: linear-gradient(var(--cmt-hl), var(--cmt-hl)); }
+html.freeze-col .content .table-wrap.scroll :is(th, td).cmt-cell.cmt-on:first-child { background-image: linear-gradient(var(--cmt-hl-on), var(--cmt-hl-on)); }
+html.freeze-col .content .table-wrap.scroll :is(th, td).cmt-cell.cmt-done:first-child { background-image: none; }
+html.freeze-col .content .table-wrap.scroll.sh-l :is(th, td).cmt-cell:first-child { box-shadow: inset 0 0 0 1.5px var(--cmt-line), 8px 0 8px -8px var(--scroll-shadow); }
+html.freeze-col .content .table-wrap.scroll.sh-l :is(th, td).cmt-cell.cmt-done:first-child { box-shadow: inset 0 0 0 1px var(--cmt-done), 8px 0 8px -8px var(--scroll-shadow); }
 .content g.cmt-el { filter: drop-shadow(0 0 2.5px var(--cmt-line)) drop-shadow(0 0 1px var(--cmt-line)); }
 .content g.cmt-el.cmt-on { filter: drop-shadow(0 0 4px var(--cmt-line)) drop-shadow(0 0 2px var(--cmt-line)); }
 @media screen {
@@ -618,10 +625,15 @@ html.export-prepare .content ::selection { background: transparent !important; }
 html.export-prepare .content .cursor-block { background: none !important; outline: none !important; }
 html.export-prepare .content .postil-flash { animation: none !important; background: none !important; box-shadow: none !important; }
 html.export-prepare .content .cmt-block { outline: none !important; background: none !important; }
-html.export-prepare .content td.cmt-cell { background-color: transparent !important; box-shadow: none !important; }
+html.export-prepare .content td.cmt-cell { background-color: transparent !important; background-image: none !important; box-shadow: none !important; }
 html.export-prepare .content thead th.cmt-cell { background-color: var(--th-bg) !important; box-shadow: none !important; }
 html.export-prepare .content tbody tr:nth-child(even) td.cmt-cell { background-color: var(--table-stripe) !important; }
 html.export-prepare .content g.cmt-el { filter: none !important; }
+/* 宽表格的滚动阴影、高图表的“点击查看大图”提示不进导出（F12-03、F12-04） */
+html.export-prepare .content .table-wrap::before,
+html.export-prepare .content .table-wrap::after,
+html.export-prepare .content .mermaid-block.mm-tall::before { display: none !important; }
+html.export-prepare .content .table-wrap :is(th, td):first-child { box-shadow: none !important; }
 
 /* 长图截取：展开全篇高度（去掉应用外壳的 100% 视口裁切），供 WebView2 CDP captureBeyondViewport 分片截取 */
 html.export-capture,
@@ -662,7 +674,8 @@ html.export-capture .code-block,
 html.export-capture .code-body,
 html.export-capture .math-block { overflow: visible !important; }
 html.export-capture .code-body pre { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-html.export-capture .content .table-wrap { width: auto !important; min-width: 0 !important; max-width: 100% !important; overflow: visible !important; }
+html.export-capture .content .table-wrap { width: auto !important; min-width: 0 !important; max-width: 100% !important; overflow: visible !important; display: block !important; }
+html.export-capture .content th, html.export-capture .content td { min-width: 0 !important; white-space: normal !important; }
 html.export-capture .content table { max-width: 100% !important; }
 html.export-capture .content th,
 html.export-capture .content td { overflow-wrap: anywhere; word-break: break-word; }
