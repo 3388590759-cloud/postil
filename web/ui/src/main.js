@@ -71,6 +71,7 @@ const sidebar = new Sidebar($('#sidebar'), {
   files: {
     getWorkspace: () => mgr.workspace,
     getActive: () => { const t = mgr.active(); return t && t.path ? t.path : null; },
+    getActiveData: () => mgr.active()?.view?.data,
     getOpen: () => mgr.tabs.filter((t) => t.path).map((t) => t.path),
     openFile: (p) => mgr.openFile(p),
     openWindow: (p) => invoke('open_paths', { items: [{ path: p }], newWindow: true }).catch((e) => toast(String(e), { error: true })),
@@ -906,7 +907,7 @@ async function boot() {
     on('postil://watch-status', async (p) => { await ready; applyWatchModes(p && p.modes); }),
     on('postil://comments', async (p) => { await ready; commentsChanged(p); }),
     on('postil://review', async (p) => { await ready; reviewSynced(p); }),
-    on('postil://tree-changed', async (p) => { await ready; sidebar.ftree.onChanged(p && p.dirs); }),
+    on('postil://tree-changed', async (p) => { await ready; sidebar.ftree.onChanged(p?.dirs, p?.limits?.[label]); }),
   ]);
   init = await invoke('init_window');
   cmtUi.user = init.user || '';
@@ -916,7 +917,7 @@ async function boot() {
   mgr.workspace = init.workspace || null;
   sidebar.restore(init.side);
   // 打开文件夹得到的新窗口（还没有自己的侧栏设置）：先看文件面板
-  if (mgr.workspace && !init.side && !init.tabs.length) sidebar.showPanel('files', { remember: false });
+  if (mgr.workspace && (init.openWorkspaceOnReady || (!init.side && !init.tabs.length))) sidebar.showPanel('files', { remember: false });
   if (init.tabs.length) {
     mgr.add(init.tabs, { activeIndex: init.active ?? init.tabs.length - 1, activate: true });
   } else {

@@ -28,6 +28,7 @@ pub struct Win {
     pub ready: bool,
     pub shown: bool,
     pub activate_on_show: bool,
+    pub open_workspace_on_ready: bool,
     /// 恢复为最大化：先按普通尺寸定位，第一次显示时再最大化（定位会清掉最大化状态）
     pub maximize_on_show: bool,
     /// 因为标签全部拖到别的窗口而关闭：不进“最近关闭”

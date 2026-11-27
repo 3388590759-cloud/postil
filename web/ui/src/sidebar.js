@@ -97,6 +97,7 @@ export class Sidebar {
     this.ftree = new FileTree(this.fbox, {
       getWorkspace: fo.getWorkspace || (() => null),
       getActive: fo.getActive || (() => null),
+      getActiveData: fo.getActiveData,
       getOpen: fo.getOpen || (() => []),
       openFile: fo.openFile || (() => {}),
       openWindow: fo.openWindow || (() => {}),
@@ -189,7 +190,8 @@ export class Sidebar {
   showPanel(panel, { remember = true } = {}) {
     if (!remember) {
       if (PANELS.includes(panel) && panel !== this.panel) { this.panel = panel; this.seq = -1; this.applyPanel(); }
-      if (!this.floating && !this.open) { this.open = true; this.apply(); this.onLayout(); }
+      if (this.floating) this.toggle(true);
+      else if (!this.open) { this.open = true; this.apply(); this.onLayout(); }
       this.onChange();
       this.refresh();
       return;

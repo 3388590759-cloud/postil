@@ -24,6 +24,7 @@ pub struct InitData {
     active: Option<usize>,
     workspace: Option<String>,
     side: Option<SideState>,
+    open_workspace_on_ready: bool,
     data_dir: String,
     portable: bool,
     windows: usize,
@@ -62,6 +63,7 @@ pub fn init_window<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>) -> R
         active: w.active,
         workspace: w.workspace.clone(),
         side: w.side,
+        open_workspace_on_ready: std::mem::take(&mut w.open_workspace_on_ready),
         data_dir: c.paths.data_dir.display().to_string(),
         portable: c.paths.portable,
         windows: n,
@@ -170,8 +172,8 @@ pub async fn tree_list(path: String) -> Result<crate::tree::Listing, String> {
 /// 文件夹树：本窗口树的根和展开着的文件夹（含根）；有变化时广播 postil://tree-changed。
 /// 同步命令（按调用顺序登记）；登记本身不读目录，网络盘上的签名由监视线程补算
 #[tauri::command]
-pub fn tree_watch<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, root: Option<String>, dirs: Vec<String>) {
-    app.state::<Arc<crate::tree::TreeWatch>>().set(window.label(), root, dirs);
+pub fn tree_watch<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, root: Option<String>, dirs: Vec<String>, poll_dirs: Option<Vec<String>>) {
+    app.state::<Arc<crate::tree::TreeWatch>>().set(window.label(), root, dirs, poll_dirs.unwrap_or_default());
 }
 
 /// 设置或关闭本窗口的工作区（文件夹树右键“设为工作区”“关闭工作区”）；返回规范后的路径。

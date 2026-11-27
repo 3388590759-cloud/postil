@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 import shutil
 import sys
 import tempfile
@@ -82,6 +84,7 @@ def prepare():
     write(WORK / "ws2" / "b.md", "# B\n")
     shutil.rmtree(WORK / "netws", ignore_errors=True)
     write(WORK / "netws" / "net.md", "# 网络盘\n")
+    write(WORK / "pre-existing.md", "created before launch")
     return ws
 
 
@@ -597,6 +600,243 @@ def t_no_errors(app: Postil, ws: Path):
     assert not bad, bad[:5]
 
 
+def fresh_workspace(page, name):
+    root = Path(tempfile.mkdtemp(prefix=name, dir=WORK))
+    page.evaluate("(p) => window.__postil.setWorkspace(p)", str(root))
+    page.evaluate("() => window.__postil.run('fileTree')")
+    wait_for(lambda: ft(page)["root"] and norm(ft(page)["root"]["path"]) == norm(root) and not ft(page)["loading"])
+    return root
+
+
+@case("V0.4.8 目录监视回归（02–06）：根和子目录同名替换、联接、折叠目录轮询与跨窗配额")
+def t_monitor_regressions(app, ws):
+    page = main_page(app)
+    root = fresh_workspace(page, "watch-")
+    replacement = root.with_name(root.name + "-old")
+    wait_for(lambda: tree_counts(app, page)["roots"] == 1)
+    root.rename(replacement)
+    write(root / "after.md", "first")
+    wait_for(lambda: row(page, "after.md"), what="替换后的根")
+    write(root / "later.md", "second")
+    wait_for(lambda: row(page, "later.md"), what="新根监视生效")
+
+    sub = root / "sub"
+    write(sub / "old.md", "first")
+    wait_for(lambda: row(page, "sub"))
+    click_row(page, "sub")
+    wait_for(lambda: row(page, "old.md"))
+    sub.rename(replacement / "removed")
+    wait_for(lambda: not row(page, "sub") and tree_counts(app, page)["dirs"] == 1)
+    staged = replacement / "staged"
+    write(staged / "fresh.md", "new")
+    staged.rename(sub)
+    wait_for(lambda: row(page, "fresh.md") and not row(page, "old.md"), what="同名目录自动重读")
+    write(sub / "third.md", "third")
+    wait_for(lambda: row(page, "third.md"))
+    link = root / "alias"
+    target = replacement / "target"
+    write(target / "nested" / "before.md", "before")
+    subprocess.run(["powershell", "-NoProfile", "-Command",
+                    "New-Item -ItemType Junction -Path $env:POSTIL_TEST_LINK -Target $env:POSTIL_TEST_TARGET | Out-Null"],
+                   env={**os.environ, "POSTIL_TEST_LINK": str(link), "POSTIL_TEST_TARGET": str(target)}, check=True)
+    wait_for(lambda: row(page, "alias"))
+    click_row(page, "alias")
+    wait_for(lambda: row(page, "nested"))
+    click_row(page, "nested")
+    wait_for(lambda: row(page, "before.md") and tree_counts(app, page)["polled"] == 2)
+    write(target / "nested" / "from-target.md", "target")
+    wait_for(lambda: row(page, "from-target.md"))
+    write(link / "from-link.md", "alias")
+    wait_for(lambda: row(page, "from-link.md"))
+    click_row(page, "alias")
+    wait_for(lambda: tree_counts(app, page)["polled"] == 0)
+
+    net = WORK / "netws"
+    shut = net / "shut"
+    shut.mkdir(exist_ok=True)
+    page.evaluate("(p) => window.__postil.setWorkspace(p)", str(net))
+    wait_for(lambda: row(page, "shut") and tree_counts(app, page)["polled"] == 1)
+    page.evaluate("() => window.__postil.ftree.clearMarks()")
+    time.sleep(1.6)
+    write(shut / "inside.md", "x")
+    wait_for(lambda: row(page, "shut")["mark"] == "inner", what="轮询父行圆点")
+
+    crowded = fresh_workspace(page, "slots-")
+    for i in range(255):
+        (crowded / f"s{i:03}").mkdir()
+    wait_for(lambda: row(page, "s254"))
+    page.evaluate("""async () => { const t = window.__postil.ftree;
+        for (const {e} of [...t.flat]) await t.toggle(e); }""")
+    wait_for(lambda: tree_counts(app, page)["dirs"] == 256)
+    second = Path(tempfile.mkdtemp(dir=WORK))
+    app.send("--new-window", str(second))
+    label = page.evaluate("() => window.__postil.label")
+    p2 = next(p for l, p in app.windows(2).items() if l != label)
+    wait_for(lambda: tree_counts(app, p2)["roots"] == 2 and "有 1 个目录需手动刷新" in ft(page)["notes"])
+    write(second / "second.md", "second")
+    wait_for(lambda: row(p2, "second.md"))
+    # 稳定排序下最后一个子目录被挤出；释放名额时补读此前漏掉的文件。
+    write(crowded / "s254" / "waiting.md", "saved")
+    p2.evaluate("() => { setTimeout(() => window.__TAURI__.core.invoke('close_window',{merged:false}), 0); }")
+    app.windows(1)
+    wait_for(lambda: row(page, "waiting.md") and not any("手动刷新" in x for x in ft(page)["notes"]))
+
+
+@case("V0.4.8 变更标记回归（07–11）：移入、同名重建、时钟差、保留时间改大小与清除")
+def t_mark_regressions(app, ws):
+    page = main_page(app)
+    root = fresh_workspace(page, "marks-")
+    (WORK / "pre-existing.md").rename(root / "imported.md")
+    wait_for(lambda: (row(page, "imported.md") or {}).get("mark") == "new")
+    clock = root / "clock.md"
+    old_time = int(time.time()) - 3600
+    write(clock, "abcdef")
+    os.utime(clock, (old_time, old_time))
+    write(root / "other.md", "other")
+    wait_for(lambda: row(page, "clock.md") and row(page, "other.md"))
+    click_row(page, "clock.md")
+    Postil.wait_loaded(page, clock.name)
+    click_row(page, "other.md")
+    Postil.wait_loaded(page, "other.md")
+    write(clock, "ABCDEF")
+    os.utime(clock, (old_time + 60, old_time + 60))
+    wait_for(lambda: row(page, "clock.md")["mark"] == "mod")
+    click_row(page, "clock.md")
+    Postil.wait_loaded(page, clock.name)
+    click_row(page, "other.md")
+    Postil.wait_loaded(page, "other.md")
+    write(clock, "size changed at same mtime")
+    os.utime(clock, (old_time + 60, old_time + 60))
+    wait_for(lambda: row(page, "clock.md")["mark"] == "mod")
+    clock.unlink()
+    wait_for(lambda: not row(page, "clock.md"))
+    write(clock, "brand new")
+    wait_for(lambda: row(page, "clock.md")["mark"] == "new")
+    sub = root / "sub"
+    write(sub / "prior.md", "prior")
+    wait_for(lambda: row(page, "sub"))
+    click_row(page, "sub")
+    wait_for(lambda: row(page, "prior.md"))
+    page.evaluate("() => window.__postil.ftree.clearMarks()")
+    click_row(page, "sub")
+    write(sub / "prior.md", "before clear")
+    write(root / "marker.md", "marker")
+    wait_for(lambda: row(page, "marker.md"))
+    clear = next(o["label"] for o in root_menu(page) if o["label"].startswith("全部标为已看"))
+    menu_click(page, clear)
+    wait_for(lambda: not page.evaluate("() => window.__postil.ftree.clearing") and ft(page)["marks"] == 0)
+    click_row(page, "sub")
+    wait_for(lambda: row(page, "prior.md") and not ft(page)["loading"])
+    assert row(page, "prior.md")["mark"] == ""
+    write(sub / "prior.md", "after clear")
+    wait_for(lambda: row(page, "prior.md")["mark"] == "mod")
+
+
+@case("V0.4.8 树定位回归（01、13、14、16、17）：异步切标签、截断、根种类与键盘焦点")
+def t_locate_regressions(app, ws):
+    page = main_page(app)
+    root = fresh_workspace(page, "locate-")
+    old, top = root / "sub" / "old.md", root / "top.md"
+    write(old, "old")
+    write(top, "top")
+    open_here(page, old)
+    current = lambda: page.locator(".ft-row.current").get_attribute("title", timeout=500)
+    wait_for(lambda: current() == str(old) and tree_counts(app, page)["dirs"] == 2)
+    open_here(page, top)
+    wait_for(lambda: current() == str(top))
+    page.click("#sidebar .side-head [data-act=ft-collapse]")
+    page.evaluate("""([sub, doc]) => {const t=window.__postil.ftree, load=t.load.bind(t);
+        t.load=async (k,p,f) => {
+            if(p===sub && f) { t.load=load; await new Promise(r=>window.releaseList=r); }
+            return load(k,p,f);
+        }; window.__postil.mgr.activatePath(doc);
+    }""", [str(old.parent), str(old)])
+    wait_for(lambda: page.evaluate("() => !!window.releaseList"))
+    activate(page, top)
+    wait_for(lambda: current() == str(top))
+    page.evaluate("() => window.releaseList()")
+    time.sleep(0.2)
+    page.focus(".ft-list")
+    page.keyboard.press("Enter")
+    assert Postil.active(page)["path"] == str(top)
+    page.evaluate("() => window.__postil.setWorkspace(null)")
+    wait_for(lambda: page.locator(".ft-chip").inner_text() == "所在文件夹")
+    root_menu(page)
+    menu_click(page, "设为工作区")
+    wait_for(lambda: page.locator(".ft-chip").inner_text() == "工作区")
+
+    big = root / "big"
+    for i in range(2002):
+        write(big / f"item{i:04}.md", "x")
+    open_here(page, big / "item1999.md")
+    wait_for(lambda: current() == str(big / "item1999.md"))
+    open_here(page, big / "item2001.md")
+    page.click("#sidebar [data-act=locate]")
+    wait_for(lambda: "2000" in page.locator("body > #toast").inner_text())
+    page.focus(".ft-list")
+    page.keyboard.press("Home")
+    for _ in range(37):
+        page.keyboard.press("ArrowDown")
+        assert page.evaluate("""() => {const list=document.querySelector('.ft-list');
+          const item=list.querySelector('.sel').getBoundingClientRect(), box=list.getBoundingClientRect();
+          return item.top>=box.top-1 && item.bottom<=box.bottom+1;}""")
+    selected = page.locator(".ft-row.sel").get_attribute("title")
+    write(root / "aaa.md", "outside")
+    wait_for(lambda: row(page, "aaa.md"))
+    assert page.evaluate("""() => document.getElementById(document.querySelector('.ft-list')
+        .getAttribute('aria-activedescendant'))?.title""") == selected
+
+
+@case("V0.4.8 打开工作区回归（12、15）：窄窗浮层、文件夹与文档混合启动")
+def t_workspace_regressions(app, ws):
+    page = main_page(app)
+    ws2 = WORK / "ws2"
+    cdp = page.context.new_cdp_session(page)
+    try:
+        cdp.send("Emulation.setDeviceMetricsOverride", {"width":700,"height":640,"deviceScaleFactor":0,"mobile":False})
+        wait_for(lambda: side(page)["floating"])
+        page.evaluate("() => window.__postil.toggleSidebar(false)")
+        page.evaluate("(p)=>window.__TAURI__.core.invoke('open_paths', {items:[{path:p}],newWindow:false})", str(ws2))
+        wait_for(lambda: side(page)["visible"] and names(page) == ["a.md","b.md"])
+    finally:
+        cdp.send("Emulation.clearDeviceMetricsOverride")
+        cdp.detach()
+    # 新进程有独立数据目录；默认侧栏是大纲。
+    app.disconnect()
+    clean = Postil(app.exe, WORK / "mixed-data")
+    try:
+        clean.launch(str(ws2), str(ws2 / "a.md"))
+        mixed = main_page(clean)
+        Postil.wait_loaded(mixed, "a.md")
+        assert side(mixed)["visible"] and side(mixed)["panel"] == "files"
+        mixed.click("#sidebar .side-tab[data-panel=toc]")
+        wait_for(lambda: win_state(clean, mixed)["side"]["panel"] == "toc")
+        time.sleep(1.5)
+        clean.kill()
+        clean.launch()
+        mixed = main_page(clean)
+        Postil.wait_loaded(mixed, "a.md")
+        assert side(mixed)["panel"] == "toc"
+        time.sleep(1.5)
+        clean.kill()
+        session_path = clean.data_dir / "session.json"
+        session = json.loads(session_path.read_text(encoding="utf-8"))
+        for w in session["windows"]: w.pop("side", None)
+        session_path.write_text(json.dumps(session), encoding="utf-8")
+        clean.launch()
+        mixed = main_page(clean)
+        Postil.wait_loaded(mixed, "a.md")
+        assert side(mixed)["panel"] == "toc"
+        # 恢复窗口尚未初始化时，命令行请求应优先于刚恢复的大纲面板。
+        clean.kill()
+        clean.launch(str(ws))
+        mixed = main_page(clean)
+        wait_for(lambda: side(mixed)["panel"] == "files" and norm(ft(mixed)["root"]["path"]) == norm(ws))
+    finally:
+        clean.kill()
+        app.connect()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default=str(ROOT / "host" / "target" / "release" / "postil.exe"))
@@ -613,7 +853,7 @@ def main():
     try:
         app.launch(str(ws / "docs" / "方案.md"))
         for t in (t_panels, t_file_root, t_expand_open, t_set_workspace, t_marks, t_own_save, t_clear_marks, t_scope, t_context_menu,
-                  t_keyboard, t_watch_scope, t_poll, t_close_workspace, t_open_folder, t_narrow, t_large, t_restart, t_no_errors):
+                  t_keyboard, t_watch_scope, t_poll, t_close_workspace, t_open_folder, t_narrow, t_large, t_restart, t_monitor_regressions, t_mark_regressions, t_locate_regressions, t_workspace_regressions, t_no_errors):
             t(app, ws)
             if not app.alive():
                 raise SystemExit("应用退出了")

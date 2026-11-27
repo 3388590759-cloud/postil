@@ -42,6 +42,7 @@ pub struct Entry {
     pub name: String,
     pub path: String,
     pub dir: bool,
+    pub link_dir: bool,
     /// 修改时间（毫秒，和 `DocData.mtime` 同一口径）
     pub mtime: u64,
     /// 创建时间（毫秒）；文件系统不提供时等于修改时间
@@ -131,6 +132,26 @@ pub fn list(path: &str) -> Result<Listing, String> {
     list_max(path, LIST_MAX)
 }
 
+/// 子目录的枚举时间可能滞后。列表和轮询统一从目标读取目录元数据。
+fn entry_meta(e: &fs::DirEntry) -> Option<(fs::Metadata, bool)> {
+    let meta = e.metadata().ok()?;
+    if hidden(&meta) {
+        return None;
+    }
+    #[cfg(windows)]
+    let link = {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT（含目录联接）
+    };
+    #[cfg(not(windows))]
+    let link = meta.file_type().is_symlink();
+    if link || meta.is_dir() {
+        Some((fs::metadata(e.path()).ok()?, link))
+    } else {
+        Some((meta, false))
+    }
+}
+
 fn list_max(path: &str, max: usize) -> Result<Listing, String> {
     let rd = fs::read_dir(path).map_err(|e| dir_msg(&e))?;
     let mut out = Vec::new();
@@ -140,19 +161,7 @@ fn list_max(path: &str, max: usize) -> Result<Listing, String> {
             continue;
         }
         let p = e.path();
-        // Windows 上 DirEntry::metadata 不跟随符号链接，取自目录枚举的数据，不另开文件
-        let Ok(mut meta) = e.metadata() else { continue };
-        if hidden(&meta) {
-            continue;
-        }
-        // 符号链接取目标的；子文件夹也另取一次：目录枚举给出的子文件夹修改时间取自父目录的索引，
-        // 里面新建、删除文件后不会马上更新，而“折叠着的文件夹里有变化”靠的正是它
-        if meta.file_type().is_symlink() || meta.is_dir() {
-            match fs::metadata(&p) {
-                Ok(m) => meta = m,
-                Err(_) => continue,
-            }
-        }
+        let Some((meta, link)) = entry_meta(&e) else { continue };
         let dir = meta.is_dir();
         if !dir && !crate::docs::is_supported(&p) {
             continue;
@@ -162,6 +171,7 @@ fn list_max(path: &str, max: usize) -> Result<Listing, String> {
             name,
             path: path_string(&p),
             dir,
+            link_dir: dir && link,
             mtime,
             created: ms(meta.created()).unwrap_or(mtime),
             size: if dir { 0 } else { meta.len() },
@@ -183,7 +193,7 @@ fn signature(dir: &Path) -> Option<u64> {
             if skip_name(&name) {
                 return None;
             }
-            let m = e.metadata().ok()?;
+            let (m, _) = entry_meta(&e)?;
             Some((name, m.len(), ms(m.modified()).unwrap_or(0)))
         })
         .collect();
@@ -208,6 +218,7 @@ enum Msg {
     Dir(String),
     Rescan,
     Wake,
+    Limits(HashMap<String, usize>),
 }
 
 struct Pending {
@@ -226,6 +237,7 @@ impl Pending {
 struct Reg {
     root: Option<(String, PathBuf)>,
     dirs: HashMap<String, PathBuf>,
+    poll: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -233,7 +245,9 @@ struct Inner {
     watcher: Option<RecommendedWatcher>,
     wins: HashMap<String, Reg>,
     /// 系统递归监视着的根
-    roots: HashMap<String, PathBuf>,
+    roots: HashMap<String, (PathBuf, Option<crate::watch::DirId>)>,
+    limited: HashMap<String, usize>,
+    admitted: HashSet<String>,
     /// 系统监视着的根不在了（删除、移走）：重新出现之前不再尝试系统监视
     broken: HashSet<String>,
     /// 轮询的文件夹（不在系统监视着的根下面的）：键 → (路径, 上次的签名)
@@ -259,11 +273,11 @@ pub struct TreeWatch {
 
 impl TreeWatch {
     /// 启动监视线程；emit 收到变了的文件夹路径（已去重）
-    pub fn start(emit: impl Fn(Vec<String>) + Send + 'static) -> Arc<TreeWatch> {
+    pub fn start(emit: impl Fn(Vec<String>, HashMap<String, usize>) + Send + 'static) -> Arc<TreeWatch> {
         Self::start_with(WatchOpts::from_env(), emit)
     }
 
-    pub fn start_with(opts: WatchOpts, emit: impl Fn(Vec<String>) + Send + 'static) -> Arc<TreeWatch> {
+    pub fn start_with(opts: WatchOpts, emit: impl Fn(Vec<String>, HashMap<String, usize>) + Send + 'static) -> Arc<TreeWatch> {
         let (tx, rx) = mpsc::channel::<Msg>();
         let keys: Arc<RwLock<HashSet<String>>> = Arc::default();
         let watcher = if opts.disable_native {
@@ -353,6 +367,7 @@ impl TreeWatch {
                     let mut push = |k: String| {
                         pending.entry(k).and_modify(|p| p.last = now).or_insert(Pending { first: now, last: now });
                     };
+                    let mut limits = HashMap::new();
                     match msg {
                         Some(Msg::Dir(k)) => push(k),
                         Some(Msg::Rescan) => {
@@ -363,6 +378,7 @@ impl TreeWatch {
                         }
                         // 有新登记的轮询文件夹：马上补算签名作为起点
                         Some(Msg::Wake) => w.prime(),
+                        Some(Msg::Limits(counts)) => limits = counts,
                         None => {}
                     }
 
@@ -388,8 +404,8 @@ impl TreeWatch {
                     }
                     let mut seen = HashSet::new();
                     out.retain(|p| seen.insert(path_key(p)));
-                    if !out.is_empty() {
-                        emit(out);
+                    if !out.is_empty() || !limits.is_empty() {
+                        emit(out, limits);
                     }
                 }
             })
@@ -406,13 +422,13 @@ impl TreeWatch {
     }
 
     /// 窗口上报自己的树：根，和展开着的文件夹（含根）。root 为 None 且 dirs 为空表示不再需要
-    pub fn set(&self, label: &str, root: Option<String>, dirs: Vec<String>) {
+    pub fn set(&self, label: &str, root: Option<String>, dirs: Vec<String>, poll: Vec<String>) {
         let norm = |d: String| {
             let d = d.trim().to_string();
             (!d.is_empty()).then(|| (path_key(&d), PathBuf::from(d)))
         };
         let root = root.and_then(norm);
-        let mut reg = Reg { dirs: dirs.into_iter().filter_map(norm).take(WATCH_MAX).collect(), ..Default::default() };
+        let mut reg = Reg { dirs: dirs.into_iter().filter_map(norm).collect(), poll: poll.iter().map(|p| path_key(p)).collect(), ..Default::default() };
         if let Some((k, p)) = &root {
             reg.dirs.entry(k.clone()).or_insert_with(|| p.clone());
         }
@@ -441,15 +457,38 @@ impl TreeWatch {
         let mut dirs: HashMap<String, PathBuf> = HashMap::new();
         let mut labels: Vec<String> = g.wins.keys().cloned().collect();
         labels.sort();
-        for l in &labels {
-            for (k, p) in &g.wins[l].dirs {
-                if dirs.len() < WATCH_MAX || dirs.contains_key(k) {
-                    dirs.entry(k.clone()).or_insert_with(|| p.clone());
+        // 先给每个不同的根留名额，再稳定地分给展开目录。
+        for label in &labels {
+            if let Some((k, p)) = &g.wins[label].root {
+                if dirs.len() < WATCH_MAX {
+                    dirs.insert(k.clone(), p.clone());
                 }
             }
         }
+        for label in &labels {
+            let mut entries: Vec<_> = g.wins[label].dirs.iter().collect();
+            entries.sort_by_key(|(k, _)| *k);
+            for (k, p) in entries {
+                if dirs.len() >= WATCH_MAX { break; }
+                dirs.entry(k.clone()).or_insert_with(|| p.clone());
+            }
+        }
+        let limited: HashMap<_, _> = labels.iter().map(|l| {
+            (l.clone(), g.wins[l].dirs.keys().filter(|k| !dirs.contains_key(*k)).count())
+        }).collect();
+        let changes: HashMap<_, _> = limited.iter().filter(|(l, n)| g.limited.get(*l) != Some(*n))
+            .map(|(l, n)| (l.clone(), *n)).collect();
+        if !changes.is_empty() { let _ = self.tx.send(Msg::Limits(changes)); }
+        if g.limited.values().any(|n| *n > 0) {
+            for k in dirs.keys().filter(|k| !g.admitted.contains(*k)) {
+                let _ = self.tx.send(Msg::Dir(k.clone()));
+            }
+        }
+        g.admitted = dirs.keys().cloned().collect();
+        g.limited = limited;
+        let want_roots: HashMap<_, _> = want_roots.into_iter().filter(|(k, _)| dirs.contains_key(k)).collect();
         // 根：不再需要的注销；新的尝试系统递归监视（网络盘、坏掉的、不存在的不试）
-        let gone: Vec<(String, PathBuf)> = g.roots.iter().filter(|(k, _)| !want_roots.contains_key(*k)).map(|(k, p)| (k.clone(), p.clone())).collect();
+        let gone: Vec<(String, PathBuf)> = g.roots.iter().filter(|(k, _)| !want_roots.contains_key(*k)).map(|(k, (p, _))| (k.clone(), p.clone())).collect();
         for (k, p) in gone {
             if let Some(w) = g.watcher.as_mut() {
                 let _ = w.unwatch(&p);
@@ -462,14 +501,15 @@ impl TreeWatch {
                 continue;
             }
             if g.watcher.as_mut().is_some_and(|w| w.watch(&p, RecursiveMode::Recursive).is_ok()) {
-                g.roots.insert(k, p);
+                let id = crate::watch::dir_id(&p);
+                g.roots.insert(k, (p, id));
             }
         }
         // 展开着的文件夹：在系统监视着的根下面的由回调放行，其余的轮询（保留上次的签名）
         let mut keys = HashSet::new();
         let mut polled = HashMap::new();
         for (k, p) in dirs {
-            if g.roots.keys().any(|r| under(&k, r)) {
+            if !g.wins.values().any(|w| w.poll.contains(&k)) && g.roots.keys().any(|r| under(&k, r)) {
                 keys.insert(k);
             } else {
                 let sig = g.polled.remove(&k).map(|(_, s)| s).unwrap_or(Sig::Unknown);
@@ -485,26 +525,30 @@ impl TreeWatch {
 
     /// 系统监视着的根不在了（删除、移走）：注销，它和下面展开着的文件夹改为轮询；返回这些根
     fn check_roots(&self) -> Vec<String> {
-        let mut g = self.lock();
-        let gone: Vec<(String, PathBuf)> = g.roots.iter().filter(|(_, p)| !p.is_dir()).map(|(k, p)| (k.clone(), p.clone())).collect();
-        if gone.is_empty() {
-            return Vec::new();
-        }
-        for (k, p) in &gone {
-            if let Some(w) = g.watcher.as_mut() {
-                let _ = w.unwatch(p);
+        let roots = self.lock().roots.clone();
+        let mut changed = Vec::new();
+        for (k, (p, prior)) in roots {
+            let current = crate::watch::dir_id(&p);
+            if current == prior && current.is_some() { continue; }
+            let missing = current.is_none() && !p.is_dir();
+            let mut g = self.lock();
+            if g.roots.get(&k) != Some(&(p.clone(), prior)) { continue; }
+            if !missing && (prior.is_none() || current.is_none()) {
+                if current.is_some() { g.roots.insert(k, (p, current)); }
+                continue;
             }
-            g.roots.remove(k);
-            g.broken.insert(k.clone());
-        }
-        self.apply(&mut g);
-        // 不在了的根：签名记为“读不了”，重新出现时通知
-        for (k, _) in &gone {
-            if let Some(x) = g.polled.get_mut(k) {
-                x.1 = Sig::Known(None);
+            if let Some(w) = g.watcher.as_mut() { let _ = w.unwatch(&p); }
+            g.roots.remove(&k);
+            if missing { g.broken.insert(k.clone()); }
+            self.apply(&mut g);
+            if missing {
+                if let Some(x) = g.polled.get_mut(&k) { x.1 = Sig::Known(None); }
+            }
+            for reg in g.wins.values() {
+                changed.extend(reg.dirs.iter().filter(|(dir, _)| under(dir, &k)).map(|(_, path)| path_string(path)));
             }
         }
-        gone.iter().map(|(_, p)| path_string(p)).collect()
+        changed
     }
 
     /// 轮询一轮：返回签名变了的文件夹（新登记的只补算签名、不算变化）。坏掉的根重新出现时恢复系统监视
@@ -663,10 +707,10 @@ mod tests {
         fs::create_dir_all(&sub).unwrap();
         fs::create_dir_all(&shut).unwrap();
         let (tx, rx) = mpsc::channel();
-        let w = TreeWatch::start_with(WatchOpts::default(), move |v| {
+        let w = TreeWatch::start_with(WatchOpts::default(), move |v, _| {
             let _ = tx.send(v);
         });
-        w.set("w1", Some(s(&root)), vec![s(&sub)]);
+        w.set("w1", Some(s(&root)), vec![s(&sub)], vec![]);
         assert_eq!(w.counts(), (1, 2, 0));
         std::thread::sleep(Duration::from_millis(100));
         fs::write(sub.join("new.md"), "# 新").unwrap();
@@ -707,8 +751,8 @@ mod tests {
         let a = root.join("a");
         let deep = a.join("deep");
         fs::create_dir_all(&deep).unwrap();
-        let w = TreeWatch::start_with(WatchOpts::default(), |_| {});
-        w.set("w1", Some(s(&root)), vec![s(&a), s(&deep)]);
+        let w = TreeWatch::start_with(WatchOpts::default(), |_, _| {});
+        w.set("w1", Some(s(&root)), vec![s(&a), s(&deep)], vec![]);
         assert_eq!(w.counts(), (1, 3, 0));
         fs::rename(&a, root.join("b")).expect("展开着的子文件夹应当能改名");
         w.retain(&[]);
@@ -720,12 +764,12 @@ mod tests {
         let d = tmp_dir("poll");
         let opts = WatchOpts { poll_interval: Duration::from_millis(100), force_poll: true, ..Default::default() };
         let (tx, rx) = mpsc::channel();
-        let w = TreeWatch::start_with(opts, move |v| {
+        let w = TreeWatch::start_with(opts, move |v, _| {
             let _ = tx.send(v);
         });
         let sub = d.join("later");
         // 还不存在的文件夹也可以登记：出现后通知
-        w.set("w1", Some(s(&d)), vec![s(&sub)]);
+        w.set("w1", Some(s(&d)), vec![s(&sub)], vec![]);
         assert_eq!(w.counts(), (0, 0, 2));
         // 登记后监视线程马上补算起点签名，这之后的变化才算
         std::thread::sleep(Duration::from_millis(200));
@@ -737,16 +781,49 @@ mod tests {
     }
 
     #[test]
+    fn replaces_native_root_without_observing_absence() {
+        let base = tmp_dir("quick-swap");
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let w = TreeWatch::start_with(WatchOpts::default(), move |dirs, _| {
+            if !dirs.is_empty() { let _ = tx.send(dirs); }
+        });
+        w.set("one", Some(s(&root)), vec![], vec![]);
+        fs::rename(&root, base.join("old")).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("already.md"), "1").unwrap();
+        assert!(w.check_roots().contains(&s(&root)));
+        while rx.try_recv().is_ok() {}
+        fs::write(root.join("later.md"), "2").unwrap();
+        assert!(recv_dir(&rx, &root, Duration::from_secs(3)));
+        w.retain(&[]);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn poll_notices_creation_in_collapsed_directory() {
+        let root = tmp_dir("collapsed");
+        let sub = root.join("shut");
+        fs::create_dir_all(&sub).unwrap();
+        let first = signature(&root);
+        std::thread::sleep(Duration::from_millis(30));
+        fs::write(sub.join("new.md"), "1").unwrap();
+        assert_ne!(signature(&root), first);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn native_root_removed_then_recreated() {
         let base = tmp_dir("gone");
         let d = base.join("ws");
         fs::create_dir_all(&d).unwrap();
         let opts = WatchOpts { poll_interval: Duration::from_millis(100), ..Default::default() };
         let (tx, rx) = mpsc::channel();
-        let w = TreeWatch::start_with(opts, move |v| {
+        let w = TreeWatch::start_with(opts, move |v, _| {
             let _ = tx.send(v);
         });
-        w.set("w1", Some(s(&d)), vec![]);
+        w.set("w1", Some(s(&d)), vec![], vec![]);
         assert_eq!(w.counts(), (1, 1, 0));
         fs::remove_dir_all(&d).unwrap();
         // 核对发现根不在了：通知，改为轮询

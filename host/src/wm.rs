@@ -120,11 +120,12 @@ pub struct WinInit {
     pub size: Option<(u32, u32)>,
     /// 侧栏状态；None 时由页面沿用最近一次的设置
     pub side: Option<SideState>,
+    pub open_workspace_on_ready: bool,
 }
 
 impl WinInit {
     pub fn empty(activate: bool) -> WinInit {
-        WinInit { tabs: vec![], active: None, workspace: None, bounds: None, maximized: false, activate, at: None, size: None, side: None }
+        WinInit { tabs: vec![], active: None, workspace: None, bounds: None, maximized: false, activate, at: None, size: None, side: None, open_workspace_on_ready: false }
     }
 }
 
@@ -151,6 +152,7 @@ pub fn create_window<R: Runtime>(app: &AppHandle<R>, init: WinInit) -> Result<St
             bounds: init.bounds,
             maximized: init.maximized,
             side: init.side,
+            open_workspace_on_ready: init.open_workspace_on_ready,
             activate_on_show: init.activate,
             maximize_on_show: init.maximized,
             ..Default::default()
@@ -283,6 +285,7 @@ pub fn startup<R: Runtime>(app: &AppHandle<R>, req: OpenRequest) -> Result<(), S
                     at: None,
                     size: None,
                     side: w.side,
+                    open_workspace_on_ready: false,
                 },
             )?;
             restored += 1;
@@ -403,6 +406,7 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, req: OpenRequest, from: Option<Strin
             WinInit {
                 active: if n > 0 { Some(n - 1) } else { None },
                 tabs: new_tabs,
+                open_workspace_on_ready: workspace.is_some(),
                 workspace,
                 ..WinInit::empty(true)
             },
@@ -445,6 +449,7 @@ fn deliver_open<R: Runtime>(app: &AppHandle<R>, label: &str, tabs: Vec<TabState>
                 }
                 if workspace.is_some() {
                     w.workspace = workspace.clone();
+                    w.open_workspace_on_ready = true;
                 }
                 false
             }
@@ -595,6 +600,7 @@ pub fn reopen_closed<R: Runtime>(app: &AppHandle<R>, caller: &str) -> Result<Opt
                     at: None,
                     size: None,
                     side: window.side,
+                    open_workspace_on_ready: false,
                 },
             )?;
             Ok(Some(json!({ "window": true })))

@@ -3,7 +3,7 @@
 //   切到根外面的文档才换）；当前文档不在工作区里时可以在工作区和它所在的文件夹之间切换
 // - 只列子文件夹和受支持的文件（Rust tree_list），展开时才列下一层；切换标签时展开到当前文件并高亮
 // - 新增或修改的文件有标记（只在内存里，按窗口）：
-//   · 列出过、用户知道的版本（基线）之后修改时间变新了 → “改”
+//   · 列出过、用户知道的版本（基线）之后修改时间或大小发生变化 → “改”
 //   · 第一次见到的：在本窗口启动（或“全部标为已看”）之后创建的 → “新”，之后修改过的 → “改”，其余记为基线
 //   · 在本窗口切到它的标签、正看着它、由本窗口保存的版本都算看过，标记清除；新出现的文件夹展开后不再标“新”
 //   · 折叠着的文件夹里有标记，或者它在上次列出之后（且在起点之后）有增删改名（文件夹的修改时间变了）时，后面显示一个圆点
@@ -62,7 +62,7 @@ export class FileTree {
     this.loading = new Map();
     this.again = new Set();
     this.expanded = new Set();
-    /** 文件键 → 用户知道的版本的修改时间（文件夹为 0） */
+    /** 文件键 → 用户知道的版本的修改时间和字节数（文件夹为 null） */
     this.base = new Map();
     /** 键 → 'new' | 'mod' */
     this.marks = new Map();
@@ -83,6 +83,7 @@ export class FileTree {
     this.active = false;
     this.started = false;
     this.wantScroll = false;
+    this.limited = 0;
     this.watchSig = '';
     this.seq = 0;
     /** 画出来的行：[{ e, depth, parent }] */
@@ -137,16 +138,17 @@ export class FileTree {
     }
     this.active = on;
     if (on) this.sync({ refresh: true });
-    else this.watch();
+    else { this.seq++; this.watch(); }
   }
 
   /** 当前标签变了（或者它换了文件）：看过的清掉标记；树开着时换根、展开到它 */
   activeChanged() {
     const ap = this.o.getActive();
     const ak = ap ? pathKey(ap) : null;
-    if (ak && ak !== this.seenActive) {
-      const e = this.entryOf(ak);
-      this.know(ak, Math.max(e ? e.mtime : 0, Date.now()));
+    if (ak && (ak !== this.seenActive || !this.base.has(ak))) {
+      const doc = this.o.getActiveData?.();
+      const version = doc && pathKey(doc.path) === ak ? doc : this.entryOf(ak);
+      if (version) this.know(ak, version);
     }
     this.seenActive = ak;
     // 树没显示时不动：再显示时（lastActive 没跟着变）展开到当前文件
@@ -164,10 +166,16 @@ export class FileTree {
     if (!this.active) return;
     const seq = ++this.seq;
     const r = this.computeRoot();
-    const changed = (r ? r.key : null) !== this.syncedKey;
+    const changed = (r?.key ?? null) !== this.syncedKey;
+    const kindChanged = r?.kind !== this.syncedKind;
+    const ak = pathKey(this.o.getActive()) || null;
+    const target = JSON.stringify([r?.key, r?.kind, ak]);
+    if (reveal) this.pendingReveal = target;
     this.root = r;
     if (!r) {
       this.syncedKey = null;
+      this.syncedKind = null;
+      this.pendingReveal = null;
       this.render();
       this.watch();
       return;
@@ -179,21 +187,21 @@ export class FileTree {
       await this.load(r.key, r.path);
     }
     if (seq !== this.seq || !this.active) return;
-    const ap = this.o.getActive();
-    const ak = ap ? pathKey(ap) : null;
-    const moved = ak !== this.lastActive;
-    if (reveal || changed || moved) {
+    let result;
+    if (this.pendingReveal === target || changed || ak !== this.lastActive) {
+      result = await this.reveal(r, this.o.getActive(), seq);
+      if (seq !== this.seq || !this.active) return;
       this.lastActive = ak;
-      await this.reveal();
-      if (seq !== this.seq) return;
-    } else if (!refresh) {
-      // 根和当前文件都没变（文档重新渲染、状态变化）：只更新哪些文件开着
+      this.pendingReveal = null;
+    } else if (!refresh && !kindChanged) {
       this.paintOpened();
       return;
     }
     this.syncedKey = r.key;
+    this.syncedKind = r.kind;
     this.render();
     this.watch();
+    return result;
   }
 
   paintOpened() {
@@ -208,7 +216,11 @@ export class FileTree {
   refresh() { return this.sync({ refresh: true }); }
 
   /** Rust 报告这些文件夹有变化 */
-  onChanged(dirs) {
+  onChanged(dirs, limited) {
+    if (Number.isInteger(limited) && limited !== this.limited) {
+      this.limited = limited;
+      if (this.active) this.render();
+    }
     if (!this.active || !this.root) return;
     const keys = new Set((dirs || []).map(pathKey));
     const tasks = this.visibleDirs().filter(([k]) => keys.has(k)).map(([k, p]) => this.load(k, p, true));
@@ -220,11 +232,11 @@ export class FileTree {
   visibleDirs() {
     const out = [];
     if (!this.root) return out;
-    const walk = (k, path) => {
-      out.push([k, path]);
+    const walk = (k, path, poll = false) => {
+      out.push([k, path, poll]);
       const c = this.cache.get(k);
       if (!c || !c.entries) return;
-      for (const e of c.entries) if (e.dir && this.expanded.has(e.key)) walk(e.key, e.path);
+      for (const e of c.entries) if (e.dir && this.expanded.has(e.key)) walk(e.key, e.path, poll || e.linkDir);
     };
     walk(this.root.key, this.root.path);
     return out;
@@ -234,28 +246,39 @@ export class FileTree {
   watch() {
     const on = this.active && this.root;
     const root = on ? this.root.path : null;
-    const dirs = on ? this.visibleDirs().map(([, p]) => p) : [];
-    const sig = (root || '') + '|' + dirs.join('|');
+    const visible = on ? this.visibleDirs() : [];
+    const dirs = visible.map(([, p]) => p);
+    const pollDirs = visible.filter(([, , poll]) => poll).map(([, p]) => p);
+    const sig = JSON.stringify([root, dirs, pollDirs]);
+    if (!on) this.limited = 0;
     if (sig === this.watchSig) return;
     this.watchSig = sig;
-    invoke('tree_watch', { root, dirs }).catch(() => {});
+    invoke('tree_watch', { root, dirs, pollDirs }).catch(() => {});
   }
 
   // ---------- 列出、标记 ----------
-  load(k, path, force = false) {
+  load(k, path, force = false, acknowledge = false) {
     if (this.loading.has(k)) {
+      // 清除操作必须用自己发起的读取建立基线，不能使用点击前的在途快照。
+      if (acknowledge) return this.loading.get(k).then(() => this.cache.has(k) && this.load(k, path, true, true));
       if (force) this.again.add(k);
       return this.loading.get(k);
     }
     if (!force && this.cache.has(k)) return Promise.resolve();
     const t0 = Date.now();
     const p = invoke('tree_list', { path })
-      .then((l) => { this.listedAt.set(k, t0); this.ingest(k, path, l); }, (e) => {
+      .then((l) => {
+        if (this.loading.get(k) !== p) return;
+        this.listedAt.set(k, t0);
+        this.ingest(k, path, l);
+        if (acknowledge) for (const e of l.entries) this.know(e.key, e);
+      }, (e) => {
+        if (this.loading.get(k) !== p) return;
         const prev = this.cache.get(k);
-        if (prev && prev.entries) for (const x of prev.entries) this.unmark(x.key, x.dir);
-        this.cache.set(k, { path, entries: null, more: 0, error: String(e) });
+        this.cache.set(k, { ...prev, path, more: prev?.more || 0, error: String(e) });
       })
       .finally(() => {
+        if (this.loading.get(k) !== p) return;
         this.loading.delete(k);
         if (this.again.delete(k)) return this.load(k, path, true);
         return null;
@@ -268,63 +291,94 @@ export class FileTree {
     const ap = this.o.getActive();
     const ak = ap ? pathKey(ap) : null;
     const prev = this.cache.get(k);
+    const was = new Set((prev?.entries || []).map((e) => e.key));
     const now = new Set();
+    const completeBefore = prev?.entries && !prev.error && !prev.more;
     for (const e of l.entries) {
       e.key = pathKey(e.path);
       now.add(e.key);
-      this.mark(e, e.key === ak);
+      this.mark(e, e.key === ak, completeBefore && !was.has(e.key));
     }
-    if (prev && prev.entries) for (const e of prev.entries) if (!now.has(e.key)) this.unmark(e.key, e.dir);
+    if (!l.more && prev?.entries) {
+      for (const e of prev.entries) if (!now.has(e.key)) this.forget(e.key, e.dir);
+    }
     this.cache.set(k, { path, entries: l.entries, more: l.more || 0, error: null });
+    const restored = l.entries.filter((e) => e.dir && this.expanded.has(e.key) && !this.cache.has(e.key));
+    if (restored.length) {
+      Promise.all(restored.map((e) => this.load(e.key, e.path))).then(() => {
+        if (this.active) { this.render(); this.watch(); }
+      });
+    }
   }
 
-  /** 给一项定标记（规则见文件开头） */
-  mark(e, seen) {
+  mark(e, seen, added) {
     const k = e.key;
-    if (seen && !e.dir) { this.know(k, e.mtime); return; }
-    if (e.dir) {
-      if (this.base.has(k)) return;
-      if (e.created > this.since) this.marks.set(k, 'new');
-      else this.base.set(k, 0);
-      return;
-    }
-    if (this.base.has(k)) {
-      if (e.mtime > this.base.get(k)) this.marks.set(k, 'mod');
+    if (seen && !e.dir) { this.know(k, e); return; }
+    const known = this.base.get(k);
+    if (added && known && known.mtime === e.mtime && known.size === e.size) {
+      this.know(k, e); // 本窗口保存或打开的版本先于父目录通知到达
+    } else if (added || this.marks.get(k) === 'new') {
+      this.marks.set(k, 'new');
+    } else if (this.base.has(k)) {
+      const base = this.base.get(k);
+      if (!e.dir && (!base || e.mtime !== base.mtime || e.size !== base.size)) this.marks.set(k, 'mod');
       else this.marks.delete(k);
-      return;
+    } else if (e.created > this.since) this.marks.set(k, 'new');
+    else if (!e.dir && e.mtime > this.since) this.marks.set(k, 'mod');
+    else this.know(k, e);
+  }
+
+  know(k, e) {
+    this.base.set(k, e.dir ? null : { mtime: e.mtime, size: e.size });
+    this.marks.delete(k);
+  }
+
+  /** 删除后保留展开意图。使正在返回的旧目录读取失效。 */
+  forget(k, dir) {
+    for (const map of [this.base, this.marks, this.cache, this.listedAt, this.loading, this.again]) {
+      map.delete(k);
+      if (dir) for (const key of map.keys()) if (isUnder(key, k)) map.delete(key);
     }
-    if (e.created > this.since) this.marks.set(k, 'new');
-    else if (e.mtime > this.since) this.marks.set(k, 'mod');
-    else { this.base.set(k, e.mtime); this.marks.delete(k); }
   }
 
-  /** 用户看过这个版本 */
-  know(k, mtime) {
-    this.base.set(k, Math.max(this.base.get(k) || 0, Number(mtime) || 0));
-    this.marks.delete(k);
-  }
-
-  /** 不在了：清掉它（和它里面）的标记 */
-  unmark(k, dir) {
-    this.marks.delete(k);
-    if (dir) for (const m of [...this.marks.keys()]) if (m.startsWith(k + '\\')) this.marks.delete(m);
-  }
-
-  ownSave({ path, mtime }) {
+  ownSave({ path, mtime, size }) {
     if (!path) return;
-    this.know(pathKey(path), mtime || Date.now());
+    const k = pathKey(path);
+    this.know(k, { mtime, size });
+    const parent = pathKey(parentDir(path));
+    const cached = this.entryOf(k);
+    if (cached) Object.assign(cached, { mtime, size });
+    if (this.loading.delete(parent)) {
+      this.again.delete(parent);
+      this.load(parent, parentDir(path), true).then(() => {
+        if (this.active) this.render();
+      });
+    }
     if (this.active) this.render();
   }
 
-  /** 全部标为已看：以现在为起点，列出过的都记为基线 */
-  clearMarks() {
+  /** 每个已缓存目录在本次成功取样时清除。后续事件照常参与比较。 */
+  async clearMarks() {
+    if (this.clearing) return;
+    this.clearing = true;
     this.since = Date.now();
-    for (const c of this.cache.values()) {
-      if (!c.entries) continue;
-      for (const e of c.entries) this.base.set(e.key, e.dir ? 0 : Math.max(this.base.get(e.key) || 0, e.mtime));
+    const pending = [...this.cache].map(([k, c]) => [k, c.path]);
+    let failures = 0;
+    const worker = async () => {
+      while (pending.length) {
+        const [k, path] = pending.pop();
+        if (!this.cache.has(k)) continue;
+        await this.load(k, path, true, true);
+        if (this.cache.get(k)?.error) failures++;
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: Math.min(4, pending.length) }, worker));
+      if (failures) toast('部分目录读取失败，仍保留待确认标记', { error: true });
+    } finally {
+      this.clearing = false;
+      this.render();
     }
-    this.marks.clear();
-    this.render();
   }
 
   entryOf(k) {
@@ -334,34 +388,43 @@ export class FileTree {
 
   // ---------- 展开、定位 ----------
   /** 展开到当前文件（从根开始逐级列出），选中它，画出来后滚到它 */
-  async reveal() {
-    const r = this.root;
-    const ap = this.o.getActive();
-    if (!r || !ap || !isUnder(ap, r.path)) return false;
+  async reveal(r, ap, seq) {
+    if (!r || !ap || !isUnder(ap, r.path)) return;
     const chain = [];
-    for (let d = parentDir(ap); d && isUnder(d, r.path); ) {
-      chain.unshift(d);
-      const up = parentDir(d);
-      if (pathKey(up) === pathKey(d)) break;
-      d = up;
+    for (let d = parentDir(ap); d && isUnder(d, r.path); d = parentDir(d)) chain.unshift(d);
+    let parent = r.key;
+    let parentPath = r.path;
+    const opened = [];
+    for (const path of [...chain, ap]) {
+      const k = pathKey(path);
+      if (seq !== this.seq || !this.active) return;
+      let c = this.cache.get(parent);
+      if (!c?.entries?.some((e) => e.key === k)) {
+        // 打开文件的请求可能先于监视通知：先核对父目录再判断截断或缺项。
+        await this.load(parent, parentPath, true);
+        if (seq !== this.seq || !this.active) return;
+        c = this.cache.get(parent);
+      }
+      if (c?.error) return c.error;
+      if (!c?.entries?.some((e) => e.key === k)) {
+        return c?.more ? '此目录仅显示前 2000 项，当前文件未列出' : '当前文件未在目录列表中显示';
+      }
+      if (k === pathKey(ap)) break;
+      opened.push(k);
+      await this.load(k, path, !this.expanded.has(k));
+      parent = k;
+      parentPath = path;
     }
-    await this.load(r.key, r.path);
-    for (const dir of chain) {
-      const k = pathKey(dir);
-      const fresh = !this.expanded.has(k);
-      this.expanded.add(k);
-      this.seeDir(k);
-      await this.load(k, dir, fresh);
-    }
+    if (seq !== this.seq || !this.active) return;
+    for (const k of opened) { this.expanded.add(k); this.seeDir(k); }
     this.sel = pathKey(ap);
     this.wantScroll = true;
-    return true;
   }
 
   /** 新出现的文件夹展开后不再标“新” */
   seeDir(k) {
     if (this.marks.get(k) === 'new') this.marks.delete(k);
-    this.base.set(k, 0);
+    this.base.set(k, null);
   }
 
   async toggle(e) {
@@ -392,7 +455,8 @@ export class FileTree {
     const ap = this.o.getActive();
     if (!ap) { toast('当前没有打开的文件'); return; }
     if (this.root && !isUnder(ap, this.root.path)) this.scope = 'file';
-    await this.sync({ reveal: true });
+    const reason = await this.sync({ reveal: true });
+    if (reason) toast(reason);
     this.scrollPending();
     this.list.focus({ preventScroll: true });
   }
@@ -411,6 +475,8 @@ export class FileTree {
     const ak = ap ? pathKey(ap) : null;
     if (!r) {
       this.flat = [];
+      this.sel = null;
+      this.list.removeAttribute('aria-activedescendant');
       const box = el('div', 'ft-empty');
       box.append(
         el('p', '', { text: '还没有工作区，也没有打开文档。' }),
@@ -452,10 +518,23 @@ export class FileTree {
       }
       if (c.more) frag.append(this.note(`还有 ${c.more} 项没有列出`, depth));
     };
+    if (this.limited) frag.append(this.note(`有 ${this.limited} 个目录需手动刷新`, 0));
     walk(r.key, 0);
     this.flat = flat;
     this.list.replaceChildren(frag);
-    this.list.setAttribute('aria-activedescendant', '');
+    let selected = this.sel;
+    let index = -1;
+    while (selected && isUnder(selected, r.path)) {
+      index = flat.findIndex((x) => x.e.key === selected);
+      if (index >= 0) break;
+      selected = pathKey(parentDir(selected));
+    }
+    this.sel = index >= 0 ? selected : null;
+    if (this.sel) {
+      const row = this.list.querySelector(`[data-i="${index}"]`);
+      row.classList.add('sel');
+      this.list.setAttribute('aria-activedescendant', row.id);
+    } else this.list.removeAttribute('aria-activedescendant');
     this.scrollPending();
     this.updateBadge(touched);
   }
@@ -537,7 +616,7 @@ export class FileTree {
 
   scrollTo(row) {
     const box = this.list;
-    const top = row.offsetTop - box.offsetTop, h = row.offsetHeight;
+    const top = row.offsetTop, h = row.offsetHeight;
     if (top < box.scrollTop + 4) box.scrollTop = Math.max(0, top - box.clientHeight / 3);
     else if (top + h > box.scrollTop + box.clientHeight - 4) box.scrollTop = top - box.clientHeight * 2 / 3;
   }
@@ -569,7 +648,7 @@ export class FileTree {
 
   open(e) {
     this.sel = e.key;
-    this.know(e.key, e.mtime);
+    this.know(e.key, e);
     this.o.openFile(e.path);
     if (this.o.afterOpen) this.o.afterOpen();
   }

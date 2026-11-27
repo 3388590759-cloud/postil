@@ -212,8 +212,8 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             }));
             // 文件夹树（F9-02）：展开着的文件夹有变化时通知所有窗口
             let h3 = handle.clone();
-            app.manage(tree::TreeWatch::start(move |dirs| {
-                wm::broadcast(&h3, wm::EV_TREE, serde_json::json!({ "dirs": dirs }), None);
+            app.manage(tree::TreeWatch::start(move |dirs, limits| {
+                wm::broadcast(&h3, wm::EV_TREE, serde_json::json!({ "dirs": dirs, "limits": limits }), None);
             }));
             ipc::serve(handle.clone(), key.clone());
             if let Err(e) = wm::startup(&handle, req.clone()) {

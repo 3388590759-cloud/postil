@@ -138,7 +138,7 @@ enum PollSnap {
 }
 
 /// 目录身份：Windows 为（卷序列号, 文件索引），其他系统为 (dev, ino)。目录改名后在原路径重建时会变
-type DirId = (u64, u64);
+pub(crate) type DirId = (u64, u64);
 
 #[derive(Default)]
 struct Inner {
@@ -221,7 +221,7 @@ fn mtime_nanos(meta: &fs::Metadata) -> u128 {
 
 /// 目录身份（见 DirId）；打不开时为 None。只读属性、读写删全共享打开，不妨碍别人改名或删除目录
 #[cfg(windows)]
-fn dir_id(d: &Path) -> Option<DirId> {
+pub(crate) fn dir_id(d: &Path) -> Option<DirId> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -252,7 +252,7 @@ fn dir_id(d: &Path) -> Option<DirId> {
 }
 
 #[cfg(not(windows))]
-fn dir_id(d: &Path) -> Option<DirId> {
+pub(crate) fn dir_id(d: &Path) -> Option<DirId> {
     use std::os::unix::fs::MetadataExt;
     fs::metadata(d).ok().filter(|m| m.is_dir()).map(|m| (m.dev(), m.ino()))
 }
