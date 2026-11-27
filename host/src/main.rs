@@ -15,6 +15,7 @@ mod platform;
 mod review;
 mod settings;
 mod store;
+mod tree;
 mod util;
 mod watch;
 mod wm;
@@ -145,6 +146,9 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::check_doc,
             commands::watch_status,
             commands::list_dir,
+            commands::tree_list,
+            commands::tree_watch,
+            commands::set_workspace,
             commands::open_paths,
             commands::pick_and_open,
             commands::tab_drop,
@@ -205,6 +209,11 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
                     let h = h2.clone();
                     tauri::async_runtime::spawn_blocking(move || commands::review_synced(&h, review::sync(std::path::Path::new(&doc))));
                 }
+            }));
+            // 文件夹树（F9-02）：展开着的文件夹有变化时通知所有窗口
+            let h3 = handle.clone();
+            app.manage(tree::TreeWatch::start(move |dirs| {
+                wm::broadcast(&h3, wm::EV_TREE, serde_json::json!({ "dirs": dirs }), None);
             }));
             ipc::serve(handle.clone(), key.clone());
             if let Err(e) = wm::startup(&handle, req.clone()) {

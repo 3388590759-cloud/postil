@@ -77,13 +77,14 @@ pub struct SideState {
     pub rail: Option<bool>,
 }
 
-/// 左侧栏的面板（F9-01）：目录、批注列表；文件夹树、最近文件随 F9 加入。
+/// 左侧栏的面板（F9-01）：目录、文件夹树、批注列表；最近文件在 0.6 加入。
 /// 不认识的取值（更新版本写的）读成 Other，按目录处理
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum SidePanel {
     #[default]
     Toc,
+    Files,
     Comments,
     #[serde(other)]
     Other,
@@ -231,7 +232,7 @@ mod tests {
     #[test]
     fn window_side_state() {
         let mut s: Session = serde_json::from_str(
-            r#"{"windows":[{"tabs":[],"side":{"open":true,"width":9999,"panel":"comments","rail":false}},{"tabs":[],"side":{"open":false,"panel":"files"}},{"tabs":[]}]}"#,
+            r#"{"windows":[{"tabs":[],"side":{"open":true,"width":9999,"panel":"comments","rail":false}},{"tabs":[],"side":{"open":false,"panel":"recent"}},{"tabs":[]},{"tabs":[],"side":{"open":true,"panel":"files"}}]}"#,
         )
         .unwrap();
         s.sanitize();
@@ -239,6 +240,9 @@ mod tests {
         // 不认识的面板（更新版本写的）按目录处理；V0.3 写的会话没有 panel、rail
         assert_eq!(s.windows[1].side, Some(SideState { open: false, width: 248, panel: SidePanel::Toc, rail: None }));
         assert_eq!(s.windows[2].side, None);
+        // 文件夹树（F9-02）
+        assert_eq!(s.windows[3].side.map(|x| x.panel), Some(SidePanel::Files));
+        assert!(serde_json::to_string(&s.windows[3]).unwrap().contains(r#""panel":"files""#));
         let j = serde_json::to_string(&s.windows[0]).unwrap();
         assert!(j.contains(r#""panel":"comments""#) && j.contains(r#""rail":false"#), "{j}");
         let j = serde_json::to_string(&s.windows[2]).unwrap();

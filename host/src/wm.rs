@@ -32,6 +32,8 @@ pub const EV_REVIEW: &str = "postil://review";
 pub const EV_DOCS_CHANGED: &str = "postil://docs-changed";
 /// 文档监视方式发生变化（系统监视 / 轮询 / 未监视）：更新状态栏的跟随状态（F1-08、F6-01）
 pub const EV_WATCH_STATUS: &str = "postil://watch-status";
+/// 文件夹树展开着的文件夹里有变化（F9-02）：窗口重新列出这些文件夹，标出新增和修改的文件
+pub const EV_TREE: &str = "postil://tree-changed";
 
 const DEFAULT_W: f64 = 1120.0;
 const DEFAULT_H: f64 = 800.0;
@@ -57,11 +59,15 @@ pub fn broadcast<R: Runtime, S: Serialize + Clone>(app: &AppHandle<R>, ev: &str,
 /// 文档、批注和审阅文件的监视跟着所有窗口里打开的文档走：标签变化（report_window）和窗口关闭时调用。
 /// 被关掉的窗口不会再上报，其他窗口不操作也不会上报，所以关窗口时要在这里重算
 pub fn sync_watch<R: Runtime>(app: &AppHandle<R>) {
-    let docs: Vec<String> = {
+    let (docs, labels): (Vec<String>, Vec<String>) = {
         let c = core(app);
         let st = c.lock();
-        st.windows.iter().flat_map(|w| w.tabs.iter().filter_map(|t| t.path.clone())).collect()
+        (st.windows.iter().flat_map(|w| w.tabs.iter().filter_map(|t| t.path.clone())).collect(), st.windows.iter().map(|w| w.label.clone()).collect())
     };
+    // 关掉的窗口的文件夹树不再监视（F9-02）
+    if let Some(t) = app.try_state::<Arc<crate::tree::TreeWatch>>() {
+        t.retain(&labels);
+    }
     if let Some(modes) = app.state::<Arc<crate::watch::Watch>>().set_docs(docs) {
         broadcast(app, EV_WATCH_STATUS, json!({ "modes": modes }), None);
     }
@@ -384,6 +390,10 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, req: OpenRequest, from: Option<Strin
         from.filter(|l| st.win(l).is_some()).or_else(|| st.focus.iter().find(|l| st.win(l).is_some()).cloned())
     };
 
+    // 渲染页可以读取工作区里的资源（§6.3）；新窗口在 init_window 时也会放行
+    if let Some(ws) = &workspace {
+        let _ = app.asset_protocol_scope().allow_directory(ws, true);
+    }
     let need_window = target.is_none() && (req.new_window || !new_tabs.is_empty() || workspace.is_some() || activations.is_empty());
     let mut toast_to = target.clone();
     if need_window {

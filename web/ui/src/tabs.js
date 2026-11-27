@@ -13,7 +13,7 @@ const newId = () => 't' + Date.now().toString(36) + (++seq).toString(36);
 const key = (p) => String(p || '').replace(/\//g, '\\').toLowerCase();
 
 export class TabManager {
-  constructor({ tabsEl, viewsEl, onActive, onCommand, onRendered, extraState, onCursor, onEdited }) {
+  constructor({ tabsEl, viewsEl, onActive, onCommand, onRendered, extraState, onCursor, onEdited, onWorkspace }) {
     this.tabsEl = tabsEl;
     this.viewsEl = viewsEl;
     this.onActive = onActive;
@@ -23,6 +23,8 @@ export class TabManager {
     this.extraState = extraState || (() => ({}));
     this.onCursor = onCursor || (() => {});
     this.onEdited = onEdited || (() => {});
+    /** 工作区变了：(工作区, how)；how = open（打开了文件夹）| set（文件夹树里设置、关闭） */
+    this.onWorkspace = onWorkspace || (() => {});
     /** 上一次报给 Rust 的“本窗口有未保存的修改” */
     this.dirtyReported = false;
     this.tabs = [];
@@ -315,7 +317,7 @@ export class TabManager {
 
   // ---------- 来自 Rust 的事件 ----------
   handleOpen({ tabs, workspace }) {
-    if (workspace) this.setWorkspace(workspace);
+    if (workspace) this.setWorkspace(workspace, 'open');
     if (tabs && tabs.length) {
       const replace = this.replaceStart;
       this.replaceStart = null;
@@ -345,11 +347,13 @@ export class TabManager {
     this.add([tab], { index: i });
   }
 
-  setWorkspace(ws) {
-    this.workspace = ws;
-    this.start.dir = ws;
+  setWorkspace(ws, how = 'set') {
+    this.workspace = ws || null;
+    this.start.dir = this.workspace;
     this.changed(true);
+    this.onWorkspace(this.workspace, how);
     this.onActive(this.active());
+    if (!this.active()?.path) this.start.refresh();
   }
 
   /** 文档里的链接打开另一份文档；anchor 是 # 后面的部分（可以为空） */
@@ -367,6 +371,13 @@ export class TabManager {
       this.pendingAnchor = null;
       toast(String(e), { error: true });
     });
+  }
+
+  /** 文件夹树里打开文件：已经打开的切过去；当前是新标签页时用它打开 */
+  openFile(path) {
+    const hit = this.byPath(path);
+    if (hit) { this.activate(hit.id); return; }
+    this.openFromStart(path);
   }
 
   openFromStart(path) {

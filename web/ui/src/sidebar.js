@@ -1,10 +1,11 @@
-// 左侧栏：顶部切换两个面板——目录（F2-03：跟随当前标签显示文档大纲，滚动时高亮当前章节，可以按章节折叠）
-// 和批注（F4-05：当前文档的批注列表，见 commentlist.js），侧栏本身可以收起。
+// 左侧栏（F9-01）：顶部用图标切换三个面板——目录（F2-03：跟随当前标签显示文档大纲，滚动时高亮当前章节，
+// 可以按章节折叠）、文件（F9-02：工作区或当前文档所在文件夹的文件夹树，见 filetree.js）和批注
+// （F4-05：当前文档的批注列表，见 commentlist.js），侧栏本身可以收起。最近文件面板在 0.6 加入。
 // 开关、宽度和当前面板按窗口记住（F9-04，存在会话里）；新窗口沿用最近一次的设置。
-// 窗口很窄时侧栏浮在正文上面，点目录项或点别处就收起，不挤占正文。
-// F9 会再加入文件夹树、最近文件两个面板
+// 窗口很窄时侧栏浮在正文上面，点目录项、树里的文件或点别处就收起，不挤占正文。
 import { el, textWalker } from './util.js';
 import { CommentList } from './commentlist.js';
+import { FileTree } from './filetree.js';
 import { ui } from './comments.js';
 
 const KEY = 'postil.sidebar';
@@ -21,6 +22,10 @@ const ICON = {
   expand: '<svg viewBox="0 0 24 24"><path d="M7 9l5-5 5 5M7 15l5 5 5-5"/></svg>',
   collapse: '<svg viewBox="0 0 24 24"><path d="M7 4l5 5 5-5M7 20l5-5 5 5"/></svg>',
   close: '<svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg>',
+  locate: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="6.5"/><circle cx="12" cy="12" r="1.6"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3"/></svg>',
+  toc: '<svg viewBox="0 0 24 24"><path d="M9.5 6.5H20M9.5 12H20M9.5 17.5H20M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01"/></svg>',
+  files: '<svg viewBox="0 0 24 24"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4.3l2 2.2H19a1.5 1.5 0 0 1 1.5 1.5v7.8A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z"/></svg>',
+  comments: '<svg viewBox="0 0 24 24"><path d="M5 5h14a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 16h-8l-4.5 3.5V16H5a1.5 1.5 0 0 1-1.5-1.5v-8A1.5 1.5 0 0 1 5 5z"/></svg>',
 };
 
 function loadPrefs() {
@@ -34,7 +39,11 @@ function headingText(h) {
   return parts.join('').replace(/\s+/g, ' ').trim();
 }
 
-const PANELS = ['toc', 'comments'];
+const PANELS = ['toc', 'files', 'comments'];
+/** [面板, 标签上的字, 提示] */
+const TABS = [['toc', '目录', '目录：文档大纲'], ['files', '文件', '文件：文件夹树'], ['comments', '批注', '批注：批注列表']];
+/** 头部按钮：[动作, 提示, 只在哪个面板显示] */
+const ACTS = [['expand', '全部展开', 'toc'], ['collapse', '全部折叠', 'toc'], ['locate', '定位当前文件', 'files'], ['ft-collapse', '全部折叠', 'files'], ['close', '收起侧栏 (Ctrl+B)', '']];
 
 export class Sidebar {
   /**
@@ -42,8 +51,9 @@ export class Sidebar {
    * @param o.onChange  开关、宽度、面板被用户改变（上报给 Rust，按窗口保存）
    * @param o.getView   () => 当前标签的 DocView（批注面板用）
    * @param o.compose   (view, how, rect) => 新建批注
+   * @param o.files     文件夹树的回调（见 FileTree）
    */
-  constructor(root, { onLayout, onChange, getView, compose } = {}) {
+  constructor(root, { onLayout, onChange, getView, compose, files } = {}) {
     this.el = root;
     this.onLayout = onLayout || (() => {});
     /** 开关或宽度被用户改变（上报给 Rust，按窗口保存） */
@@ -61,17 +71,20 @@ export class Sidebar {
     const head = el('div', 'side-head');
     const tabs = el('div', 'side-tabs', { role: 'tablist', 'aria-label': '侧栏面板' });
     this.tabBtns = {};
-    for (const [panel, label] of [['toc', '目录'], ['comments', '批注']]) {
-      const b = el('button', 'side-tab', { type: 'button', role: 'tab', 'data-panel': panel });
-      b.append(el('span', '', { text: label }), el('span', 'side-badge'));
+    for (const [panel, label, title] of TABS) {
+      const b = el('button', 'side-tab', { type: 'button', role: 'tab', 'data-panel': panel, title, 'aria-label': label });
+      const ico = el('span', 'side-ico');
+      ico.innerHTML = ICON[panel];
+      b.append(ico, el('span', 'side-tab-label', { text: label }), el('span', 'side-badge'));
+      if (panel === 'files') b.append(el('span', 'side-dot', { title: '有新增或修改的文件' }));
       b.addEventListener('click', () => this.setPanel(panel, true));
       tabs.append(b);
       this.tabBtns[panel] = b;
     }
     head.append(tabs, el('span', 'side-fill'));
-    for (const [act, title] of [['expand', '全部展开'], ['collapse', '全部折叠'], ['close', '收起侧栏 (Ctrl+B)']]) {
-      const b = el('button', 'icon-btn', { type: 'button', title, 'aria-label': title, 'data-act': act });
-      b.innerHTML = ICON[act];
+    for (const [act, title, panel] of ACTS) {
+      const b = el('button', 'icon-btn', { type: 'button', title, 'aria-label': title, 'data-act': act, 'data-for': panel });
+      b.innerHTML = ICON[act === 'ft-collapse' ? 'collapse' : act];
       b.addEventListener('click', () => this.command(act));
       head.append(b);
     }
@@ -79,9 +92,22 @@ export class Sidebar {
     this.toc.addEventListener('click', (e) => this.onClick(e));
     this.cbox = el('div', 'cmt-panel', { role: 'tabpanel', 'aria-label': '批注' });
     this.clist = new CommentList(this.cbox, { getView: getView || (() => this.view), compose: compose || (() => {}) });
+    this.fbox = el('div', 'ft-panel', { role: 'tabpanel', 'aria-label': '文件' });
+    const fo = files || {};
+    this.ftree = new FileTree(this.fbox, {
+      getWorkspace: fo.getWorkspace || (() => null),
+      getActive: fo.getActive || (() => null),
+      getOpen: fo.getOpen || (() => []),
+      openFile: fo.openFile || (() => {}),
+      openWindow: fo.openWindow || (() => {}),
+      setWorkspace: fo.setWorkspace || (async () => undefined),
+      openFolder: fo.openFolder || (() => {}),
+      onMarks: (n) => this.tabBtns.files.classList.toggle('has-dot', n > 0),
+      afterOpen: () => { if (this.floating) this.closeFloat(); },
+    });
     const grip = el('div', 'side-resizer', { title: '拖动调整宽度' });
     grip.addEventListener('pointerdown', (e) => this.resize(e));
-    this.el.append(head, this.toc, this.cbox, grip);
+    this.el.append(head, this.toc, this.fbox, this.cbox, grip);
     this.applyPanel();
 
     this.view = null;
@@ -113,6 +139,12 @@ export class Sidebar {
     this.el.hidden = !this.shown();
     this.el.parentElement?.classList.toggle('side-float', this.floating);
     document.documentElement.style.setProperty('--side-w', this.width + 'px');
+    this.syncFiles();
+  }
+
+  /** 文件夹树只在侧栏显示着时列出和监视 */
+  syncFiles() {
+    if (this.ftree) this.ftree.setActive(this.shown(), this.shown() && this.panel === 'files');
   }
 
   /** 本窗口的侧栏状态，随会话保存（F9-04） */
@@ -128,12 +160,14 @@ export class Sidebar {
   // ---------- 面板 ----------
   applyPanel() {
     this.toc.hidden = this.panel !== 'toc';
+    this.fbox.hidden = this.panel !== 'files';
     this.cbox.hidden = this.panel !== 'comments';
     for (const [p, b] of Object.entries(this.tabBtns)) {
       b.classList.toggle('on', p === this.panel);
       b.setAttribute('aria-selected', p === this.panel ? 'true' : 'false');
     }
-    for (const b of this.el.querySelectorAll('.side-head [data-act="expand"], .side-head [data-act="collapse"]')) b.hidden = this.panel !== 'toc';
+    for (const b of this.el.querySelectorAll('.side-head [data-for]')) b.hidden = !!b.dataset.for && b.dataset.for !== this.panel;
+    this.syncFiles();
   }
 
   /** 切换面板；user：用户点的（记住） */
@@ -148,8 +182,18 @@ export class Sidebar {
     }
   }
 
-  /** 打开侧栏并切到某个面板（点状态栏的批注数、批注栏收起时点了正文里的批注） */
-  showPanel(panel) {
+  /**
+   * 打开侧栏并切到某个面板（点状态栏的批注数、批注栏收起时点了正文里的批注、打开了文件夹）。
+   * remember = false：只记在本窗口（随会话上报），不改新窗口沿用的“最近一次的设置”
+   */
+  showPanel(panel, { remember = true } = {}) {
+    if (!remember) {
+      if (PANELS.includes(panel) && panel !== this.panel) { this.panel = panel; this.seq = -1; this.applyPanel(); }
+      if (!this.floating && !this.open) { this.open = true; this.apply(); this.onLayout(); }
+      this.onChange();
+      this.refresh();
+      return;
+    }
     this.setPanel(panel, true);
     if (!this.shown()) this.toggle(true);
     else this.refresh();
@@ -240,6 +284,8 @@ export class Sidebar {
 
   command(act) {
     if (act === 'close') { this.toggle(false); return; }
+    if (act === 'locate') { this.ftree.locate(); return; }
+    if (act === 'ft-collapse') { this.ftree.collapseAll(); return; }
     const v = this.view;
     if (!v) return;
     const folded = this.folded();
@@ -265,6 +311,7 @@ export class Sidebar {
         }
       }
     }
+    this.ftree.activeChanged();
     this.refresh();
   }
 
@@ -282,6 +329,7 @@ export class Sidebar {
   refresh() {
     if (!this.shown()) return;
     if (this.panel === 'comments') { this.clist.render(); return; }
+    if (this.panel === 'files') return;
     const v = this.view;
     const seq = v ? v.renderSeq : -1;
     if (seq !== this.seq || !v) {
@@ -462,6 +510,7 @@ export class Sidebar {
     return {
       open: this.open, width: this.width, floating: this.floating, visible: this.shown(), panel: this.panel,
       comments: this.panel === 'comments' ? this.clist.state() : null,
+      files: this.ftree.state(),
       items: this.items.map((it) => ({ text: it.text, level: it.level, depth: it.depth, line: it.line, kids: it.kids })),
       shown: this.rows.size, current: this.cur, currentText: this.items[this.cur]?.text ?? null,
     };

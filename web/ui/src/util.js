@@ -27,6 +27,28 @@ export function dirname(p) {
   return i < 0 ? '' : s.slice(0, i);
 }
 
+/** 路径比较用的键：统一反斜杠、去掉 \\?\ 前缀和末尾的分隔符、不分大小写（和 Rust 的 util::path_key 一致） */
+export function pathKey(p) {
+  let s = String(p || '').replace(/\//g, '\\');
+  if (s.startsWith('\\\\?\\UNC\\')) s = '\\\\' + s.slice(8);
+  else if (s.startsWith('\\\\?\\')) s = s.slice(4);
+  return s.replace(/\\+$/, '').toLowerCase();
+}
+
+/** p 是否在文件夹 dir 里面（不含 dir 本身） */
+export function isUnder(p, dir) {
+  const k = pathKey(p), d = pathKey(dir);
+  return !!d && k.length > d.length && k.startsWith(d) && (k[d.length] === '\\' || d.endsWith(':'));
+}
+
+/** p 相对于文件夹 dir 的路径（用 / 分隔，Markdown 链接和 AI 工具都认）；不在 dir 里时返回 null */
+export function relPath(p, dir) {
+  if (!isUnder(p, dir)) return null;
+  const s = String(p).replace(/\//g, '\\').replace(/^\\\\\?\\/, '');
+  const d = String(dir).replace(/\//g, '\\').replace(/^\\\\\?\\/, '').replace(/\\+$/, '');
+  return s.slice(d.length).replace(/^\\+/, '').replace(/\\/g, '/');
+}
+
 export function extname(p) {
   const b = basename(p);
   const i = b.lastIndexOf('.');

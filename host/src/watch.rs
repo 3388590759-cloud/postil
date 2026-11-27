@@ -206,7 +206,7 @@ pub fn is_network_path(dir: &Path) -> bool {
     }
 }
 
-fn dir_matches_prefix(dir: &Path, prefix_key: &str) -> bool {
+pub(crate) fn dir_matches_prefix(dir: &Path, prefix_key: &str) -> bool {
     let k = path_key(&dir.to_string_lossy());
     if k == prefix_key {
         return true;

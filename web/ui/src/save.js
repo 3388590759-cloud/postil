@@ -87,6 +87,8 @@ async function doSave(v, opts) {
     return false;
   }
   v.saved(res, { text, path });
+  // 文件夹树：本窗口保存的版本不算外部修改（F9-02）
+  window.dispatchEvent(new CustomEvent('postil:saved', { detail: { path, mtime: res.mtime } }));
   // GBK 写不出的字符（如表情）：按兼容 GBK 的 GB18030 写出，原有的字节不变
   if (res.encoding !== encoding) toast(`有 ${encoding} 以外的字符，已按 ${res.encoding} 保存（原有内容的字节不变）`, { ms: 4000 });
   else if (!auto) toast(as ? `已另存为 ${basename(path)}` : converting ? `已按 ${res.encoding}${res.bom ? ' BOM' : ''} 保存` : '已保存', { ms: 1400 });

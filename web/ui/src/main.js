@@ -1,6 +1,6 @@
 // Postil 窗口入口：启动、快捷键、状态栏、菜单、来自 Rust 的事件
 import { invoke, on, report, label } from './ipc.js';
-import { $, basename, toast, fmtInt } from './util.js';
+import { $, basename, toast, fmtInt, pathKey } from './util.js';
 import { TabManager } from './tabs.js';
 import { appearance } from './docview.js';
 import { showMenu, closeMenu } from './menu.js';
@@ -16,6 +16,7 @@ import { ui as cmtUi, onComments, authorName, useTextClipboard } from './comment
 import { clearPaint, setStatus, onStatus, WIDE_MIN } from './rail.js';
 import { Composer, elementAt } from './composer.js';
 import { reviewMenu, openReview, templateDialog } from './handoff.js';
+import { useReveal } from './filetree.js';
 import {
   copyRich, buildExportHtml, exportHtml, exportLongImage, exportPdf, printDocument,
   useExportClipboard, usePrint, exportState,
@@ -55,13 +56,41 @@ const mgr = new TabManager({
   onCursor: (v) => updatePos(v),
   onEdited: (v) => find.edited(v),
   extraState: () => ({ side: sidebar.prefs() }),
+  onWorkspace: (ws, how) => {
+    sidebar.ftree.workspaceChanged();
+    // 打开了文件夹（对话框、拖进窗口、命令行）：切到文件面板看它的文件
+    if (ws && how === 'open') sidebar.showPanel('files', { remember: false });
+  },
 });
 const sidebar = new Sidebar($('#sidebar'), {
   onLayout: () => updateChrome(mgr.active()),
   onChange: () => mgr.changed(true),
   getView: () => activeView(),
   compose: (v, how, rect) => compose(v, how, rect),
+  // 文件夹树（F9-02）
+  files: {
+    getWorkspace: () => mgr.workspace,
+    getActive: () => { const t = mgr.active(); return t && t.path ? t.path : null; },
+    getOpen: () => mgr.tabs.filter((t) => t.path).map((t) => t.path),
+    openFile: (p) => mgr.openFile(p),
+    openWindow: (p) => invoke('open_paths', { items: [{ path: p }], newWindow: true }).catch((e) => toast(String(e), { error: true })),
+    setWorkspace: (p) => setWorkspace(p),
+    openFolder: () => runCommand('openFolder'),
+  },
 });
+
+/** 设置或关闭本窗口的工作区；返回新的工作区（关闭时为 null），失败时为 undefined */
+async function setWorkspace(path) {
+  try {
+    const ws = await invoke('set_workspace', { path: path || null });
+    mgr.setWorkspace(ws || null, 'set');
+    toast(ws ? `已设为工作区：${basename(ws.replace(/[\\/]+$/, '')) || ws}` : '已关闭工作区', { ms: 1800 });
+    return ws || null;
+  } catch (e) {
+    toast(String(e), { error: true });
+    return undefined;
+  }
+}
 const find = new FindBar(() => activeView());
 
 // ---------- 批注（F4） ----------
@@ -114,13 +143,6 @@ function updateCmtCount(v) {
   $('#cmt-btn').classList.toggle('on', cmtUi.railOpen);
   $('#cmt-btn').classList.toggle('has', !!(n && n.open));
 }
-
-const pathKey = (p) => {
-  let s = String(p || '').replace(/\//g, '\\');
-  if (s.startsWith('\\\\?\\UNC\\')) s = '\\\\' + s.slice(8);
-  else if (s.startsWith('\\\\?\\')) s = s.slice(4);
-  return s.replace(/\\+$/, '').toLowerCase();
-};
 
 // ---------- AI 跟随（F6） ----------
 /** 每个已打开文档的监视方式：pathKey → native | poll | off */
@@ -500,6 +522,8 @@ function runCommand(name) {
     case 'reload': { const v = activeView(); return v ? manualReload(v) : null; }
     case 'autoReload': return toggleAutoReload();
     case 'sidebar': return sidebar.toggle();
+    case 'fileTree': return sidebar.showPanel('files');
+    case 'closeWorkspace': return setWorkspace(null);
     case 'wordWrap': return setSettings({ editor: { wordWrap: !settings.editor.wordWrap } }).catch((e) => toast(String(e), { error: true }));
     case 'newComment': return newComment();
     case 'docComment': { const v = activeView(); return v ? compose(v, { document: true }) : null; }
@@ -535,7 +559,8 @@ function mainMenu() {
   const n = doc ? v.cmts.counts() : null;
   showMenu([
     { label: '打开文件…', kbd: 'Ctrl+O', action: () => runCommand('open') },
-    { label: '打开文件夹…', kbd: 'Ctrl+Shift+O', action: () => runCommand('openFolder') },
+    { label: '打开文件夹…', kbd: 'Ctrl+Shift+O', note: '设为工作区', action: () => runCommand('openFolder') },
+    { label: '关闭工作区', note: mgr.workspace ? basename(mgr.workspace.replace(/[\\/]+$/, '')) : '', disabled: !mgr.workspace, action: () => runCommand('closeWorkspace') },
     { label: '新建标签', kbd: 'Ctrl+N', action: () => runCommand('newTab') },
     { label: '新建窗口', kbd: 'Ctrl+Shift+N', action: () => runCommand('newWindow') },
     { label: '重新打开关闭的标签', kbd: 'Ctrl+Shift+T', action: () => runCommand('reopen') },
@@ -550,6 +575,7 @@ function mainMenu() {
     { label: '替换…', kbd: 'Ctrl+H', disabled: !src || v.data.readonly, action: () => { if (v.tab.mode === 'split') v.editor && v.editor.focus(); runCommand('replace'); } },
     { label: '转到行…', kbd: 'Ctrl+G', disabled: !doc, action: () => runCommand('gotoLine') },
     { label: sidebar.shown() ? '收起侧栏' : '显示侧栏', kbd: 'Ctrl+B', action: () => runCommand('sidebar') },
+    { label: '文件夹树', action: () => runCommand('fileTree') },
     { sep: true },
     { title: '批注' },
     { label: '新建批注', kbd: 'Ctrl+Alt+M', disabled: !doc, action: () => runCommand('newComment') },
@@ -841,8 +867,9 @@ $('#sb-pos').addEventListener('click', () => runCommand('gotoLine'));
 $('#sb-follow').addEventListener('click', followMenu);
 $('#sb-cmt').addEventListener('click', () => runCommand('commentList'));
 $('#cmt-btn').addEventListener('click', () => runCommand('rail'));
-// 回到窗口时重新核对当前文档及批注（网盘同步、网络盘或系统监视漏掉的变化）
+// 回到窗口时重新核对当前文档及批注、文件夹树（网盘同步、网络盘或系统监视漏掉的变化）
 window.addEventListener('focus', () => {
+  if (sidebar.ftree.active) sidebar.ftree.refresh();
   const v = activeView();
   if (!v) return;
   if (v.data) v.cmts.load();
@@ -879,6 +906,7 @@ async function boot() {
     on('postil://watch-status', async (p) => { await ready; applyWatchModes(p && p.modes); }),
     on('postil://comments', async (p) => { await ready; commentsChanged(p); }),
     on('postil://review', async (p) => { await ready; reviewSynced(p); }),
+    on('postil://tree-changed', async (p) => { await ready; sidebar.ftree.onChanged(p && p.dirs); }),
   ]);
   init = await invoke('init_window');
   cmtUi.user = init.user || '';
@@ -887,6 +915,8 @@ async function boot() {
   lastAutoReload = !settings.follow || settings.follow.autoReload !== false;
   mgr.workspace = init.workspace || null;
   sidebar.restore(init.side);
+  // 打开文件夹得到的新窗口（还没有自己的侧栏设置）：先看文件面板
+  if (mgr.workspace && !init.side && !init.tabs.length) sidebar.showPanel('files', { remember: false });
   if (init.tabs.length) {
     mgr.add(init.tabs, { activeIndex: init.active ?? init.tabs.length - 1, activate: true });
   } else {
@@ -941,6 +971,11 @@ window.__postil = {
     };
   },
   sidebar: () => sidebar.state(),
+  /** 文件夹树（F9-02） */
+  fileTree: () => sidebar.ftree.state(),
+  ftree: sidebar.ftree,
+  useReveal,
+  setWorkspace: (p) => setWorkspace(p),
   toggleSidebar: (open) => sidebar.toggle(open),
   find: () => find.state(),
   findBar: find,

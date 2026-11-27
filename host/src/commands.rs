@@ -160,6 +160,45 @@ pub async fn list_dir<R: Runtime>(app: AppHandle<R>, path: String) -> Result<Vec
     tauri::async_runtime::spawn_blocking(move || crate::docs::list_dir(&path)).await.map_err(|e| e.to_string())?
 }
 
+/// 文件夹树（F9-02）：列出文件夹的一层（子文件夹和受支持的文件，带修改时间）。
+/// 不扩大渲染页的资源放行范围：树里的文件打开时（read_doc）才放行它所在的文件夹
+#[tauri::command]
+pub async fn tree_list(path: String) -> Result<crate::tree::Listing, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::tree::list(&path)).await.map_err(|e| e.to_string())?
+}
+
+/// 文件夹树：本窗口树的根和展开着的文件夹（含根）；有变化时广播 postil://tree-changed。
+/// 同步命令（按调用顺序登记）；登记本身不读目录，网络盘上的签名由监视线程补算
+#[tauri::command]
+pub fn tree_watch<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, root: Option<String>, dirs: Vec<String>) {
+    app.state::<Arc<crate::tree::TreeWatch>>().set(window.label(), root, dirs);
+}
+
+/// 设置或关闭本窗口的工作区（文件夹树右键“设为工作区”“关闭工作区”）；返回规范后的路径。
+/// 异步：网络盘上判断文件夹在不在可能很慢，不占主线程
+#[tauri::command]
+pub async fn set_workspace<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, path: Option<String>) -> Result<Option<String>, String> {
+    let ws = match path.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
+        Some(p) => {
+            let pb = std::path::PathBuf::from(&p);
+            let probe = pb.clone();
+            if !tauri::async_runtime::spawn_blocking(move || probe.is_dir()).await.unwrap_or(false) {
+                return Err(format!("找不到文件夹：{p}"));
+            }
+            // 渲染页可以读取工作区里的资源（§6.3）
+            let _ = app.asset_protocol_scope().allow_directory(&pb, true);
+            Some(path_string(&pb))
+        }
+        None => None,
+    };
+    let c = core(&app);
+    if let Some(w) = c.lock().win_mut(window.label()) {
+        w.workspace = ws.clone();
+    }
+    c.touch();
+    Ok(ws)
+}
+
 #[tauri::command]
 pub async fn open_paths<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, items: Vec<OpenItem>, new_window: Option<bool>) -> Result<(), String> {
     wm::open(&app, OpenRequest { items, new_window: new_window.unwrap_or(false) }, Some(window.label().to_string()))
@@ -682,6 +721,10 @@ pub fn debug_state<R: Runtime>(app: AppHandle<R>) -> Value {
         "watched": app.state::<Arc<Watch>>().watched(),
         "polled": app.state::<Arc<Watch>>().polled(),
         "watchModes": app.state::<Arc<Watch>>().watch_modes(),
+        "tree": app.try_state::<Arc<crate::tree::TreeWatch>>().map(|t| {
+            let (roots, dirs, polled) = t.counts();
+            json!({ "roots": roots, "dirs": dirs, "polled": polled })
+        }),
     })
 }
 
