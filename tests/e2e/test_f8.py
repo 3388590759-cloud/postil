@@ -261,6 +261,9 @@ if ($img) { "$($img.Width),$($img.Height)" } else { "0,0" }
 def t_ui_entries(app: Postil, main_doc: str):
     app.launch()
     page = next(iter(app.windows(1, timeout=20).values()))
+    # 首次启动会打开内置欢迎文档（F13-01）：切到新标签页（起始页）验证禁用导出按钮
+    page.keyboard.press("Control+N")
+    wait_for(lambda: page.evaluate("() => !!document.querySelector('.doc.start.active')"), what="起始页激活")
     assert page.evaluate("() => document.getElementById('export-btn').disabled") is True
     app.send(main_doc)
     Postil.wait_loaded(page, "f8.md")
