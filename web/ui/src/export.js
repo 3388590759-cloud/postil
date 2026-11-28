@@ -251,7 +251,7 @@ function missingImageEl(img, inline = false) {
 // ---------- 通用：导出前准备（浅色、全篇图表、清除高亮与界面浮层） ----------
 async function prepareForExport(v, hooks = {}) {
   const docEl = document.documentElement;
-  const origScheme = docEl.dataset.scheme || 'light';
+  const theme = docEl.dataset.theme || 'postil';
   const origTitle = document.title;
   const origReadTop = v.read.scrollTop;
   const origReadLeft = v.read.scrollLeft;
@@ -283,7 +283,7 @@ async function prepareForExport(v, hooks = {}) {
   // 锁定到发起导出时的文档视图：准备期间切到别的标签也不混入另一份文档
   v.el.classList.add('export-target');
   docEl.classList.add('export-prepare');
-  if (origScheme !== 'light') docEl.dataset.scheme = 'light';
+  docEl.dataset.scheme = 'light';
 
   let restored = false;
   const restore = async () => {
@@ -293,13 +293,9 @@ async function prepareForExport(v, hooks = {}) {
     docEl.classList.remove('export-capture', 'export-prepare');
     if (hooks.restoreTitle) hooks.restoreTitle();
     else document.title = origTitle;
-    // 按现在的外观恢复（导出期间明暗设置可能变了，appearance.js 在导出期间不改 data-scheme）
-    const scheme = appearance.scheme || origScheme;
-    docEl.dataset.scheme = scheme;
+    docEl.dataset.theme = appearance.theme;
+    docEl.dataset.scheme = appearance.scheme;
     if (!v.disposed) {
-      if (scheme !== 'light') {
-        v.rerenderDiagrams();
-      }
       if (v.visible()) {
         v.read.scrollTop = origReadTop;
         v.read.scrollLeft = origReadLeft;
@@ -311,6 +307,8 @@ async function prepareForExport(v, hooks = {}) {
       v.cmts.rail.update();
     }
     const cur = hooks.activeView && hooks.activeView();
+    const visible = cur || v;
+    if (!visible.disposed && visible.visible()) visible.rerenderDiagrams();
     if (cur && cur !== v && !cur.disposed) cur.cmts.rail.update();
     hooks.restoreFind && hooks.restoreFind();
     if (savedSel && !v.disposed && v.visible() && savedSel.an.isConnected && savedSel.fn.isConnected) {
@@ -323,7 +321,7 @@ async function prepareForExport(v, hooks = {}) {
   };
 
   try {
-    await renderMermaid(v.content, appearance.theme, 'light');
+    await renderMermaid(v.content, theme, 'light');
     if (v.disposed) return restore;
     await mermaidIdle();
     if (v.disposed) return restore;
@@ -721,7 +719,7 @@ export async function buildExportHtml(v, hooks = {}) {
   const restore = await prepareForExport(v, hooks);
   try {
     if (v.disposed) return null;
-    const theme = appearance.theme || 'postil';
+    const theme = document.documentElement.dataset.theme;
     const [base, themeCss, printCss] = await Promise.all([
       fetchText('themes/base.css'),
       fetchText(`themes/${theme}.css`),
@@ -729,6 +727,12 @@ export async function buildExportHtml(v, hooks = {}) {
     ]);
     if (v.disposed) return null;
     const clone = v.content.cloneNode(true);
+    for (const block of clone.querySelectorAll('.mermaid-block')) {
+      const result = block.querySelector(':scope > .mermaid-svg');
+      if (block.dataset.rendered !== theme + '|light' || !result?.querySelector(':scope > svg, :scope > .mermaid-syntax')) {
+        throw new Error('第 ' + (Number(block.dataset.line || 0) + 1) + ' 行图表尚未绘制完成');
+      }
+    }
     clone.querySelectorAll('.code-copy, .mermaid-src, .cmt-ins, .doc-gate').forEach((n) => n.remove());
     clone.querySelectorAll('.cursor-block, .postil-flash, .cmt-block, .cmt-cell, .cmt-el, .cmt-on, .cmt-done, .sh-l, .sh-r, .mm-tall').forEach((n) => {
       n.classList.remove('cursor-block', 'postil-flash', 'cmt-block', 'cmt-cell', 'cmt-el', 'cmt-on', 'cmt-done', 'sh-l', 'sh-r', 'mm-tall');

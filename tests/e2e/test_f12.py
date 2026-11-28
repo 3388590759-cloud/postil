@@ -7,7 +7,7 @@
 6. F12-09 视觉回归：样例文档集（tests/samples/visual）× 主题（postil、report）× 亮暗，逐屏截图拼成整篇，与基线比较
 
 基线默认放在 %LOCALAPPDATA%\\PostilTests\\visual-baseline（工程外；字体渲染随机器不同，基线按机器生成）。
-没有基线或加 --update-baseline 时生成基线；发布前先用上一版便携包生成基线，再用新版比较。
+首套 20 张基线由 V0.4.10 的脚本和便携包生成；候选包使用同机已有基线比较，核对 compared=20、created=0。
 
 用法：
   python -X utf8 tests/e2e/test_f12.py [--exe host/target/release/postil.exe] [--work <临时目录>]
@@ -526,7 +526,9 @@ def capture_doc(page) -> Image.Image:
 def diff_images(a: Image.Image, b: Image.Image) -> tuple[float, Image.Image | None]:
     if a.size != b.size:
         return 1.0, None
-    d = ImageChops.difference(a, b).convert("L").point(lambda v: 255 if v > PIXEL_TOL else 0)
+    red, green, blue = ImageChops.difference(a, b).split()
+    peak = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+    d = peak.point(lambda v: 255 if v > PIXEL_TOL else 0)
     n = d.histogram()[255]
     ratio = n / (a.width * a.height)
     if not n:
@@ -592,6 +594,151 @@ def t_no_errors(app: Postil):
 
 
 # ---------------------------------------------------------------------------
+@case("V0.4.10 宽表回归：原生 HTML、超宽首列、冻结边界与查找命中")
+def t_review_tables(app: Postil):
+    page = main_page(app)
+    headers = [f"H{i:02d}" for i in range(16)]
+    def markdown(first):
+        rows = [headers, ["---"] * 16, [f"`{first}`"] + [f"item{i:02d}" for i in range(1, 16)]]
+        return "\n".join("| " + " | ".join(r) + " |" for r in rows)
+    native = "<table><caption>清单</caption><tr>" + "".join(f"<td>SectionNo{i:02d}</td>" for i in range(22)) + "</tr></table>"
+    doc = WORK / "review-tables.md"
+    body = "\n\n".join(["# 宽表", markdown("A" * 140), markdown("x" * 38), native,
+                        "<details><summary>折叠</summary>\n\n<table><tr><td colspan='2'>合并</td></tr></table>\n\n</details>"])
+    doc.write_text(body, encoding="utf-8")
+    app.send(str(doc))
+    Postil.wait_loaded(page, doc.name)
+    try:
+        set_viewport(page, 1500)
+        set_ap(page, contentWidth=560, freezeFirstColumn=True)
+        states = page.evaluate("""() => {
+          const v=__postil.mgr.active().view, ws=[...v.content.querySelectorAll('.table-wrap')];
+          const w=ws[0]; w.scrollLeft=w.scrollWidth;
+          const r=w.querySelector('tbody td:last-child').getBoundingClientRect();
+          return [ws.length, ws.map(e=>e.classList.contains('frozen')),
+                  document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)?.closest('td')?.cellIndex,
+                  v.read.scrollWidth-v.read.clientWidth, ws[2].querySelector('caption').textContent];
+        }""")
+        assert states == [4, [False, True, True, False], 15, 0, "清单"], states
+        set_ap(page, contentWidth=1400)
+        assert page.locator(".doc.active .table-wrap").first.evaluate("e=>e.classList.contains('frozen')")
+        set_ap(page, contentWidth=560)
+        for zoom in (1, 1.5):
+            page.evaluate("z=>__postil.mgr.active().view.setZoom(z)", zoom)
+            page.evaluate("""()=>{const w=document.querySelectorAll('.doc.active .table-wrap')[1];
+              w.scrollLeft=190; __postil.run('find');}""")
+            # 两个管道表都有 item01，选中第二处。
+            page.fill("#find-input", "item01")
+            page.wait_for_function("()=>__postil.findBar.ranges.length===2")
+            page.evaluate("()=>{const f=__postil.findBar; f.idx=1; f.showCurrent(true);}")
+            hit = page.evaluate("""()=>{const f=__postil.findBar,r=f.ranges[f.idx].getBoundingClientRect();
+              return document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)?.closest('td')?.cellIndex;}""")
+            assert hit == 1, (zoom, hit)
+            page.evaluate("()=>__postil.findBar.close()")
+        # 用同一张表测量 40px 两侧，重复布局检查以防类名来回翻转。
+        edge = page.evaluate("""()=>{const v=__postil.mgr.active().view;v.setZoom(1);
+          const w=v.content.querySelectorAll('.table-wrap')[1], first=w.querySelector('th').offsetWidth;
+          return [40,41].map(gap=>{w.style.width=(first+gap)+'px';v.markTables();v.markTables();
+            return w.classList.contains('frozen');});}""")
+        assert edge == [False, True], edge
+        doc.write_text(body.replace("清单", "新清单") + "\n\n刷新。", encoding="utf-8")
+        page.wait_for_function("()=>document.querySelector('.doc.active caption')?.textContent==='新清单'")
+        assert page.locator(".doc.active .table-wrap").count() == 4
+        assert page.locator(".doc.active details table [colspan='2']").count() == 1
+    finally:
+        page.evaluate("()=>__postil.findBar.close()")
+        page.evaluate("p=>__postil.mgr.close(__postil.mgr.byPath(p).id)", str(doc))
+        set_ap(page, contentWidth=860, freezeFirstColumn=False)
+
+
+@case("V0.4.10 图表回归：交替配色、查找 Range、大图变换、年度和自定义刻度")
+def t_review_diagrams(app: Postil):
+    page = main_page(app)
+    flows = [f"```mermaid\nflowchart LR\n A[SearchNode{i:02d}]-->B[Next {i}]\n```" for i in range(14)]
+    def gantt(start, end, axis=""):
+        return f"```mermaid\ngantt\n dateFormat YYYY-MM-DD\n {axis}\n todayMarker off\n section Plan\n Work :a,{start},{end}\n```"
+    dates = [gantt("2024-01-01", "2029-01-01", "tickInterval 12month"),
+             gantt("2026-11-01", "2026-12-03"), gantt("2025-12-28", "2026-01-05"),
+             gantt("2024-01-01", "2029-01-01", "axisFormat %Y")]
+    doc = WORK / "review-diagrams.md"
+    doc.write_text("\n\n".join(flows + dates), encoding="utf-8")
+    set_ap(page, theme="postil", scheme="light")
+    app.send(str(doc))
+    Postil.wait_loaded(page, doc.name)
+    try:
+        draw_all(page)
+        labels = page.locator(".doc.active .mermaid-block").evaluate_all(
+            "bs=>bs.slice(-4).map(b=>[...b.querySelectorAll('.tick text')].map(t=>t.textContent))")
+        assert [t[:4] for t in labels[0]] == [str(i) for i in range(2024, 2030)], labels
+        assert labels[1] and all(len(t) == 5 for t in labels[1]), labels
+        assert {t[:4] for t in labels[2]} == {"2025","2026"}, labels
+        assert labels[3] and all(len(t) == 4 for t in labels[3]), labels
+
+        # 保持第一次暗色绘制悬而未决，切回亮色后再允许旧任务返回。
+        page.evaluate("""()=>{const render=mermaid.render; mermaid.render=async(...args)=>{
+          mermaid.render=render; await new Promise(ok=>window.finishOldDraw=ok); return render.apply(mermaid,args);};
+          __postil.setSettings({appearance:{scheme:'dark'}});}""")
+        page.wait_for_function("()=>!!window.finishOldDraw")
+        set_ap(page, scheme="light")
+        page.evaluate("""async()=>{window.finishOldDraw();await (await import('./src/mermaid.js')).mermaidIdle()}""")
+        assert page.locator(".doc.active .mermaid-block").evaluate_all(
+            "bs=>bs.every(b=>b.dataset.rendered==='postil|light')")
+
+        page.evaluate("()=>__postil.run('find')")
+        page.fill("#find-input", "SearchNode00")
+        page.wait_for_function("()=>__postil.findBar.ranges.length===1")
+        page.locator(".doc.active .mermaid-block").first.click()
+        page.wait_for_selector(".lightbox:not([hidden]) .node rect")
+        page.keyboard.press("+")
+        page.keyboard.press("ArrowRight")
+        before = page.evaluate("()=>__postil.lightbox()")
+        page.evaluate("()=>__postil.run('newWindow')")
+        other = next(p for p in app.windows(2).values() if p != page)
+        try:
+            set_ap(other, scheme="dark")
+            page.wait_for_function("""()=>{const e=document.querySelector('.lightbox:not([hidden]) .node rect');
+              return e && getComputedStyle(e).fill==='rgb(38, 48, 74)';}""")
+            after = page.evaluate("()=>__postil.lightbox()")
+            assert all(before[k] == after[k] for k in ("x","y","s")), (before, after)
+            page.evaluate("()=>__postil.closeLightbox()")
+            page.keyboard.press("F3")
+            assert page.evaluate("""()=>{const f=__postil.findBar,r=f.ranges[f.idx];
+              return f.ranges.length===1 && r.toString()==='SearchNode00' && r.getBoundingClientRect().width>0;}""")
+        finally:
+            other.evaluate("()=>__postil.run('closeTab')")
+            app.windows(1)
+    finally:
+        page.evaluate("()=>{window.finishOldDraw?.();__postil.closeLightbox();__postil.findBar.close()}")
+        page.evaluate("p=>__postil.mgr.close(__postil.mgr.byPath(p).id)", str(doc))
+        set_ap(page, theme="postil", scheme="system")
+
+
+@case("V0.4.10 设置写入失败可重试，三通道像素阈值边界")
+def t_review_settings_pixels(app: Postil):
+    for channel in range(3):
+        for delta in (24, 25, 128):
+            rgb = [0, 0, 0]
+            rgb[channel] = delta
+            ratio, _ = diff_images(Image.new("RGB", (20,20)), Image.new("RGB", (20,20), tuple(rgb)))
+            assert ratio == (1 if delta > 24 else 0), (channel, delta, ratio)
+    page = main_page(app)
+    set_ap(page, scheme="light")
+    settings_file = app.data_dir / "settings.json"
+    settings_file.chmod(0o444)
+    try:
+        ok = page.evaluate("()=>__postil.setSettings({appearance:{scheme:'dark'}}).then(()=>true,()=>false)")
+        assert not ok
+        assert app.read_json("settings.json")["appearance"]["scheme"] == "light"
+        assert page.evaluate("()=>__TAURI__.core.invoke('get_settings').then(s=>s.appearance.scheme)") == "light"
+        assert appearance(page)["scheme"] == "light" and win_themes(app,page) == {"Light"}
+    finally:
+        settings_file.chmod(0o666)
+    set_ap(page, scheme="dark")
+    assert win_themes(app,page) == {"Dark"}
+    assert app.read_json("settings.json")["appearance"]["scheme"] == "dark"
+    set_ap(page, scheme="system")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default=str(ROOT / "host" / "target" / "release" / "postil.exe"))
@@ -613,7 +760,8 @@ def main():
         page = main_page(app)
         Postil.wait_loaded(page)
         page.evaluate("() => window.__postil.toggleSidebar(false)")
-        for t in (t_scale, t_width, t_tables, t_freeze, t_relayout, t_diagrams, t_scheme, t_system, t_theme, t_export):
+        for t in (t_scale, t_width, t_tables, t_freeze, t_relayout, t_diagrams, t_scheme, t_system, t_theme, t_export,
+                  t_review_tables, t_review_diagrams, t_review_settings_pixels):
             t(app)
             if not app.alive():
                 raise SystemExit("应用退出了")

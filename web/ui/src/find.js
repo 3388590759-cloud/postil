@@ -377,7 +377,18 @@ export class FindBar {
     for (let e = node; e && e !== pane; e = e.parentElement) {
       if (e.scrollWidth <= e.clientWidth + 1) continue;
       const er = e.getBoundingClientRect();
-      if (rect.left < er.left + 20 || rect.right > er.right - 20) e.scrollLeft += rect.left - er.left - e.clientWidth / 3;
+      const cell = node.closest('td, th');
+      let left = er.left;
+      if (e.classList.contains('frozen') && cell?.cellIndex > 0 && cell.closest('.table-wrap') === e) {
+        const pinned = cell.parentElement.cells[0];
+        left = Math.max(left, pinned.getBoundingClientRect().right);
+      }
+      if (rect.left < left + 20 || rect.right > er.right - 20) {
+        const scale = er.width / e.offsetWidth || 1;
+        const space = er.right - left;
+        const inset = Math.max(0, Math.min(space / 3, space - rect.width - 1));
+        e.scrollLeft += (rect.left - left - inset) / scale;
+      }
       break;
     }
     if (pane.scrollWidth > pane.clientWidth + 1 && (rect.left < pr.left || rect.right > pr.right)) {

@@ -113,84 +113,115 @@ function sourceOf(block) {
   return pre ? pre.textContent : '';
 }
 
-function errorHtml(e) {
+function errorHtml(e, syntax) {
   const msg = String((e && (e.message || e.str)) || e || '未知错误').trim();
-  return `<div class="mermaid-error"><div class="mermaid-error-title">Mermaid 图表语法错误</div><pre>${esc(msg)}</pre></div>`;
+  return `<div class="mermaid-error ${syntax ? 'mermaid-syntax' : 'mermaid-failed'}"><div class="mermaid-error-title">${syntax ? 'Mermaid 图表语法错误' : 'Mermaid 图表绘制失败'}</div><pre>${esc(msg)}</pre></div>`;
 }
 
-async function renderOne(block, key, getMm) {
-  if (!block.isConnected) return;
-  const code = sourceOf(block);
-  const h = block.dataset.hash;
+function pageKey() {
+  const { theme, scheme } = document.documentElement.dataset;
+  return (theme || 'postil') + '|' + (scheme || 'light');
+}
+
+async function ganttAxis(mm, code) {
+  if (!/^\s*gantt\b/im.test(code)) return '%m-%d';
+  const { type, db } = await mm.mermaidAPI.getDiagramFromText(code);
+  if (type !== 'gantt' || db.getAxisFormat() || db.getDateFormat() === 'D') return '%m-%d';
+  const years = new Set();
+  for (const task of db.getTasks()) {
+    years.add(task.startTime.getFullYear());
+    years.add(task.endTime.getFullYear());
+    if (years.size > 1) return '%Y-%m-%d';
+  }
+  return '%m-%d';
+}
+
+function showSvg(target, svg) {
+  target.innerHTML = svg;
+  fitSvg(target.querySelector('svg'));
+}
+
+async function renderOne(block, key, scheme) {
   const target = block.querySelector('.mermaid-svg');
-  if (!target) return;
-  const ck = h + '|' + key;
+  const hash = block.dataset.hash;
+  const current = () => block.isConnected && target?.parentElement === block &&
+    block.dataset.hash === hash && pageKey() === key;
+  if (!current()) return false;
+  const code = sourceOf(block);
+  const ck = hash + '|' + key;
   let svg = cache.get(ck);
-  if (svg === undefined) {
-    svg = null;
-    {
-      const id = 'postil-mm-' + (++seq);
-      try {
-        const mm = await getMm();
-        const out = await mm.render(id, code);
-        svg = out.svg;
-      } catch (e) {
-        svg = null;
-        target.innerHTML = errorHtml(e);
-      } finally {
-        document.getElementById(id)?.remove();
-        document.getElementById('d' + id)?.remove();
+  let error, syntax = false;
+  if (!svg) {
+    const id = 'postil-mm-' + (++seq);
+    let mm;
+    try {
+      mm = await load();
+      if (!current()) return false;
+      const axis = await ganttAxis(mm, code);
+      if (!current()) return false;
+      const config = key + '|' + axis;
+      if (configKey !== config) {
+        const options = themeConfig(scheme);
+        options.gantt.axisFormat = axis;
+        mm.initialize(options);
+        configKey = config;
+      }
+      svg = (await mm.render(id, code)).svg;
+      cache.set(ck, svg);
+      if (cache.size > 300) cache.delete(cache.keys().next().value);
+    } catch (e) {
+      error = e;
+      if (mm && current()) syntax = !(await mm.parse(code, { suppressErrors: true }));
+    } finally {
+      document.getElementById(id)?.remove();
+      document.getElementById('d' + id)?.remove();
+    }
+  }
+  if (!current()) return false;
+  if (svg) showSvg(target, svg);
+  else target.innerHTML = errorHtml(error, syntax);
+  block.dataset.rendered = key;
+  return true;
+}
+
+/** 整篇导出也会重试上次遇到临时渲染故障的图块。 */
+export function renderMermaid(root, theme, scheme) {
+  return renderMermaidBlocks(root.querySelectorAll('.mermaid-block'), theme, scheme, true);
+}
+
+/** 返回本次实际替换过内容的块，供正在查找或查看大图的视图更新引用。 */
+export function renderMermaidBlocks(list, theme, scheme, retry = false) {
+  const key = theme + '|' + scheme;
+  const changed = [];
+  const pending = [];
+  if (pageKey() === key) {
+    for (const block of list) {
+      if (!block.isConnected) continue;
+      if (block.dataset.rendered === key && !(retry && block.querySelector('.mermaid-failed'))) continue;
+      const svg = cache.get(block.dataset.hash + '|' + key);
+      const target = block.querySelector('.mermaid-svg');
+      if (svg && target) {
+        showSvg(target, svg);
+        block.dataset.rendered = key;
+        changed.push(block);
+      } else {
+        pending.push(block);
       }
     }
-    if (svg) cache.set(ck, svg);
-    if (cache.size > 300) cache.delete(cache.keys().next().value);
   }
-  if (!block.isConnected || block.dataset.hash !== h) return;
-  if (svg) {
-    target.innerHTML = svg;
-    fitSvg(target.querySelector('svg'));
-  }
-  block.dataset.rendered = key;
-}
-
-/** 渲染根节点下所有未渲染（或主题已变化）的 Mermaid 块；返回全部完成的 Promise（导出等需要整篇图表时用） */
-export function renderMermaid(root, theme, scheme) {
-  return renderMermaidBlocks(root.querySelectorAll('.mermaid-block'), theme, scheme);
-}
-
-/** 渲染指定的 Mermaid 块（阅读视图按进入视口的顺序懒渲染，F2-14） */
-export function renderMermaidBlocks(list, theme, scheme) {
-  const key = theme + '|' + scheme;
-  const blocks = Array.from(list).filter((b) => b.isConnected && b.dataset.rendered !== key);
-  if (!blocks.length) return chain;
-  // 先用缓存同步填充，避免布局跳动
-  const pending = [];
-  for (const b of blocks) {
-    const svg = cache.get(b.dataset.hash + '|' + key);
-    const target = b.querySelector('.mermaid-svg');
-    if (svg && target) { target.innerHTML = svg; fitSvg(target.querySelector('svg')); b.dataset.rendered = key; }
-    else pending.push(b);
-  }
-  if (!pending.length) return chain;
-  // 视口内的优先
+  if (!pending.length) return Promise.resolve(changed);
   const vh = window.innerHeight;
   pending.sort((a, b) => Math.abs(a.getBoundingClientRect().top - vh / 3) - Math.abs(b.getBoundingClientRect().top - vh / 3));
-  chain = chain.then(async () => {
-    // 页面此刻的主题或明暗和要画的不一致（导出期间临时切成了浅色，或排队期间又切了主题）：配色变量取不对，
-    // 画出来会以旧的键进缓存。这批先不画，之后进入视口、导出恢复或按新外观重画时再画
-    const de = document.documentElement;
-    if ((de.dataset.scheme || 'light') !== scheme || (de.dataset.theme || 'postil') !== theme) return;
-    const getMm = async () => {
-      const mm = await load();
-      if (configKey !== key) { mm.initialize(themeConfig(scheme)); configKey = key; }
-      return mm;
-    };
+  const job = chain.then(async () => {
     for (const b of pending) {
-      if (b.dataset.rendered === key) continue;
-      await renderOne(b, key, getMm);
+      if (pageKey() !== key) break;
+      if (b.dataset.rendered === key && !(retry && b.querySelector('.mermaid-failed'))) continue;
+      if (await renderOne(b, key, scheme)) changed.push(b);
     }
-  }).catch((e) => console.error(e));
-  return chain;
+    return changed;
+  });
+  chain = job.catch((e) => console.error(e));
+  return job;
 }
 
 export function mermaidIdle() { return chain; }

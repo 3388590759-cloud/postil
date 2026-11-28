@@ -7,7 +7,7 @@ import { el, esc, basename, dirname, debounce, toast, visibleText, linkTip } fro
 import { renderDocument, toLocalPath, splitHash, slugify } from './render.js';
 import { renderMermaidBlocks } from './mermaid.js';
 import { LineMap, flash } from './linemap.js';
-import { openLightbox, closeLightboxOf } from './lightbox.js';
+import { openLightbox, closeLightboxOf, refreshLightbox } from './lightbox.js';
 import { SourceEditor, loadEditor, dominantEol } from './editor.js';
 import { SplitSync } from './sync.js';
 import { saveView } from './save.js';
@@ -81,7 +81,7 @@ function keepNode(from, to) {
     }
     return false;
   }
-  if (cl.contains('table-wrap')) for (const c of ['scroll', 'sh-l', 'sh-r']) if (cl.contains(c)) to.classList.add(c);
+  if (cl.contains('table-wrap')) for (const c of ['scroll', 'frozen', 'sh-l', 'sh-r']) if (cl.contains(c)) to.classList.add(c);
   if (from.tagName === 'DETAILS') to.toggleAttribute('open', from.open);
   return !from.isEqualNode(to);
 }
@@ -628,10 +628,17 @@ export class DocView {
     for (const b of this.content.querySelectorAll('.mermaid-block')) this.io.observe(b);
   }
 
+  diagramsChanged(blocks) {
+    if (!blocks.length || this.disposed || document.documentElement.classList.contains('export-prepare')) return;
+    refreshLightbox(this, blocks);
+    this.hooks.diagramTextChanged?.(this);
+  }
+
   drawNear() {
     if (!this.near.size) return;
-    renderMermaidBlocks(this.near, appearance.theme, appearance.scheme).then(() => {
+    renderMermaidBlocks(this.near, appearance.theme, appearance.scheme).then((changed) => {
       if (this.disposed) return;
+      this.diagramsChanged(changed);
       this.map.invalidate();
       this.markLayout();
       // 图表绘制完成后高度变化：外部自动重载后按锚点块保持位置；首次打开用户还没动过时按行号重新定位
@@ -652,7 +659,8 @@ export class DocView {
 
   /** 按当前主题和明暗把全部图画完（视觉回归截图用） */
   async drawAllDiagrams() {
-    await renderMermaidBlocks(this.content.querySelectorAll('.mermaid-block'), appearance.theme, appearance.scheme);
+    const changed = await renderMermaidBlocks(this.content.querySelectorAll('.mermaid-block'), appearance.theme, appearance.scheme);
+    this.diagramsChanged(changed);
     if (this.disposed) return false;
     this.map.invalidate();
     this.markLayout();
@@ -678,6 +686,9 @@ export class DocView {
       const t = w.querySelector(':scope > table');
       const wide = !!t && t.offsetWidth > w.clientWidth + 1;
       w.classList.toggle('scroll', wide);
+      const first = wide && appearance.freeze && t.rows[0]?.cells[0];
+      w.classList.toggle('frozen', !!first && w.clientWidth - first.offsetWidth > 40 &&
+        !t.querySelector('[rowspan]:not([rowspan="1"]), :is(th,td):first-child[colspan]:not([colspan="1"])'));
       if (wide) tableShadow(w);
       else w.classList.remove('sh-l', 'sh-r');
     }

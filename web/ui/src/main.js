@@ -135,6 +135,12 @@ async function setWorkspace(path) {
   }
 }
 const find = new FindBar(() => activeView());
+function refreshDiagramFind(view) {
+  if (!view || view !== activeView() || find.view !== view || !find.isOpen() || find.target !== 'doc' || !find.query) return false;
+  find.search({ keep: true });
+  return true;
+}
+mgr.hooks.diagramTextChanged = refreshDiagramFind;
 
 // ---------- 批注（F4） ----------
 const composer = new Composer({ getView: () => activeView(), reveal: (v) => { if (v === activeView()) sidebar.showPanel('comments'); } });
@@ -520,7 +526,7 @@ const exportHooks = {
     }
   },
   restoreTitle: () => { if (lastTitle) document.title = lastTitle; },
-  restoreFind: () => find.repaint(),
+  restoreFind: () => { if (!refreshDiagramFind(activeView())) find.repaint(); },
   activeView: () => activeView(),
 };
 

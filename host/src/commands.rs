@@ -352,12 +352,14 @@ pub fn set_settings<R: Runtime>(app: AppHandle<R>, patch: Value) -> Result<Value
     let (v, scheme_before) = {
         let mut s = c.settings.lock().unwrap_or_else(|e| e.into_inner());
         let before = crate::settings::scheme(&s);
-        crate::settings::merge(&mut s, &patch);
-        crate::settings::sanitize(&mut s);
-        (s.clone(), before)
+        let mut candidate = s.clone();
+        crate::settings::merge(&mut candidate, &patch);
+        crate::settings::sanitize(&mut candidate);
+        let j = serde_json::to_vec_pretty(&candidate).map_err(|e| e.to_string())?;
+        crate::util::write_atomic(&c.paths.settings_file(), &j).map_err(|e| format!("保存设置失败：{e}"))?;
+        *s = candidate.clone();
+        (candidate, before)
     };
-    let j = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
-    crate::util::write_atomic(&c.paths.settings_file(), &j).map_err(|e| format!("保存设置失败：{e}"))?;
     // 明暗变了：所有窗口的标题栏一起切换（F12-06；页面由各窗口收到设置广播后自己切换）
     let scheme = crate::settings::scheme(&v);
     if scheme != scheme_before {

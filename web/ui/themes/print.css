@@ -79,7 +79,7 @@
   .content .cmt-block { outline: none !important; background: none !important; }
   .content td.cmt-cell { background-color: transparent !important; background-image: none !important; box-shadow: none !important; }
   .content .table-wrap :is(th, td):first-child { box-shadow: none !important; }
-  .content thead th.cmt-cell { background-color: var(--th-bg) !important; box-shadow: none !important; }
+  .content thead th.cmt-cell { background-color: var(--th-bg) !important; background-image: none !important; box-shadow: none !important; }
   .content tbody tr:nth-child(even) td.cmt-cell { background-color: var(--table-stripe) !important; }
   .content g.cmt-el { filter: none !important; }
 }

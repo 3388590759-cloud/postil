@@ -325,7 +325,19 @@ export function renderMarkdown(text, baseDir, fragment = false) {
   if (!md) md = createMd();
   sanitizeBase = baseDir || '';
   const raw = md.render(String(text || ''), {});
-  return DOMPurify.sanitize(raw, fragment ? PURIFY_FRAGMENT : PURIFY);
+  if (!/<table[\s>]/i.test(text)) return DOMPurify.sanitize(raw, fragment ? PURIFY_FRAGMENT : PURIFY);
+  const content = DOMPurify.sanitize(raw, PURIFY_FRAGMENT);
+  for (const table of content.querySelectorAll('table')) {
+    if (table.parentElement?.matches('.table-wrap') || table.parentElement?.closest('table')) continue;
+    const wrap = document.createElement('div');
+    wrap.className = 'table-wrap';
+    table.replaceWith(wrap);
+    wrap.append(table);
+  }
+  if (fragment) return content;
+  const box = document.createElement('div');
+  box.append(content);
+  return box.innerHTML;
 }
 
 /** 非 Markdown 文件：整篇当作一个代码块或 Mermaid 图来显示（F10 的专用视图做好之前的兜底） */

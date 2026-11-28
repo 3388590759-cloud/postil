@@ -34,6 +34,7 @@ from driver import SAMPLES, ROOT, Postil, wait_for  # noqa: E402
 RESULTS: list[tuple[str, bool, str]] = []
 WORK = Path(tempfile.gettempdir())
 NATIVE_CLIP = False
+EXPECTED_JS_ERRORS: list[str] = []
 
 
 def case(name):
@@ -1345,15 +1346,149 @@ def t_export_html_rich_edges(app: Postil, main_doc: str):
     ])
 
 
-@case("日志检查：全程 0 前端错误")
+@case("日志检查：全程无未预期前端错误")
 def t_no_js_errors(app: Postil):
     log = app.log_text()
     js_errs = [line for line in log.splitlines() if "[js-error]" in line]
+    for expected in EXPECTED_JS_ERRORS:
+        js_errs.remove(expected)
     assert not js_errs, f"发现前端错误：\n" + "\n".join(js_errs)
-    return "0 js-error"
+    return f"0 个未预期错误，故障注入已核对 {len(EXPECTED_JS_ERRORS)} 条"
 
 
 # ---------------------------------------------------------------------------
+@case("V0.4.10 回归：导出期间跨窗口切换主题，离线图表完整且保持发起时的浅色")
+def t_diagram_export_races(app: Postil):
+    page = next(iter(app.windows(1).values()))
+    doc = WORK / "docs" / "export-themes.md"
+    diagrams = [f"```mermaid\nflowchart LR\n A[Unique {i}]-->B[Next]\n```" for i in range(22)]
+    doc.write_text("\n\n".join(diagrams[:14] + ["间隔段落。\n\n" * 200] + diagrams[14:]), encoding="utf-8")
+    page.evaluate("() => { __postil.setSchemeForTest(null); return __postil.setSettings({appearance:{scheme:'dark',theme:'postil'}}); }")
+    page.evaluate("() => __postil.run('newWindow')")
+    other = next(p for p in app.windows(2).values() if p != page)
+    browser = app.pw.chromium.launch()
+    offline = browser.new_page()
+
+    def start_export(name):
+        path = WORK / "out" / name
+        page.evaluate("""path => { window.exportDone = __postil.exportHtml(path); }""", str(path))
+        page.wait_for_function("() => document.documentElement.classList.contains('export-prepare')")
+        return path
+
+    def inspect_export(path, theme):
+        assert page.evaluate("() => window.exportDone")
+        offline.goto(path.as_uri())
+        state = offline.evaluate("""() => {
+          const root = document.documentElement, blocks = [...document.querySelectorAll('.mermaid-block')];
+          return [root.dataset.theme, root.dataset.scheme, blocks.length,
+                  blocks.filter(b => b.querySelector('svg') && b.dataset.rendered === root.dataset.theme+'|light').length,
+                  getComputedStyle(blocks[0].querySelector('.node rect')).fill];
+        }""")
+        expected = "rgb(238, 242, 253)" if theme == "postil" else "rgb(234, 242, 251)"
+        assert state == [theme, "light", 22, 22, expected], state
+
+    try:
+        # 只暂停第一张真实图的一次渲染，让跨窗口设置确定发生在导出排队期间。
+        page.evaluate("""() => {
+          const render = mermaid.render;
+          mermaid.render = async (...args) => {
+            mermaid.render = render;
+            await new Promise(resolve => { window.resumeDiagram = resolve; });
+            return render.apply(mermaid, args);
+          };
+        }""")
+        page.evaluate("path => __postil.mgr.handleOpen({tabs:[{path}]})", str(doc))
+        page.wait_for_function("() => !!window.resumeDiagram")
+        queued = start_export("queued-themes.html")
+        other.evaluate("() => __postil.setSettings({appearance:{theme:'report'}})")
+        page.wait_for_function("() => __postil.appearance().theme === 'report'")
+        page.evaluate("() => window.resumeDiagram()")
+        inspect_export(queued, "postil")
+
+        page.evaluate("() => __postil.drawAllDiagrams()")
+        page.evaluate("() => __postil.setSettings({appearance:{scheme:'light'}})")
+        page.evaluate("() => __postil.drawAllDiagrams()")
+        # 正文已准备好、克隆前暂停样式读取，覆盖暗色缓存同步回填。
+        page.evaluate("""() => {
+          const fetchResource = window.fetch;
+          window.fetch = async (...args) => {
+            if (args[0] === 'themes/base.css') {
+              window.fetch = fetchResource;
+              await new Promise(resolve => { window.resumeCss = resolve; });
+            }
+            return fetchResource(...args);
+          };
+        }""")
+        cached = start_export("cached-themes.html")
+        page.wait_for_function("() => !!window.resumeCss")
+        other.evaluate("() => __postil.setSettings({appearance:{scheme:'dark'}})")
+        page.wait_for_function("() => __postil.appearance().scheme === 'dark'")
+        page.evaluate("() => window.resumeCss()")
+        inspect_export(cached, "report")
+        assert page.evaluate("() => document.documentElement.dataset.scheme") == "dark"
+
+        # 第二个窗口尚未加载绘图库。加载失败时保留目标的原始字节。
+        dest = WORK / "out" / "preserved.html"
+        dest.write_bytes(b"previous export")
+        other.evaluate("""() => {
+          const head = document.head, append = head.appendChild;
+          head.appendChild = function(node) {
+            if (node.tagName === 'SCRIPT' && node.src.endsWith('/mermaid.min.js')) {
+              queueMicrotask(() => node.dispatchEvent(new Event('error')));
+              return node;
+            }
+            return append.call(this, node);
+          };
+        }""")
+        other.evaluate("path => __postil.mgr.handleOpen({tabs:[{path}]})", str(doc))
+        Postil.wait_loaded(other, doc.name)
+        previous_log = app.log_text()
+        assert other.evaluate("path => __postil.exportHtml(path)", str(dest)) is None
+        assert dest.read_bytes() == b"previous export"
+        expected = "[js-error] 导出 HTML 失败：第 1 行图表尚未绘制完成"
+        diagnostic = wait_for(lambda: next((line for line in app.log_text()[len(previous_log):].splitlines()
+                                             if line.endswith(expected)), None), what="图表导出失败诊断")
+        EXPECTED_JS_ERRORS.append(diagnostic)
+    finally:
+        page.evaluate("() => { window.resumeDiagram?.(); window.resumeCss?.(); }")
+        browser.close()
+        close_tab_by_path(other, str(doc))
+        if len(app.windows()) == 2:
+            other.evaluate("() => __postil.run('closeTab')")
+        close_tab_by_path(page, str(doc))
+        page.evaluate("() => __postil.setSettings({appearance:{theme:'postil',scheme:'system'}})")
+
+
+@case("V0.4.10 回归：带冻结表头批注的 PDF 与干净 PDF 表格像素一致")
+def t_frozen_header_pdf(app: Postil):
+    page = next(iter(app.windows(1).values()))
+    doc = WORK / "docs" / "frozen-header.md"
+    row = "| " + " | ".join(f"HEAD{i:02d}" for i in range(24)) + " |"
+    doc.write_text("# Table audit\n\n" + "\n".join([row, "|" + "---|" * 24, row, row]), encoding="utf-8")
+    app.send(str(doc))
+    Postil.wait_loaded(page, doc.name)
+
+    def table_pixels(name):
+        target = WORK / "out" / name
+        assert page.evaluate("p => __postil.exportPdf(p)", str(target))
+        with fitz.open(target) as pdf:
+            pix = pdf[0].get_pixmap(clip=fitz.Rect(20, 60, 576, 280))
+            return pix.samples
+
+    try:
+        page.evaluate("() => { __postil.setRail(false); return __postil.setSettings({appearance:{freezeFirstColumn:true,contentWidth:560}}); }")
+        clean = table_pixels("clean-header.pdf")
+        page.evaluate("""() => { const cm=__postil.cm(), th=document.querySelector('.doc.active .frozen th');
+          return cm.add({scope:'element', anchor:cm.anchorForCell(th), body:'核对表头'}); }""")
+        header = page.locator(".doc.active .frozen th.cmt-cell")
+        assert "gradient" in header.evaluate("e => getComputedStyle(e).backgroundImage")
+        assert table_pixels("marked-header.pdf") == clean
+        assert "gradient" in header.evaluate("e => getComputedStyle(e).backgroundImage")
+    finally:
+        close_tab_by_path(page, str(doc))
+        page.evaluate("() => __postil.setSettings({appearance:{freezeFirstColumn:false,contentWidth:860}})")
+
+
 def main():
     global WORK, NATIVE_CLIP
     ap = argparse.ArgumentParser()
@@ -1385,6 +1520,8 @@ def main():
         t_export_isolation(app, main_doc)
         t_export_comments_and_layout(app, main_doc)
         t_export_html_rich_edges(app, main_doc)
+        t_frozen_header_pdf(app)
+        t_diagram_export_races(app)
         t_no_js_errors(app)
     finally:
         app.kill()

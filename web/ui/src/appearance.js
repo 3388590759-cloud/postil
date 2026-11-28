@@ -69,9 +69,10 @@ export function applyAppearance() {
 
 function paint() {
   const d = document.documentElement;
-  d.dataset.theme = appearance.theme;
-  // 导出期间页面临时是浅色（export.js 结束时按 appearance.scheme 恢复），这里不打断它
-  if (!d.classList.contains('export-prepare')) d.dataset.scheme = appearance.scheme;
+  if (!d.classList.contains('export-prepare')) {
+    d.dataset.theme = appearance.theme;
+    d.dataset.scheme = appearance.scheme;
+  }
   d.style.setProperty('--user-content-max', `${appearance.width}px`);
   d.classList.toggle('freeze-col', appearance.freeze);
 }

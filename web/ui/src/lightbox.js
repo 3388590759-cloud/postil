@@ -134,6 +134,30 @@ function zoomBy(f) {
   zoomAt(st.s * f, a.left + a.w / 2, a.top + a.h / 2);
 }
 
+function cloneDiagram(svg) {
+  const vb = svg.viewBox && svg.viewBox.baseVal;
+  const r = svg.getBoundingClientRect();
+  const w = vb && vb.width ? vb.width : r.width;
+  const h = vb && vb.height ? vb.height : r.height;
+  const node = svg.cloneNode(true);
+  node.removeAttribute('style');
+  node.setAttribute('width', String(w));
+  node.setAttribute('height', String(h));
+  return { node, w, h };
+}
+
+export function refreshLightbox(view, changed) {
+  if (!st?.vector || owner !== view || !changed.includes(origin)) return;
+  const svg = origin.querySelector('.mermaid-svg svg');
+  if (!svg) { closeLightbox(); return; }
+  const { node, w, h } = cloneDiagram(svg);
+  item.replaceChildren(node);
+  item.style.width = w + 'px';
+  item.style.height = h + 'px';
+  st.w = w;
+  st.h = h;
+}
+
 /**
  * 打开：img 元素或 .mermaid-block
  * @param opts.onSource 点“定位源码”时调用（灯箱先关闭）；不传则不显示这个按钮
@@ -152,14 +176,7 @@ export function openLightbox(src, opts = {}) {
   } else {
     const svg = src.querySelector('.mermaid-svg svg');
     if (!svg) return;
-    const vb = svg.viewBox && svg.viewBox.baseVal;
-    const r = svg.getBoundingClientRect();
-    w = vb && vb.width ? vb.width : r.width;
-    h = vb && vb.height ? vb.height : r.height;
-    node = svg.cloneNode(true);
-    node.removeAttribute('style');
-    node.setAttribute('width', String(w));
-    node.setAttribute('height', String(h));
+    ({ node, w, h } = cloneDiagram(svg));
     vector = true;
   }
   item.replaceChildren(node);

@@ -161,17 +161,16 @@ button { font: inherit; }
 .content tbody tr:nth-child(even) td { background: var(--table-stripe); }
 .content tbody tr:hover td { background: var(--row-hover); }
 .content table code { white-space: nowrap; }
-/* 冻结首列（设置“冻结表格首列”）：只在横向滚动的表格上生效；首列要有不透明的底色，分隔线挪到首列右边 */
-html.freeze-col .content .table-wrap.scroll :is(th, td):first-child {
-  position: sticky; left: 0; z-index: 1; border-right: 1px solid var(--table-border);
+/* 冻结首列（设置“冻结表格首列”）：只在横向滚动的表格上生效；首列要有不透明的底色，分隔线不改变首列宽度 */
+html.freeze-col .content .table-wrap.frozen :is(th, td):first-child {
+  position: sticky; left: 0; z-index: 1; outline: 1px solid var(--table-border); outline-offset: -1px;
 }
-html.freeze-col .content .table-wrap.scroll :is(th, td):first-child + :is(th, td) { border-left: 0; }
-html.freeze-col .content .table-wrap.scroll thead th:first-child { z-index: 3; }
-html.freeze-col .content .table-wrap.scroll tbody td:first-child { background-color: var(--bg); }
-html.freeze-col .content .table-wrap.scroll tbody tr:nth-child(even) td:first-child { background-color: var(--table-stripe); }
-html.freeze-col .content .table-wrap.scroll tbody tr:hover td:first-child { background-color: var(--row-hover); }
-html.freeze-col .content .table-wrap.scroll.sh-l :is(th, td):first-child { box-shadow: 8px 0 8px -8px var(--scroll-shadow); }
-html.freeze-col .content .table-wrap.scroll.sh-l::before { opacity: 0; }
+html.freeze-col .content .table-wrap.frozen thead th:first-child { z-index: 3; }
+html.freeze-col .content .table-wrap.frozen tbody td:first-child { background-color: var(--bg); }
+html.freeze-col .content .table-wrap.frozen tbody tr:nth-child(even) td:first-child { background-color: var(--table-stripe); }
+html.freeze-col .content .table-wrap.frozen tbody tr:hover td:first-child { background-color: var(--row-hover); }
+html.freeze-col .content .table-wrap.frozen.sh-l :is(th, td):first-child { box-shadow: 8px 0 8px -8px var(--scroll-shadow); }
+html.freeze-col .content .table-wrap.frozen.sh-l::before { opacity: 0; }
 
 /* ---------- 代码块 ---------- */
 .code-block { margin-block: 0 var(--gap-block); border: 1px solid var(--border); border-radius: var(--radius); background: var(--code-bg); overflow: hidden; }
