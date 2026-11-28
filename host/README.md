@@ -10,8 +10,8 @@ Tauri 2 应用（crate 名 `postil`），负责窗口与标签路由、单实例
 
 ## 测试
 
-- 单元测试：`cargo test`（命令行解析、编码识别与写出、保存与外部变化检查、独占锁重试、备份、批注文件的读写与合并、文件监视与轮询回退、文件夹树的列出与监视、导出剪贴板格式与长图分片拼接、设置、会话与文件状态、文件关联注册表读写等；文件关联测试写在隔离的 HKCU 子键下）
-- 端到端测试：仓库根目录 `python -X utf8 tests/e2e/test_f1.py`（`test_f2.py`、`test_f3.py`、`test_f4.py`、`test_f6.py`、`test_f8.py`、`test_f9.py`、`test_f12.py` 参数相同）
+- 单元测试：`cargo test`（命令行解析、编码识别与写出、保存与外部变化检查、独占锁重试、备份、批注文件的读写与合并、文件监视与轮询回退、文件夹树的列出与监视、导出剪贴板格式与长图分片拼接、内置欢迎文档物化与重置、设置与严格加载、会话与文件状态、文件关联注册表读写等；文件关联测试写在隔离的 HKCU 子键下）
+- 端到端测试：仓库根目录 `python -X utf8 tests/e2e/test_f1.py`（`test_f2.py`、`test_f3.py`、`test_f4.py`、`test_f6.py`、`test_f8.py`、`test_f9.py`、`test_f12.py`、`test_f13.py` 参数相同）
 
 ## 模块
 
@@ -30,7 +30,8 @@ Tauri 2 应用（crate 名 `postil`），负责窗口与标签路由、单实例
 | `src/tree.rs` | 侧栏文件夹树（F9-02）：列出文件夹的一层（子文件夹和受支持的文件，带修改 / 创建时间；跳过隐藏项和依赖目录；自然顺序；上限 2000 项）；`TreeWatch` 监视各窗口展开着的文件夹：每个根一次系统递归监视 + 回调过滤（不给子文件夹开句柄，不妨碍在资源管理器里改名），网络盘逐个轮询目录签名，根被删除时改轮询、重新出现后恢复 |
 | `src/review.rs` | 交给 AI（F5.1 ①②）：整理待处理批注、提示词模板（`{变量}`、`{if}`、`{each}`）、审阅文件 `<文件名>.review.md` 的生成、解析、同步回批注、按批注状态写回条目。格式契约见 `../contracts/review-v1.md` |
 | `src/export.rs` | 导出与分发（F8-01）：Windows 剪贴板（`CF_HTML` + `CF_UNICODETEXT`、`CF_DIB` + `PNG`）、WebView2 CDP 封装、PDF 导出（带书签）、长图分片截取与纯 Rust `png` 拼接 |
-| `src/settings.rs` | 设置（`settings.json`）：默认值、深度合并、校验（含外观：主题、明暗、正文宽度、冻结首列）；明暗变了由 `wm::apply_theme_all` 切换所有窗口的标题栏 |
+| `src/settings.rs` | 设置（`settings.json`）：默认值、深度合并、校验（含通用语言预留、外观、编辑器、批注、跟随）、严格读取热重载与初始化落盘；明暗变了由 `wm::apply_theme_all` 切换所有窗口的标题栏 |
+| `src/welcome.rs` | 内置欢迎文档（F13-01）：把编译进程序的 `欢迎使用 Postil.md`、图标和两条示例批注物化到数据目录 `welcome/`，保留用户修改、支持版本自动刷新与显式重置（同时清理旧审阅文件） |
 | `src/assoc.rs` | Windows 文件关联：HKCU 下的 ProgID、OpenWithProgids、RegisteredApplications |
 | `src/commands.rs` | 页面可调用的命令 |
 | `src/platform.rs` | 平台小功能：把窗口带到前台（不注入按键）、光标命中窗口、控制台输出 |
