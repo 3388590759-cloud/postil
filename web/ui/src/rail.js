@@ -9,7 +9,7 @@ import { showMenu } from './menu.js';
 import { ui } from './comments.js';
 import { cardEl, bindCards } from './cards.js';
 import { mermaidId } from './anchor.js';
-import { aiBar, onAiBar, reviewMenu } from './handoff.js';
+import { aiBar, onAiBar, reviewMenu, storageMenu } from './handoff.js';
 
 export const RAIL_W = 300;
 /** 窗口宽度小于这个值时批注栏收起（PRD F4-02） */
@@ -38,9 +38,13 @@ export class Rail {
     // 交给 AI：复制为提示词、审阅文件（F5.1 ①②）
     this.ai = aiBar();
     this.ai.addEventListener('click', (e) => onAiBar(e, this.cm));
+    // 原文模式：AI 修改文件时删掉的批注历史入口（F4.3）
+    this.histBar = el('div', 'cmt-history-bar');
+    this.histBar.hidden = true;
+    this.histBar.addEventListener('click', (e) => { if (e.target.closest('[data-act="history"]')) this.cm.openHistory(); });
     this.docBox = el('div', 'rail-doc');
     this.cardsBox = el('div', 'rail-cards');
-    this.el.append(this.head, this.ai, this.docBox, this.cardsBox);
+    this.el.append(this.head, this.ai, this.histBar, this.docBox, this.cardsBox);
     this.v.read.append(this.el);
     this.on = false;
     /** id → { el, sig } */
@@ -51,6 +55,7 @@ export class Rail {
     this.ro = new ResizeObserver(() => this.resized());
     this.ro.observe(this.v.content);
     this.ro.observe(this.docBox);
+    this.ro.observe(this.histBar);
     // 窗口、侧栏、分屏改变了阅读视图的宽度：重新判断放不放得下批注栏
     this.ro.observe(this.v.read, { box: 'border-box' });
     // 输入回复时卡片变高：重新排版
@@ -71,8 +76,8 @@ export class Rail {
     // 后台标签量不出宽度：保持原样，切回来时再判断
     if (!v.visible()) return this.on;
     if (!v.data || v.gated || v.error || v.tab.mode === 'source' || !ui.railOpen) return false;
-    // 先看有没有要显示的批注，最后才量宽度（量宽度会强制排版）
-    if (!cm.error && !cm.list.some((c) => cm.shown(c))) return false;
+    // 先看有没有要显示的批注（或已移除的原文批注历史），最后才量宽度（量宽度会强制排版）
+    if (!cm.error && !cm.list.some((c) => cm.shown(c)) && !cm.history.length) return false;
     return this.wide();
   }
 
@@ -105,16 +110,33 @@ export class Rail {
   renderHead() {
     const cm = this.cm;
     const n = cm.counts();
-    this.head.replaceChildren(
+    const parts = [
       el('span', 'rail-title', { text: '批注' }),
       el('span', 'rail-count', { text: n.open ? `${n.open} 条待处理` : n.total ? '全部已解决' : '' }),
+    ];
+    if (cm.storage === 'inline') {
+      parts.push(el('button', 'cmt-storage-chip', {
+        type: 'button', 'data-act': 'storage', text: '原文',
+        title: '当前文档使用原文模式（HTML 注释）：点击切换存储模式',
+      }));
+    }
+    parts.push(
       el('span', 'rail-fill'),
       el('button', 'rail-btn', { type: 'button', 'data-act': 'doc-add', text: '＋ 全文意见', title: '添加针对全文的意见' }),
       el('button', 'rail-btn icon', { type: 'button', 'data-act': 'menu', title: '更多', 'aria-label': '更多', text: '⋯' }),
       el('button', 'rail-btn icon', { type: 'button', 'data-act': 'hide', title: '收起批注栏', 'aria-label': '收起批注栏', text: '✕' }),
     );
+    this.head.replaceChildren(...parts);
     // 有待处理的批注才显示“交给 AI”（显示与否不影响卡片和正文的对齐：卡片按自己的容器位置排）
     this.ai.hidden = !!cm.error || !n.open;
+    const hn = cm.history.length;
+    this.histBar.hidden = !!cm.error || !hn;
+    if (!this.histBar.hidden) {
+      this.histBar.replaceChildren(
+        el('span', 'cmt-hist-text', { text: `AI 已移除 ${hn} 条批注` }),
+        el('button', 'cmt-hist-btn', { type: 'button', 'data-act': 'history', text: '查看历史' }),
+      );
+    }
   }
 
   onHead(e) {
@@ -122,6 +144,7 @@ export class Rail {
     if (!a) return;
     const act = a.dataset.act;
     if (act === 'doc-add') this.v.hooks.compose && this.v.hooks.compose(this.v, { document: true }, a.getBoundingClientRect());
+    else if (act === 'storage') storageMenu(this.cm, a.getBoundingClientRect());
     else if (act === 'hide') this.v.hooks.railToggle && this.v.hooks.railToggle(false);
     else if (act === 'menu') this.menu(a);
   }
@@ -130,17 +153,26 @@ export class Rail {
     const cm = this.cm;
     const n = cm.counts();
     const r = btn.getBoundingClientRect();
-    showMenu([
+    const pos = { x: r.right - 220, y: r.bottom + 4 };
+    const items = [
       { label: '显示已解决的批注', checked: ui.status !== 'open', action: () => setStatus(ui.status === 'open' ? 'all' : 'open') },
       { sep: true },
       { label: `全部解决（${n.open}）`, disabled: !n.open, action: () => cm.resolveAll() },
       { label: `删除所有已解决的批注（${n.resolved}）`, disabled: !n.resolved, action: () => cm.deleteResolved() },
       { sep: true },
       { label: '复制为提示词', kbd: 'Ctrl+Shift+C', disabled: !n.open, action: () => cm.copyPrompt() },
-      { label: '审阅文件…', action: () => reviewMenu(cm, { x: r.right - 220, y: r.bottom + 4 }) },
+      { label: '审阅文件…', action: () => reviewMenu(cm, pos) },
+      { sep: true },
+      { label: '存储模式…', note: cm.storage === 'inline' ? '原文注释' : '旁路文件', action: () => storageMenu(cm, pos) },
+    ];
+    if (cm.history.length) {
+      items.push({ label: `已处理的原文批注历史（${cm.history.length}）…`, action: () => cm.openHistory() });
+    }
+    items.push(
       { sep: true },
       { label: '收起批注栏', action: () => this.v.hooks.railToggle && this.v.hooks.railToggle(false) },
-    ], { x: r.right - 220, y: r.bottom + 4 });
+    );
+    showMenu(items, pos);
   }
 
   renderCards() {

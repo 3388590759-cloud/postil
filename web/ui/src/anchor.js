@@ -323,20 +323,64 @@ export function anchorFromDiagram(idx, blockEl, element) {
 
 // ---------- 重新定位 ----------
 
+/** 找包含源码第 expLine 行（从 0 开始）的顶层正文块（原文模式下 HTML 注释紧贴其后一块） */
+function blockAtLine(idx, expLine) {
+  let exact = null, contain = null;
+  for (const child of idx.root.children) {
+    const l = blockLines(child);
+    if (!l) continue;
+    if (l.line === expLine) { exact = child; break; }
+    if (!contain && expLine >= l.line && expLine < l.end) contain = child;
+  }
+  return exact || contain;
+}
+
+/** 元素批注是否匹配该顶层块类型 */
+function matchesElementBlock(blk, elSpec) {
+  if (!blk || !elSpec) return !!blk;
+  if (elSpec.type === 'table-cell') return blk.matches('table, .table-wrap') || !!blk.querySelector('table');
+  if (elSpec.type === 'mermaid-node' || elSpec.type === 'mermaid-edge') return blk.classList.contains('mermaid-block');
+  return true;
+}
+
 /**
  * 在当前文字里找锚点。返回：
  * - 文字：{ a, b, exact, how }（how：exact 原文和前后文一致 · quote 只有原文一致 · fuzzy 模糊匹配）
- * - 块：{ el, exact, how: 'block' | 'hash' | 'heading' }
+ * - 块：{ el, exact, how: 'inline' | 'block' | 'hash' | 'heading' }
  * - 找不到：null（失去定位）
  * exact = false 表示原文已经变了（“原文已变化，可能已处理”）
+ * @param opts.inline 原文模式（HTML 注释）：注释本身紧挨在所属顶层块前一行，先在紧跟的那一块里精准查找
  */
-export function locate(idx, c) {
+export function locate(idx, c, opts = {}) {
   const an = c.anchor || {};
   const scope = c.scope || 'range';
   if (scope === 'document') return null;
-  if (scope === 'block' || scope === 'element') return locateBlock(idx, an);
+  const expLine = an.line != null ? Math.max(0, an.line - 1) : null;
+  const attached = opts.inline && expLine != null ? blockAtLine(idx, expLine) : null;
+  if (scope === 'block' || scope === 'element') {
+    if (attached && (scope === 'block' || matchesElementBlock(attached, an.element))) {
+      return { el: attached, exact: true, how: 'inline' };
+    }
+    const blk = locateBlock(idx, an);
+    if (blk) return blk;
+    return attached ? { el: attached, exact: false, how: 'block' } : null;
+  }
   const q = an.quote || '';
-  if (!q) return locateBlock(idx, an);
+  if (!q) {
+    if (attached) return { el: attached, exact: true, how: 'inline' };
+    return locateBlock(idx, an);
+  }
+  // 原文模式：先在注释紧跟的那一块内精确/模糊匹配，避免文档他处重复片段抢走定位
+  if (attached) {
+    const tb = idx.blocks().find((b) => b.el === attached);
+    if (tb) {
+      const seg = idx.text.slice(tb.a, tb.b);
+      const hit = seg.indexOf(q);
+      if (hit >= 0) return { a: tb.a + hit, b: tb.a + hit + q.length, exact: true, how: 'exact' };
+      const fb = fuzzyFind(seg, q, 0);
+      if (fb) return { a: tb.a + fb.a, b: tb.a + fb.b, exact: false, how: 'fuzzy', sim: fb.sim };
+    }
+  }
   const t = idx.text;
   const expected = Math.max(0, Math.min(t.length, idx.offsetForLine(Math.max(0, (an.line || 1) - 1))));
   const p = an.prefix || '', s = an.suffix || '';
@@ -369,6 +413,7 @@ export function locate(idx, c) {
   if (best) return { a: best.a, b: best.b, exact: true, how: best.full ? 'exact' : 'quote' };
   const f = fuzzyFind(t, q, expected);
   if (f) return { a: f.a, b: f.b, exact: false, how: 'fuzzy', sim: f.sim };
+  if (attached) return { el: attached, exact: false, how: 'block' };
   const blk = locateBlock(idx, an);
   return blk ? { ...blk, exact: false } : null;
 }

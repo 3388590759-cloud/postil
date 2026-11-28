@@ -79,6 +79,19 @@ pub struct Snapshot {
     /// 本次在锁内实际删除的批注（删除前的磁盘最新版本，供前端撤销）
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub deleted: Vec<Value>,
+    /// 当前文档生效的存储模式：sidecar（旁路文件）| inline（原文 HTML 注释）
+    pub storage: crate::inline::StorageMode,
+    /// 当前文档是否显式指定了单文件存储模式
+    pub storage_explicit: bool,
+    /// 原文模式写入原文是否已由用户单独确认（PRD §6.2）
+    pub inline_confirmed: bool,
+    /// 该文档是否支持切换到原文模式（仅可编辑 Markdown）
+    pub can_inline: bool,
+    /// 原文模式下被外部（如 AI）修改文件时删掉的批注历史（PRD F4.3）
+    pub history: Vec<crate::inline::HistoryEntry>,
+    /// 本次加载新发现被外部移除的原文批注（用于弹窗/提示条提醒用户）
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub newly_removed: Vec<crate::inline::HistoryEntry>,
 }
 
 /// 操作：按批注 ID 作用在磁盘上最新的版本上
@@ -161,19 +174,64 @@ fn ensure_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 读取文档的批注
-pub fn load(doc: &Path) -> Result<Snapshot, String> {
+/// 读取文档的旁路批注
+pub fn load_sidecar(doc: &Path) -> Result<Snapshot, String> {
     let path = sidecar_path(doc).ok_or("无效的文件路径")?;
+    let can_inline = crate::inline::can_use_inline(doc);
     Ok(match read_disk(&path)? {
-        None => Snapshot { comments: vec![], hash: NO_FILE.into(), readonly: false, missing: vec![], deleted: vec![] },
+        None => Snapshot {
+            comments: vec![],
+            hash: NO_FILE.into(),
+            readonly: false,
+            missing: vec![],
+            deleted: vec![],
+            storage: crate::inline::StorageMode::Sidecar,
+            storage_explicit: false,
+            inline_confirmed: false,
+            can_inline,
+            history: vec![],
+            newly_removed: vec![],
+        },
         Some(d) => Snapshot {
             hash: crate::docs::hash_bytes(&d.bytes),
             comments: d.comments.into_iter().map(|c| Value::Object(normalize(c))).collect(),
             readonly: d.readonly,
             missing: vec![],
             deleted: vec![],
+            storage: crate::inline::StorageMode::Sidecar,
+            storage_explicit: false,
+            inline_confirmed: false,
+            can_inline,
+            history: vec![],
+            newly_removed: vec![],
         },
     })
+}
+
+/// 读取文档的批注（旁路，保留给单测和内部调用）
+#[cfg(test)]
+pub fn load(doc: &Path) -> Result<Snapshot, String> {
+    load_sidecar(doc)
+}
+
+/// 按存储模式（旁路 / 原文 HTML 注释）读取文档的批注
+pub fn load_with(
+    paths: &crate::paths::Paths,
+    doc: &Path,
+    global_default: crate::inline::StorageMode,
+    detect_removed: bool,
+) -> Result<Snapshot, String> {
+    let resolved = crate::inline::resolve_storage(paths, doc, global_default);
+    if resolved.mode == crate::inline::StorageMode::Inline {
+        return crate::inline::load_from_disk(paths, doc, global_default, detect_removed);
+    }
+    let mut snap = load_sidecar(doc)?;
+    snap.storage = crate::inline::StorageMode::Sidecar;
+    snap.storage_explicit = resolved.explicit;
+    snap.inline_confirmed = resolved.confirmed;
+    snap.can_inline = resolved.can_inline;
+    snap.history = crate::inline::load_history(paths, doc);
+    Ok(snap)
 }
 
 /// 锁住文档所在目录的 `.postil/.lock`（没有 `.postil` 时先建）：批注文件和审阅文件的写入都在锁内排队
@@ -183,10 +241,51 @@ pub(crate) fn lock(doc: &Path) -> Result<DirLock, String> {
     DirLock::acquire(&dir)
 }
 
-/// 在磁盘上最新的批注文件上执行一组操作（加锁、合并、原子替换），返回执行后的全部批注
-pub fn apply(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
+/// 仅当同目录已有审阅文件时才锁住 `.postil/.lock`（避免原文模式凭空创建 `.postil/` 隐藏文件夹）
+pub(crate) fn try_lock_if_review_exists(doc: &Path) -> Result<Option<DirLock>, String> {
+    let has_review = crate::review::review_path(doc).is_some_and(|p| p.is_file());
+    if !has_review {
+        return Ok(None);
+    }
+    let dir = sidecar_dir(doc);
+    if dir.is_dir() {
+        Ok(Some(DirLock::acquire(&dir)?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// 在磁盘上最新的旁路批注文件上执行一组操作（加锁、合并、原子替换），返回执行后的全部批注
+pub fn apply_sidecar(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
     let _lock = lock(doc)?;
     apply_locked(doc, ops)
+}
+
+/// 旁路写入（保留给既有调用方和单测）
+#[cfg(test)]
+pub fn apply(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
+    apply_sidecar(doc, ops)
+}
+
+/// 按存储模式（旁路 / 原文 HTML 注释）执行一组批注操作
+pub fn apply_with(
+    paths: &crate::paths::Paths,
+    doc: &Path,
+    global_default: crate::inline::StorageMode,
+    ops: &[Op],
+    expect_hash: Option<&str>,
+) -> Result<crate::inline::InlineApplyResult, String> {
+    let resolved = crate::inline::resolve_storage(paths, doc, global_default);
+    if resolved.mode == crate::inline::StorageMode::Inline {
+        return crate::inline::apply_to_disk(paths, doc, ops, expect_hash);
+    }
+    let mut snap = apply_sidecar(doc, ops)?;
+    snap.storage = crate::inline::StorageMode::Sidecar;
+    snap.storage_explicit = resolved.explicit;
+    snap.inline_confirmed = resolved.confirmed;
+    snap.can_inline = resolved.can_inline;
+    snap.history = crate::inline::load_history(paths, doc);
+    Ok(crate::inline::InlineApplyResult { snapshot: snap, doc: None })
 }
 
 /// 这次操作里状态变了的批注：审阅文件里对应的条目跟着改（review.rs）
@@ -205,11 +304,11 @@ impl Changes {
     }
 }
 
-fn status_map(list: &[Map<String, Value>]) -> std::collections::HashMap<String, bool> {
+pub(crate) fn status_map(list: &[Map<String, Value>]) -> std::collections::HashMap<String, bool> {
     list.iter().map(|c| (id_of(c).to_string(), c.get("status").and_then(Value::as_str) == Some("resolved"))).collect()
 }
 
-fn changes(before: &std::collections::HashMap<String, bool>, after: &[Map<String, Value>], deleted: &[Value]) -> Changes {
+pub(crate) fn changes_between(before: &std::collections::HashMap<String, bool>, after: &[Map<String, Value>], deleted: &[Value]) -> Changes {
     let mut ch = Changes::default();
     let now = status_map(after);
     for (id, done) in &now {
@@ -232,6 +331,7 @@ fn changes(before: &std::collections::HashMap<String, bool>, after: &[Map<String
 /// 已经持有 `.postil/.lock` 时执行一组操作（`apply` 和审阅文件的同步共用）
 pub(crate) fn apply_locked(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
     let path = sidecar_path(doc).ok_or("无效的文件路径")?;
+    let can_inline = crate::inline::can_use_inline(doc);
     let disk = read_disk(&path)?;
     if disk.as_ref().is_some_and(|d| d.readonly) {
         return Err("批注文件是更新版本的 Postil 写的，这个版本只能查看，不能修改".into());
@@ -247,7 +347,7 @@ pub(crate) fn apply_locked(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
         apply_op(&mut list, op, &mut missing, &mut deleted)?;
     }
     let list: Vec<Map<String, Value>> = list.into_iter().map(normalize).collect();
-    let ch = changes(&before, &list, &deleted);
+    let ch = changes_between(&before, &list, &deleted);
     // 重新打开要先写回审阅文件：写不进去时那一条仍是 [x]，下次同步会把它再标为已解决。这时整次失败、批注不动
     let reopen_first = !ch.reopened.is_empty();
     if reopen_first {
@@ -264,7 +364,19 @@ pub(crate) fn apply_locked(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
         if !reopen_first {
             follow_review(doc, &ch);
         }
-        return Ok(Snapshot { comments: vec![], hash: NO_FILE.into(), readonly: false, missing, deleted });
+        return Ok(Snapshot {
+            comments: vec![],
+            hash: NO_FILE.into(),
+            readonly: false,
+            missing,
+            deleted,
+            storage: crate::inline::StorageMode::Sidecar,
+            storage_explicit: false,
+            inline_confirmed: false,
+            can_inline,
+            history: vec![],
+            newly_removed: vec![],
+        });
     }
     top.insert("schema".into(), json!(SCHEMA));
     top.insert("version".into(), json!(FORMAT_VERSION));
@@ -289,6 +401,12 @@ pub(crate) fn apply_locked(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
         readonly: false,
         missing,
         deleted,
+        storage: crate::inline::StorageMode::Sidecar,
+        storage_explicit: false,
+        inline_confirmed: false,
+        can_inline,
+        history: vec![],
+        newly_removed: vec![],
     })
 }
 
@@ -357,7 +475,7 @@ fn follow_review(doc: &Path, ch: &Changes) {
     }
 }
 
-fn apply_op(list: &mut Vec<Map<String, Value>>, op: &Op, missing: &mut Vec<String>, deleted: &mut Vec<Value>) -> Result<(), String> {
+pub(crate) fn apply_op(list: &mut Vec<Map<String, Value>>, op: &Op, missing: &mut Vec<String>, deleted: &mut Vec<Value>) -> Result<(), String> {
     match op {
         Op::Upsert { comment } => {
             let c = check_comment(comment.clone())?;
@@ -583,7 +701,7 @@ fn reorder(mut m: Map<String, Value>, order: &[&str]) -> Map<String, Value> {
     out
 }
 
-fn normalize(c: Map<String, Value>) -> Map<String, Value> {
+pub(crate) fn normalize(c: Map<String, Value>) -> Map<String, Value> {
     let mut c = reorder(c, COMMENT_ORDER);
     if let Some(Value::Object(a)) = c.get_mut("anchor") {
         *a = reorder(std::mem::take(a), ANCHOR_ORDER);

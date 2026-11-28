@@ -18,6 +18,8 @@ pub fn defaults() -> Value {
             "autoSaveDelay": 1000
         },
         "comments": {
+            // 批注存储模式（F4.3）：sidecar 旁路文件（默认） · inline 原文模式（HTML 注释）
+            "storage": "sidecar",
             // 批注的作者名（F4.1）；空字符串表示用系统用户名
             "author": "",
             // 复制为提示词的模板（F5.1 ①、PRD §8.4）；空字符串表示默认模板（review.rs 的 DEFAULT_TEMPLATE）
@@ -125,6 +127,9 @@ pub fn sanitize(v: &mut Value) {
         out["comments"] = def["comments"].clone();
     }
     let cm = out["comments"].as_object_mut().expect("comments 是对象");
+    if !cm.get("storage").and_then(Value::as_str).is_some_and(|s| ["sidecar", "inline"].contains(&s)) {
+        cm.insert("storage".into(), def["comments"]["storage"].clone());
+    }
     let author: String = cm.get("author").and_then(Value::as_str).unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(40).collect();
     cm.insert("author".into(), json!(author));
     let tpl = cm.get("promptTemplate").and_then(Value::as_str).filter(|s| s.chars().count() <= TEMPLATE_MAX).unwrap_or("").to_string();
@@ -157,6 +162,15 @@ pub fn sanitize(v: &mut Value) {
 /// 设置里的提示词模板（空字符串表示默认模板）
 pub fn prompt_template(v: &Value) -> String {
     v.get("comments").and_then(|c| c.get("promptTemplate")).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+/// 设置里的默认批注存储模式（sidecar | inline，默认 sidecar）
+pub fn comment_storage(v: &Value) -> crate::inline::StorageMode {
+    v.get("comments")
+        .and_then(|c| c.get("storage"))
+        .and_then(Value::as_str)
+        .and_then(crate::inline::StorageMode::from_str)
+        .unwrap_or(crate::inline::StorageMode::Sidecar)
 }
 
 pub fn load(path: &std::path::Path) -> Value {
@@ -254,6 +268,15 @@ mod tests {
         let mut c = json!({ "comments": 3 });
         sanitize(&mut c);
         assert_eq!(c["comments"]["author"], json!(""));
+        assert_eq!(c["comments"]["storage"], json!("sidecar"));
+        assert_eq!(comment_storage(&c), crate::inline::StorageMode::Sidecar);
+        let mut c = json!({ "comments": { "storage": "inline" } });
+        sanitize(&mut c);
+        assert_eq!(c["comments"]["storage"], json!("inline"));
+        assert_eq!(comment_storage(&c), crate::inline::StorageMode::Inline);
+        let mut c = json!({ "comments": { "storage": "bogus" } });
+        sanitize(&mut c);
+        assert_eq!(c["comments"]["storage"], json!("sidecar"));
         // 提示词模板：字符串，超长或类型不对时改回默认（空）
         let mut c = json!({ "comments": { "promptTemplate": "改 {file}" } });
         sanitize(&mut c);

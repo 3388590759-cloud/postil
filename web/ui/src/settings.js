@@ -5,6 +5,7 @@ import { invoke } from './ipc.js';
 export const settings = {
   general: { language: 'system' },
   editor: { wordWrap: true, autoSave: 'off', autoSaveDelay: 1000 },
+  comments: { storage: 'sidecar', author: '', promptTemplate: '' },
   follow: { autoReload: true },
   // 外观（F12，appearance.js）
   appearance: { theme: 'postil', scheme: 'system', contentWidth: 860, freezeFirstColumn: false },

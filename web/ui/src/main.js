@@ -18,7 +18,7 @@ import { VERSION } from './version.js';
 import { ui as cmtUi, onComments, authorName, useTextClipboard } from './comments.js';
 import { clearPaint, setStatus, onStatus, WIDE_MIN } from './rail.js';
 import { Composer, elementAt } from './composer.js';
-import { reviewMenu, openReview, templateDialog } from './handoff.js';
+import { reviewMenu, openReview, templateDialog, storageMenu } from './handoff.js';
 import { useReveal } from './filetree.js';
 import {
   copyRich, buildExportHtml, exportHtml, exportLongImage, exportPdf, printDocument,
@@ -200,7 +200,7 @@ function setRail(on) {
   const v = activeView();
   if (!on || !v || !v.data) return;
   if (v.tab.mode === 'source') toast('源码模式不显示批注栏，批注在左侧栏的批注列表里');
-  else if (!v.cmts.list.length) toast('这份文档还没有批注。选中文字后点“批注”，或按 Ctrl+Alt+M', { ms: 3500 });
+  else if (!v.cmts.list.length && !v.cmts.history.length) toast('这份文档还没有批注。选中文字后点“批注”，或按 Ctrl+Alt+M', { ms: 3500 });
   else if (!v.cmts.rail.on) {
     toast(window.innerWidth < WIDE_MIN ? `窗口宽度小于 ${WIDE_MIN}px，批注收在左侧栏的批注列表里` : '这里太窄放不下批注栏，批注在左侧栏的批注列表里', { ms: 3500 });
     sidebar.showPanel('comments');
@@ -233,6 +233,7 @@ function updateCmtCount(v) {
 /** 每个已打开文档的监视方式：pathKey → native | poll | off */
 const watchModes = new Map();
 let lastAutoReload = true;
+let lastCommentStorage = 'sidecar';
 
 function watchModeOf(path) {
   return path ? (watchModes.get(pathKey(path)) || null) : null;
@@ -403,10 +404,14 @@ onSettings(() => {
   const autoNow = !settings.follow || settings.follow.autoReload !== false;
   const resumed = !lastAutoReload && autoNow;
   lastAutoReload = autoNow;
+  const storageNow = (settings.comments && settings.comments.storage) || 'sidecar';
+  const storageChanged = storageNow !== lastCommentStorage;
+  lastCommentStorage = storageNow;
   for (const t of mgr.tabs) {
     if (!t.view) continue;
     t.view.applySettings();
     if (resumed && !t.view.dirty && (t.view.data || t.view.error)) t.view.checkExternal({ reason: 'resume' });
+    if (storageChanged && t.view.data && !t.view.dirty) t.view.cmts.load({ detectRemoved: true });
   }
   updateChrome(mgr.active());
 });
@@ -741,6 +746,8 @@ function runCommand(name) {
     case 'docComment': { const v = activeView(); return v ? compose(v, { document: true }) : null; }
     case 'rail': return setRail(!cmtUi.railOpen);
     case 'commentList': return sidebar.showPanel('comments');
+    case 'commentStorage': { const v = activeView(); return storageMenu(v && v.data ? v.cmts : null, $('#menu-btn'), { align: 'right' }); }
+    case 'commentHistory': { const v = activeView(); return v && v.data ? v.cmts.openHistory() : null; }
     case 'author': return authorDialog();
     case 'copyPrompt': return copyPrompt();
     case 'writeReview': return writeReview();
@@ -799,6 +806,12 @@ function mainMenu() {
     { label: '显示已解决的批注', checked: cmtUi.status !== 'open', action: () => setStatus(cmtUi.status === 'open' ? 'all' : 'open') },
     { label: `全部解决${n && n.open ? `（${n.open}）` : ''}`, disabled: !n || !n.open, action: () => v.cmts.resolveAll() },
     { label: `删除所有已解决的批注${n && n.resolved ? `（${n.resolved}）` : ''}`, disabled: !n || !n.resolved, action: () => v.cmts.deleteResolved() },
+    {
+      label: '存储模式…',
+      note: doc ? (v.cmts.storage === 'inline' ? '原文注释' : '旁路文件') : ((settings.comments && settings.comments.storage) === 'inline' ? '默认：原文注释' : '默认：旁路文件'),
+      action: () => runCommand('commentStorage'),
+    },
+    ...(doc && v.cmts.history.length ? [{ label: `已处理的原文批注历史（${v.cmts.history.length}）…`, action: () => runCommand('commentHistory') }] : []),
     { label: '作者名…', note: authorName(), action: () => runCommand('author') },
     { sep: true },
     { title: '交给 AI' },
@@ -1128,6 +1141,7 @@ async function boot() {
   applyWatchModes(init.watchStatus);
   await refreshSettings();
   lastAutoReload = !settings.follow || settings.follow.autoReload !== false;
+  lastCommentStorage = (settings.comments && settings.comments.storage) || 'sidecar';
   mgr.workspace = init.workspace || null;
   sidebar.restore(init.side);
   // 打开文件夹得到的新窗口（还没有自己的侧栏设置）：先看文件面板
@@ -1220,6 +1234,8 @@ window.__postil = {
   composerState: () => composer.state(),
   compose: (how, kind) => compose(activeView(), how, null, kind),
   setCommentStatus: (s) => setStatus(s),
+  switchCommentStorage: (mode) => { const v = activeView(); return v && v.data ? v.cmts.switchStorage(mode) : null; },
+  openCommentHistory: () => { const v = activeView(); return v && v.data ? v.cmts.openHistory() : null; },
   setRail,
   commentUi: () => ({ ...cmtUi }),
   /** 交给 AI：文字剪贴板换成内存出口（测试用，null 恢复系统剪贴板） */

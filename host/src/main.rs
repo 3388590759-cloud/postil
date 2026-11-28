@@ -8,6 +8,7 @@ mod commands;
 mod comments;
 mod docs;
 mod export;
+mod inline;
 mod ipc;
 mod merge;
 mod model;
@@ -91,15 +92,18 @@ fn run_review(path: &str, format: cli::ReviewFormat) -> i32 {
         platform::print(&format!("{e}\n"), true);
         1
     };
+    let paths = paths::Paths::resolve();
+    let cfg = settings::load(&paths.settings_file());
+    let global_mode = settings::comment_storage(&cfg);
     match format {
         cli::ReviewFormat::Prompt => {
             // 先把审阅文件里 AI 已经处理的同步过来，提示词里只留还没处理的。
             // 同步不了就不输出：调用方据退出码停下，不会把处理过的再交办一次
-            if let Err(e) = review::sync(doc) {
+            if let Err(e) = review::sync_with(&paths, doc, global_mode) {
                 return fail(format!("同步审阅文件失败：{e}。为免交办已经处理过的批注，没有输出提示词"));
             }
-            let tpl = settings::prompt_template(&settings::load(&paths::Paths::resolve().settings_file()));
-            match review::prompt(doc, &none, &tpl) {
+            let tpl = settings::prompt_template(&cfg);
+            match review::prompt_with(&paths, doc, global_mode, &none, &tpl) {
                 Ok(p) if p.count == 0 => {
                     platform::print("没有待处理的批注。\n", true);
                     0
@@ -114,7 +118,7 @@ fn run_review(path: &str, format: cli::ReviewFormat) -> i32 {
                 Err(e) => fail(e),
             }
         }
-        cli::ReviewFormat::ReviewMd => match review::write(doc, &none, false) {
+        cli::ReviewFormat::ReviewMd => match review::write_with_paths(&paths, doc, global_mode, &none, false) {
             Ok(w) if w.status == "written" => {
                 platform::print(&format!("{}\n", w.path), false);
                 0
@@ -182,6 +186,13 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::comments_load,
             commands::comments_apply,
             commands::comments_copy,
+            commands::comments_switch_storage,
+            commands::comments_set_file_storage,
+            commands::comments_inline_draft,
+            commands::comments_parse_inline,
+            commands::comments_history_restore,
+            commands::comments_history_dismiss,
+            commands::comments_renamed_inline,
             commands::review_prompt,
             commands::review_write,
             commands::review_info,
@@ -214,7 +225,12 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
                 // 审阅文件变了：把 AI 的进度同步回批注（要加锁、读写文件，不占监视线程）
                 for doc in ch.reviews {
                     let h = h2.clone();
-                    tauri::async_runtime::spawn_blocking(move || commands::review_synced(&h, review::sync(std::path::Path::new(&doc))));
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let c = wm::core(&h);
+                        let paths = c.paths.clone();
+                        let mode = settings::comment_storage(&c.settings.lock().unwrap_or_else(|e| e.into_inner()));
+                        commands::review_synced(&h, review::sync_with(&paths, std::path::Path::new(&doc), mode));
+                    });
                 }
             }));
             // 文件夹树（F9-02）：展开着的文件夹有变化时通知所有窗口

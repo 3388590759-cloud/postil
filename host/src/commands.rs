@@ -304,6 +304,9 @@ pub async fn save_doc<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, r
         let config = crate::util::path_key(&req.path) == crate::util::path_key(&path_string(&c.paths.settings_file()));
         let _guard = config.then(|| c.settings_io.lock().unwrap_or_else(|e| e.into_inner()));
         let mut res = crate::docs::save_doc(&req)?;
+        if res.status == "saved" && !config {
+            crate::inline::sync_after_own_save(&c.paths, Path::new(&req.path), &req.text);
+        }
         if config && res.status == "saved" {
             match reload_settings_locked(&writer) {
                 Ok(r) => {
@@ -634,13 +637,44 @@ fn open_default_apps<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// 读取文档的批注（F4.3 旁路文件）。先把审阅文件里 AI 的进度同步过来（AI 改审阅文件时 Postil 没开、或者监视漏掉了）
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentsApplyRes {
+    #[serde(flatten)]
+    pub snapshot: crate::comments::Snapshot,
+    /// 原文模式下批注修改了文档原文时带回最新文档快照，避免前端重复重载
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc: Option<crate::docs::DocData>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineDraftRes {
+    pub text: String,
+    pub changed: bool,
+    pub comments: Vec<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deleted: Vec<Value>,
+}
+
+/// 读取文档的批注（支持 F4.3 旁路文件与原文 HTML 注释两种模式）。
+/// 先把审阅文件里 AI 的进度同步过来（AI 改审阅文件时 Postil 没开、或者监视漏掉了）
 #[tauri::command]
-pub async fn comments_load<R: Runtime>(app: AppHandle<R>, path: String) -> Result<crate::comments::Snapshot, String> {
+pub async fn comments_load<R: Runtime>(
+    app: AppHandle<R>,
+    path: String,
+    detect_removed: Option<bool>,
+) -> Result<crate::comments::Snapshot, String> {
+    let c = core(&app);
+    let paths = c.paths.clone();
+    let global_mode = crate::settings::comment_storage(&c.settings.lock().unwrap_or_else(|e| e.into_inner()));
+    let detect = detect_removed.unwrap_or(true);
     tauri::async_runtime::spawn_blocking(move || {
         let doc = Path::new(&path);
-        review_synced(&app, crate::review::sync(doc));
-        crate::comments::load(doc)
+        review_synced(&app, crate::review::sync_with(&paths, doc, global_mode));
+        crate::comments::load_with(&paths, doc, global_mode, detect)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -652,6 +686,9 @@ pub fn review_synced<R: Runtime>(app: &AppHandle<R>, r: Result<Option<crate::rev
         Ok(Some(s)) => {
             crate::log_info!("审阅文件 {}：解决 {} 条，处理说明 {} 条", s.review, s.resolved, s.replied);
             app.state::<Arc<Watch>>().resync();
+            if s.updated_doc {
+                wm::broadcast(app, wm::EV_DOCS_CHANGED, json!({ "paths": [s.path] }), None);
+            }
             wm::broadcast(app, wm::EV_COMMENTS, json!({ "paths": [s.path] }), None);
             wm::broadcast(app, wm::EV_REVIEW, &s, None);
         }
@@ -664,11 +701,16 @@ pub fn review_synced<R: Runtime>(app: &AppHandle<R>, r: Result<Option<crate::rev
 /// 先同步审阅文件：刚在外部勾上的条目可能还没等到监视器同步，提示词里只留真正待处理的；同步不了就不生成
 #[tauri::command]
 pub async fn review_prompt<R: Runtime>(app: AppHandle<R>, path: String, locs: HashMap<String, crate::review::Loc>) -> Result<crate::review::Prompt, String> {
-    let tpl = crate::settings::prompt_template(&core(&app).settings.lock().unwrap_or_else(|e| e.into_inner()));
+    let c = core(&app);
+    let paths = c.paths.clone();
+    let (tpl, global_mode) = {
+        let s = c.settings.lock().unwrap_or_else(|e| e.into_inner());
+        (crate::settings::prompt_template(&s), crate::settings::comment_storage(&s))
+    };
     let (synced, p) = tauri::async_runtime::spawn_blocking(move || {
         let doc = Path::new(&path);
-        let s = crate::review::sync(doc).map_err(|e| format!("同步审阅文件失败：{e}。为免交办已经处理过的批注，没有生成提示词"))?;
-        crate::review::prompt(doc, &locs, &tpl).map(|p| (s, p))
+        let s = crate::review::sync_with(&paths, doc, global_mode).map_err(|e| format!("同步审阅文件失败：{e}。为免交办已经处理过的批注，没有生成提示词"))?;
+        crate::review::prompt_with(&paths, doc, global_mode, &locs, &tpl).map(|p| (s, p))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -679,7 +721,10 @@ pub async fn review_prompt<R: Runtime>(app: AppHandle<R>, path: String, locs: Ha
 /// 生成审阅文件（F5.1 ②）；force：同名文件不是 Postil 生成的也覆盖
 #[tauri::command]
 pub async fn review_write<R: Runtime>(app: AppHandle<R>, path: String, locs: HashMap<String, crate::review::Loc>, force: Option<bool>) -> Result<crate::review::Written, String> {
-    let w = tauri::async_runtime::spawn_blocking(move || crate::review::write(Path::new(&path), &locs, force.unwrap_or(false)))
+    let c = core(&app);
+    let paths = c.paths.clone();
+    let global_mode = crate::settings::comment_storage(&c.settings.lock().unwrap_or_else(|e| e.into_inner()));
+    let w = tauri::async_runtime::spawn_blocking(move || crate::review::write_with_paths(&paths, Path::new(&path), global_mode, &locs, force.unwrap_or(false)))
         .await
         .map_err(|e| e.to_string())??;
     if w.status == "written" {
@@ -705,15 +750,145 @@ pub fn review_template(template: Option<String>) -> Value {
     json!({ "default": crate::review::DEFAULT_TEMPLATE, "max": max, "error": error })
 }
 
-/// 修改文档的批注：加锁、在磁盘上最新的版本上执行操作、原子替换。成功后通知其他窗口
+/// 修改文档的批注（旁路文件或原文 HTML 注释）：加锁、在磁盘上最新的版本上执行操作、原子替换。成功后通知其他窗口
 #[tauri::command]
-pub async fn comments_apply<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, path: String, ops: Vec<crate::comments::Op>) -> Result<crate::comments::Snapshot, String> {
+pub async fn comments_apply<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    path: String,
+    ops: Vec<crate::comments::Op>,
+    expect_hash: Option<String>,
+    confirm_inline: Option<bool>,
+) -> Result<CommentsApplyRes, String> {
+    let c = core(&app);
+    let paths = c.paths.clone();
+    let global_mode = crate::settings::comment_storage(&c.settings.lock().unwrap_or_else(|e| e.into_inner()));
     let p = path.clone();
-    let s = tauri::async_runtime::spawn_blocking(move || crate::comments::apply(Path::new(&p), &ops)).await.map_err(|e| e.to_string())??;
-    // 第一次写批注时新建了 .postil：开始监视它
-    app.state::<Arc<Watch>>().resync();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let doc = Path::new(&p);
+        if confirm_inline == Some(true) {
+            crate::inline::set_file_pref(&paths, doc, None, Some(true))?;
+        }
+        crate::comments::apply_with(&paths, doc, global_mode, &ops, expect_hash.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if res.snapshot.storage == crate::inline::StorageMode::Sidecar {
+        // 第一次写旁路批注时新建了 .postil：开始监视它
+        app.state::<Arc<Watch>>().resync();
+    }
+    if let Some(d) = &res.doc {
+        wm::broadcast(&app, wm::EV_DOC_SAVED, json!({ "path": path, "hash": d.hash }), Some(window.label()));
+    }
     wm::broadcast(&app, wm::EV_COMMENTS, json!({ "paths": [path] }), Some(window.label()));
-    Ok(s)
+    Ok(CommentsApplyRes { snapshot: res.snapshot, doc: res.doc })
+}
+
+/// 切换单个文档的批注存储模式（旁路文件 ⇄ 原文 HTML 注释），自动迁移已有批注（PRD F4.3）
+#[tauri::command]
+pub async fn comments_switch_storage<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    path: String,
+    mode: crate::inline::StorageMode,
+    locs: Option<HashMap<String, crate::review::Loc>>,
+) -> Result<crate::inline::SwitchResult, String> {
+    let paths = core(&app).paths.clone();
+    let p = path.clone();
+    let locs = locs.unwrap_or_default();
+    let res = tauri::async_runtime::spawn_blocking(move || crate::inline::switch_storage(&paths, Path::new(&p), mode, &locs))
+        .await
+        .map_err(|e| e.to_string())??;
+    app.state::<Arc<Watch>>().resync();
+    if let Some(d) = &res.doc {
+        wm::broadcast(&app, wm::EV_DOC_SAVED, json!({ "path": path, "hash": d.hash }), Some(window.label()));
+    }
+    wm::broadcast(&app, wm::EV_COMMENTS, json!({ "paths": [path] }), Some(window.label()));
+    Ok(res)
+}
+
+/// 为单个文档记录存储模式偏好或原文写入确认（不搬迁磁盘内容，用于尚未有批注时的单文件切换）
+#[tauri::command]
+pub async fn comments_set_file_storage<R: Runtime>(
+    app: AppHandle<R>,
+    path: String,
+    mode: Option<crate::inline::StorageMode>,
+    confirmed: Option<bool>,
+) -> Result<crate::inline::FilePref, String> {
+    let paths = core(&app).paths.clone();
+    let p = path.clone();
+    let pref = tauri::async_runtime::spawn_blocking(move || crate::inline::set_file_pref(&paths, Path::new(&p), mode, confirmed))
+        .await
+        .map_err(|e| e.to_string())??;
+    wm::broadcast(&app, wm::EV_COMMENTS, json!({ "paths": [path] }), None);
+    Ok(pref)
+}
+
+/// 原文模式草稿计算（文档在编辑器中有未保存修改时，把批注操作作用在内存草稿文本上，不碰磁盘）
+#[tauri::command]
+pub fn comments_inline_draft(text: String, ops: Vec<crate::comments::Op>) -> Result<InlineDraftRes, String> {
+    let r = crate::inline::apply_ops_to_text(&text, &ops)?;
+    Ok(InlineDraftRes { text: r.text, changed: r.changed, comments: r.comments, missing: r.missing, deleted: r.deleted })
+}
+
+/// 解析内存中编辑草稿的原文批注（源码/分屏实时编辑 HTML 注释时预览批注栏变化）
+#[tauri::command]
+pub fn comments_parse_inline(text: String) -> Vec<Value> {
+    crate::inline::parse(&text).into_iter().map(|p| Value::Object(p.comment)).collect()
+}
+
+/// 恢复一条被外部（AI）修改文件时删掉的原文批注（PRD F4.3）
+#[tauri::command]
+pub async fn comments_history_restore<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    path: String,
+    id: String,
+) -> Result<CommentsApplyRes, String> {
+    let c = core(&app);
+    let paths = c.paths.clone();
+    let global_mode = crate::settings::comment_storage(&c.settings.lock().unwrap_or_else(|e| e.into_inner()));
+    let p = path.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || crate::inline::restore_history_entry(&paths, Path::new(&p), &id, global_mode))
+        .await
+        .map_err(|e| e.to_string())??;
+    if let Some(d) = &res.doc {
+        wm::broadcast(&app, wm::EV_DOC_SAVED, json!({ "path": path, "hash": d.hash }), Some(window.label()));
+    }
+    wm::broadcast(&app, wm::EV_COMMENTS, json!({ "paths": [path] }), Some(window.label()));
+    Ok(CommentsApplyRes { snapshot: res.snapshot, doc: res.doc })
+}
+
+/// 清除单条或全部原文批注历史记录
+#[tauri::command]
+pub async fn comments_history_dismiss<R: Runtime>(
+    app: AppHandle<R>,
+    path: String,
+    id: Option<String>,
+) -> Result<Vec<crate::inline::HistoryEntry>, String> {
+    let paths = core(&app).paths.clone();
+    let p = path.clone();
+    let h = tauri::async_runtime::spawn_blocking(move || crate::inline::dismiss_history(&paths, Path::new(&p), id.as_deref()))
+        .await
+        .map_err(|e| e.to_string())??;
+    wm::broadcast(&app, wm::EV_COMMENTS, json!({ "paths": [path] }), None);
+    Ok(h)
+}
+
+/// 原文模式另存为后：新文件本身已包含 HTML 注释，为新路径登记原文模式确认并建立已知基线
+#[tauri::command]
+pub async fn comments_renamed_inline<R: Runtime>(app: AppHandle<R>, path: String) -> Result<(), String> {
+    let paths = core(&app).paths.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = Path::new(&path);
+        if crate::inline::can_use_inline(p) {
+            crate::inline::set_file_pref(&paths, p, Some(crate::inline::StorageMode::Inline), Some(true))?;
+            let _ = crate::inline::load_from_disk(&paths, p, crate::inline::StorageMode::Inline, false);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 另存为之后把批注复制到新文件（新文件已经有批注时不动）；返回复制的条数

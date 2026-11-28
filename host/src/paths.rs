@@ -57,6 +57,21 @@ impl Paths {
     pub fn welcome_dir(&self) -> PathBuf {
         self.data_dir.join("welcome")
     }
+
+    /// 单文件批注存储模式与原文写入确认记录（F4.3、§6.2）
+    pub fn comment_storage_file(&self) -> PathBuf {
+        self.data_dir.join("comment-storage.json")
+    }
+
+    /// 原文模式批注的本地历史记录目录（F4.3：AI 删掉注释时记入历史，可查看或恢复）
+    pub fn inline_history_dir(&self) -> PathBuf {
+        self.data_dir.join("inline-history")
+    }
+
+    /// 原文模式批注的本地文件锁目录（不污染文档目录，不创建 `.postil/`）
+    pub fn locks_dir(&self) -> PathBuf {
+        self.data_dir.join("locks")
+    }
 }
 
 fn default_dir() -> PathBuf {

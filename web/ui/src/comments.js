@@ -5,9 +5,9 @@
 // - 定位（anchor.js）在每次渲染之后做：文字批注用 CSS Custom Highlight 标出来（不改动文档 DOM），
 //   整块和图表元素加类名，修改建议在原文后面插一个没有文字的占位元素显示新文字
 import { invoke, log } from './ipc.js';
-import { toast, basename } from './util.js';
+import { el, toast, basename } from './util.js';
 import { settings } from './settings.js';
-import { choose } from './dialog.js';
+import { ask, choose } from './dialog.js';
 import { saveView } from './save.js';
 import {
   TextIndex, locate, anchorFromRange, anchorFromBlock, anchorFromCell, anchorFromDiagram, topBlock, blockLines, sourceSpan,
@@ -81,6 +81,15 @@ export class Comments {
     this.error = null;
     this.readonly = false;
     this.loaded = false;
+    /** 存储模式（F4.3）：sidecar 旁路文件 · inline 原文 HTML 注释 */
+    this.storage = 'sidecar';
+    this.storageExplicit = false;
+    this.inlineConfirmed = false;
+    this.canInline = false;
+    /** 被 AI/外部修改文件时移除的原文批注本地历史 */
+    this.history = [];
+    this.historySig = '[]';
+    this.draftSeq = 0;
     /** 定位结果：id → { a, b, range, exact, how } 或 { el, exact, how }；失去定位的没有 */
     this.loc = new Map();
     this.active = null;
@@ -115,15 +124,15 @@ export class Comments {
   }
 
   // ---------- 读写 ----------
-  /** 读取旁路批注（与 apply 串行排队，避免监视触发的旧快照覆盖刚落盘的修改） */
-  load() {
+  /** 读取批注（旁路文件或原文 HTML 注释；与 apply 串行排队，避免监视触发的旧快照覆盖刚落盘的修改） */
+  load({ detectRemoved = true } = {}) {
     const run = async () => {
       const path = this.path;
       if (!path || this.v.disposed) return;
       const my = ++this.reqSeq;
       let s;
       try {
-        s = await invoke('comments_load', { path });
+        s = await invoke('comments_load', { path, detectRemoved });
       } catch (e) {
         if (path !== this.path || this.v.disposed || my < this.accepted) return;
         this.accepted = my;
@@ -139,8 +148,35 @@ export class Comments {
       const was = this.error;
       this.error = null;
       this.readonly = !!s.readonly;
+      const wasLoaded = this.loaded;
       this.loaded = true;
-      if (s.hash === this.hash && !was) return;
+      const nextStorage = s.storage || 'sidecar';
+      const nextExplicit = !!s.storageExplicit;
+      const nextConfirmed = !!s.inlineConfirmed;
+      const nextCanInline = !!s.canInline;
+      const nextHistory = s.history || [];
+      const nextHistSig = JSON.stringify(nextHistory);
+      const metaChanged = this.storage !== nextStorage || this.storageExplicit !== nextExplicit
+        || this.inlineConfirmed !== nextConfirmed || this.canInline !== nextCanInline || this.historySig !== nextHistSig;
+      // 原文模式且当前编辑器有未保存修改时，只更新元数据与历史，不拿磁盘旧批注覆盖草稿里的实时解析结果
+      if (this.v.dirty && nextStorage === 'inline' && wasLoaded) {
+        this.storage = nextStorage;
+        this.storageExplicit = nextExplicit;
+        this.inlineConfirmed = nextConfirmed;
+        this.canInline = nextCanInline;
+        this.history = nextHistory;
+        this.historySig = nextHistSig;
+        if (metaChanged) this.afterChange();
+        return;
+      }
+      if (s.newlyRemoved && s.newlyRemoved.length) {
+        const n = s.newlyRemoved.length;
+        toast(`AI 修改文件时移除了 ${n} 条原文批注，已视为已处理并记入本地历史`, {
+          ms: 6000,
+          action: { label: '查看历史', run: () => this.openHistory() },
+        });
+      }
+      if (s.hash === this.hash && !was && !metaChanged) return;
       this.setSnapshot(s);
     };
     const p = this.busy.then(run, run);
@@ -151,21 +187,131 @@ export class Comments {
   setSnapshot(s) {
     this.hash = s.hash;
     this.list = s.comments || [];
+    if (s.storage) this.storage = s.storage;
+    if (s.storageExplicit !== undefined) this.storageExplicit = !!s.storageExplicit;
+    if (s.inlineConfirmed !== undefined) this.inlineConfirmed = !!s.inlineConfirmed;
+    if (s.canInline !== undefined) this.canInline = !!s.canInline;
+    this.history = s.history || [];
+    this.historySig = JSON.stringify(this.history);
     if (this.active && !this.byId(this.active)) this.active = null;
     this.relocate();
   }
 
+  /** 原文模式（或源码中手写 @postil）未保存编辑时：实时解析内存文本中的 HTML 注释，不碰磁盘和历史 */
+  async syncLiveDraft() {
+    const v = this.v;
+    if (!v.data || !v.dirty || v.disposed) return;
+    if (this.storage !== 'inline' && !/@postil/i.test(v.text())) return;
+    const seq = ++this.draftSeq;
+    const txt = v.text();
+    let parsed;
+    try {
+      parsed = await invoke('comments_parse_inline', { text: txt });
+    } catch {
+      return;
+    }
+    if (seq !== this.draftSeq || v.disposed || !v.dirty || v.text() !== txt) return;
+    if (this.storage !== 'inline' && parsed.length && this.canInline && !this.list.length) {
+      this.storage = 'inline';
+    }
+    if (this.storage !== 'inline') return;
+    if (JSON.stringify(parsed) === JSON.stringify(this.list)) return;
+    this.hash = null;
+    this.list = parsed;
+    if (this.active && !this.byId(this.active)) this.active = null;
+    this.relocate();
+  }
+
+  /** 原文模式首次写入确认（PRD §6.2：原文模式的批注写入要单独确认）；返回 'ok' | 'confirm' | 'sidecar' | 'cancel' */
+  async confirmInlineWrite() {
+    if (this.storage !== 'inline' || this.inlineConfirmed) return 'ok';
+    const r = await choose({
+      kind: 'inline-confirm',
+      title: '批注将直接写入 Markdown 原文',
+      message: `“${basename(this.path)}”当前使用原文模式。继续操作会以 <!-- @postil ... --> HTML 注释的形式修改这份 Markdown 文件。`,
+      detail: '原文件的编码、BOM、换行符及未改动行会逐字节保留；HTML 注释在 GitHub、Typora、阅读视图与导出中默认不可见。确认后这份文档不再重复询问；你也可以改用旁路存储（不改原文）。',
+      buttons: [
+        { id: 'confirm', label: '确认写入原文', primary: true },
+        { id: 'sidecar', label: '改为旁路存储' },
+        { id: 'cancel', label: '取消' },
+      ],
+      cancel: 'cancel',
+    });
+    if (r === 'cancel' || this.v.disposed) return 'cancel';
+    if (r === 'sidecar') {
+      try {
+        if (this.list.length && !this.v.dirty) {
+          const sw = await invoke('comments_switch_storage', { path: this.path, mode: 'sidecar', locs: {} });
+          if (sw.doc && !this.v.disposed) this.v.syncInlineDoc(sw.doc);
+          this.setSnapshot(sw.snapshot);
+        } else {
+          await invoke('comments_set_file_storage', { path: this.path, mode: 'sidecar', confirmed: false });
+          this.storage = 'sidecar';
+          this.storageExplicit = true;
+          this.inlineConfirmed = false;
+          this.afterChange();
+        }
+        toast('已改为旁路存储（保存在 .postil/，不改原文）', { ms: 2600 });
+      } catch (e) {
+        toast(`切换为旁路存储失败：${e}`, { error: true, ms: 5000 });
+        return 'cancel';
+      }
+      return 'sidecar';
+    }
+    return 'confirm';
+  }
+
   /** 执行一组操作（按顺序排队）；返回 Rust 的结果，失败时返回 null（已提示） */
-  apply(ops, { quiet = false } = {}) {
+  async apply(ops, { quiet = false } = {}) {
+    if (this.error) { toast('批注文件格式有误，为免覆盖它，暂时不能修改批注', { error: true, ms: 5000 }); return null; }
+    if (this.readonly) { toast('批注文件是更新版本的 Postil 写的，这个版本只能查看', { error: true, ms: 5000 }); return null; }
+    let needConfirm = false;
+    if (this.storage === 'inline' && !this.inlineConfirmed) {
+      const c = await this.confirmInlineWrite();
+      if (c === 'cancel') return null;
+      if (c === 'confirm') needConfirm = true;
+    }
     const run = async () => {
       if (this.error) { toast('批注文件格式有误，为免覆盖它，暂时不能修改批注', { error: true, ms: 5000 }); return null; }
       if (this.readonly) { toast('批注文件是更新版本的 Postil 写的，这个版本只能查看', { error: true, ms: 5000 }); return null; }
       const path = this.path;
       const my = ++this.reqSeq;
+      // 原文模式且编辑器有未保存修改：把批注改动作用在内存草稿上，随 Ctrl+S 一起落盘，避免冲突和强制保存
+      if (this.storage === 'inline' && this.v.dirty) {
+        try {
+          if (needConfirm) {
+            await invoke('comments_set_file_storage', { path, mode: null, confirmed: true });
+            this.inlineConfirmed = true;
+          }
+          const ed = await this.v.ensureEditor();
+          if (!ed || this.v.disposed) return null;
+          const r = await invoke('comments_inline_draft', { text: ed.text(), ops });
+          if (path === this.path && !this.v.disposed) {
+            this.accepted = my;
+            if (r.changed) ed.replaceText(r.text, { history: true });
+            this.hash = null;
+            this.list = r.comments || [];
+            if (this.active && !this.byId(this.active)) this.active = null;
+            this.relocate();
+          }
+          if (r.missing && r.missing.length && !quiet) toast('这条批注已经被删除了（可能是别人或 AI 删的）');
+          return r;
+        } catch (e) {
+          log('error', `修改原文批注草稿失败：${e}`);
+          toast(`批注没有修改：${e}`, { error: true, ms: 6000 });
+          return null;
+        }
+      }
       try {
-        const s = await invoke('comments_apply', { path, ops });
+        const s = await invoke('comments_apply', {
+          path,
+          ops,
+          expectHash: this.storage === 'inline' ? this.v.baseHash : null,
+          confirmInline: needConfirm ? true : null,
+        });
         if (path === this.path && !this.v.disposed && my > this.accepted) {
           this.accepted = my;
+          if (s.doc) this.v.syncInlineDoc(s.doc);
           this.setSnapshot(s);
         }
         if (s.missing && s.missing.length && !quiet) toast('这条批注已经被删除了（可能是别人或 AI 删的）');
@@ -173,7 +319,7 @@ export class Comments {
       } catch (e) {
         log('error', `修改批注失败：${e}`);
         toast(`批注没有保存：${e}`, { error: true, ms: 6000 });
-        this.load();
+        this.load({ detectRemoved: true });
         return null;
       }
     };
@@ -197,7 +343,7 @@ export class Comments {
   rendered() {
     this.idx = null;
     // 没有批注的文档什么都不做（不量宽度，不强制排版，输入后的预览刷新不受影响）
-    if (!this.list.length && !this.rail.drafting()) { if (this.rail.on) this.rail.update(); return; }
+    if (!this.list.length && !this.history.length && !this.rail.drafting()) { if (this.rail.on) this.rail.update(); return; }
     cancelAnimationFrame(this.relocRaf);
     this.relocRaf = requestAnimationFrame(() => { this.relocRaf = 0; this.relocate(); });
   }
@@ -213,10 +359,11 @@ export class Comments {
     this.loc.clear();
     if (v.data && !v.gated && !v.error && this.list.some((c) => c.scope !== 'document')) {
       const idx = this.index();
+      const inline = this.storage === 'inline';
       for (const c of this.list) {
         if (c.scope === 'document') continue;
         let r = null;
-        try { r = locate(idx, c); } catch (e) { log('error', `定位批注 ${c.id} 失败：${e}`); }
+        try { r = locate(idx, c, { inline }); } catch (e) { log('error', `定位批注 ${c.id} 失败：${e}`); }
         if (!r) continue;
         if (r.a != null) r.range = idx.range(r.a, r.b);
         if (c.scope === 'element' && r.el) r.target = this.rail.elementTarget(c, r);
@@ -434,7 +581,7 @@ export class Comments {
   }
 
   // ---------- 修改建议（F4-04） ----------
-  /** 应用修改建议：先提交旁路解决，再改源码（进入未保存状态，可以撤销） */
+  /** 应用修改建议：旁路模式先提交旁路解决再改源码；原文模式在同一编辑器草稿里替换文字并标记已解决（进入未保存状态，不自动落盘，可撤销） */
   async applySuggestion(id) {
     const c = this.byId(id);
     const v = this.v;
@@ -457,6 +604,71 @@ export class Comments {
     const old = ed.text().slice(span.from, span.to);
     const ver0 = ed.version;
     const at = nowIso();
+    // 原文模式：在编辑器草稿中合并“正文替换 + 注释标记 resolved”，单步可撤销、不自动落盘、放弃修改不留残留
+    if (this.storage === 'inline') {
+      let needConfirm = false;
+      if (!this.inlineConfirmed) {
+        const cf = await this.confirmInlineWrite();
+        if (cf === 'cancel') return false;
+        if (cf === 'confirm') needConfirm = true;
+      }
+      if (this.storage === 'inline') {
+        const src0 = ed.text();
+        if (v.disposed || v.editor !== ed || ed.version !== ver0 || src0.slice(span.from, span.to) !== old) {
+          toast('正文在应用期间发生了变化，请重试', { error: true, ms: 4000 });
+          return false;
+        }
+        const src1 = src0.slice(0, span.from) + insert + src0.slice(span.to);
+        let draft;
+        try {
+          if (needConfirm) {
+            await invoke('comments_set_file_storage', { path: this.path, mode: null, confirmed: true });
+            this.inlineConfirmed = true;
+          }
+          draft = await invoke('comments_inline_draft', {
+            text: src1,
+            ops: [{ op: 'patch', id, set: { status: 'resolved', resolution: { by: human(), at, note: '已应用修改建议' } }, at }],
+          });
+        } catch (err) {
+          toast(`应用修改建议失败：${err}`, { error: true, ms: 5000 });
+          return false;
+        }
+        if (v.disposed || v.editor !== ed || ed.version !== ver0) {
+          toast('正文在应用期间发生了变化，请重试', { error: true, ms: 4000 });
+          return false;
+        }
+        ed.replaceText(draft.text, { history: true });
+        const verAfter = ed.version;
+        const shift = draft.text.length - src1.length;
+        const mark = ed.trackRange(Math.max(0, span.from + shift), Math.max(0, span.from + shift + insert.length));
+        this.hash = null;
+        this.list = draft.comments || [];
+        if (this.active === id && ui.status === 'open') this.active = null;
+        this.relocate();
+        this.pushUndo('应用修改建议', async () => {
+          if (v.editor === ed && ed.version === verAfter && ed.canUndo()) {
+            ed.undo();
+            mark.release();
+            if (v.dirty) await this.syncLiveDraft();
+            else await this.load({ detectRemoved: true });
+            return true;
+          }
+          const cur = this.byId(id);
+          if (cur && cur.status === 'resolved') {
+            if (!(await this.reopen(id))) return false;
+          }
+          if (v.editor === ed && !mark.touched && mark.to - mark.from === insert.length && ed.text().slice(mark.from, mark.to) === insert) {
+            ed.applyChange(mark.from, mark.to, old);
+            mark.release();
+            return true;
+          }
+          mark.release();
+          toast('原文在应用之后又改过，文字没有恢复', { ms: 4000 });
+          return 'quiet';
+        }, '已应用修改建议（文档未保存）', () => mark.release());
+        return true;
+      }
+    }
     const ok = await this.resolve(id, '已应用修改建议', { undo: false, at });
     if (!ok) return false;
     if (v.disposed || v.editor !== ed || ed.version !== ver0 || ed.text().slice(span.from, span.to) !== old || !ed.applyChange(span.from, span.to, insert)) {
@@ -484,6 +696,215 @@ export class Comments {
       return 'quiet';
     }, '已应用修改建议（文档未保存）', () => mark.release());
     return true;
+  }
+
+  // ---------- 存储模式切换与原文批注历史（PRD F4.3） ----------
+  /** 切换单个文档的批注存储模式（sidecar ⇄ inline），自动迁移已有批注 */
+  async switchStorage(target) {
+    const v = this.v;
+    if (!v.data || v.disposed) return false;
+    if (target === 'inline' && !this.canInline) {
+      toast('只有可编辑的 Markdown 文件支持原文模式（HTML 注释）', { error: true, ms: 4000 });
+      return false;
+    }
+    if (this.error) { toast(`批注无法读取：${this.error}`, { error: true, ms: 5000 }); return false; }
+    if (this.readonly) { toast('批注文件是更新版本的 Postil 写的，不能切换存储模式', { error: true, ms: 5000 }); return false; }
+    if (this.storage === target && this.storageExplicit) {
+      toast(target === 'inline' ? '当前文档已使用原文模式（HTML 注释）' : '当前文档已使用旁路文件模式（.postil）', { ms: 1800 });
+      return true;
+    }
+    if (v.dirty) {
+      const r = await choose({
+        kind: 'storage-save',
+        title: '切换存储模式前需要先保存文档',
+        message: `“${basename(this.path)}”有未保存的修改。保存后再切换批注存储模式，才能保证迁移位置准确。`,
+        buttons: [{ id: 'save', label: '保存并切换', primary: true }, { id: 'cancel', label: '取消' }],
+        cancel: 'cancel',
+      });
+      if (r !== 'save' || v.disposed) return false;
+      if (!(await saveView(v)) || v.dirty) return false;
+    }
+    const name = basename(this.path);
+    const n = this.list.length;
+    if (target === 'inline') {
+      const r = await choose({
+        kind: 'storage-switch',
+        title: '切换为原文模式（HTML 注释）？',
+        message: n > 0
+          ? `将把“${name}”的 ${n} 条旁路批注迁移为 <!-- @postil ... --> HTML 注释写入 Markdown 原文，随后删除原旁路文件。`
+          : `“${name}”之后的批注将以 <!-- @postil ... --> HTML 注释直接写入 Markdown 原文，不在同目录创建 .postil 文件夹。`,
+        detail: '原文件的编码、BOM、换行符及未改动行会逐字节保留；HTML 注释在 GitHub、Typora、阅读视图与导出中默认不可见。',
+        buttons: [{ id: 'go', label: n > 0 ? '迁移并切换' : '确认切换', primary: true }, { id: 'cancel', label: '取消' }],
+        cancel: 'cancel',
+      });
+      if (r !== 'go' || v.disposed) return false;
+    } else if (this.storage === 'inline' || n > 0) {
+      const r = await choose({
+        kind: 'storage-switch',
+        title: '切换为旁路文件模式（.postil）？',
+        message: n > 0
+          ? `将把“${name}”中的 ${n} 条原文批注注释迁移到 .postil 旁路文件，并从 Markdown 原文中移除这些 HTML 注释。`
+          : `“${name}”之后的批注将保存在同目录的 .postil 旁路文件中，不再改动 Markdown 原文。`,
+        detail: '原文件的编码、BOM、换行符及未改动行会逐字节保留。',
+        buttons: [{ id: 'go', label: n > 0 ? '迁移并切换' : '确认切换', primary: true }, { id: 'cancel', label: '取消' }],
+        cancel: 'cancel',
+      });
+      if (r !== 'go' || v.disposed) return false;
+    }
+    const locs = target === 'inline' ? this.aiLocs() : {};
+    const run = async () => {
+      const path = this.path;
+      const my = ++this.reqSeq;
+      try {
+        const res = await invoke('comments_switch_storage', { path, mode: target, locs });
+        if (path === this.path && !v.disposed) {
+          this.accepted = my;
+          if (res.doc) v.syncInlineDoc(res.doc);
+          this.clearHistory();
+          this.setSnapshot(res.snapshot);
+        }
+        const modeLabel = target === 'inline' ? '原文模式（HTML 注释）' : '旁路文件模式（.postil）';
+        toast(res.migrated ? `已切换为${modeLabel}，迁移了 ${res.migrated} 条批注` : `已切换为${modeLabel}`, { ms: 2800 });
+        return true;
+      } catch (e) {
+        log('error', `切换批注存储模式失败：${e}`);
+        toast(`切换存储模式失败：${e}`, { error: true, ms: 6000 });
+        this.load({ detectRemoved: true });
+        return false;
+      }
+    };
+    const p = this.busy.then(run, run);
+    this.busy = p.catch(() => {});
+    return p;
+  }
+
+  /** 从本地历史恢复一条被 AI/外部删掉的原文批注 */
+  async restoreHistory(id) {
+    const v = this.v;
+    if (!v.data || v.disposed) return false;
+    const entry = this.history.find((h) => h.id === id);
+    if (!entry) return false;
+    if (this.storage === 'inline' && v.dirty) {
+      const c = { ...entry.comment, updatedAt: nowIso() };
+      const s = await this.apply([{ op: 'upsert', comment: c }]);
+      if (!s) return false;
+      await this.dismissHistory(id, { quiet: true });
+      this.activate(c.id, { scroll: true });
+      toast('已恢复批注到当前草稿（文档未保存）', { ms: 2400 });
+      return true;
+    }
+    const run = async () => {
+      const path = this.path;
+      const my = ++this.reqSeq;
+      try {
+        const res = await invoke('comments_history_restore', { path, id });
+        if (path === this.path && !v.disposed) {
+          this.accepted = my;
+          if (res.doc) v.syncInlineDoc(res.doc);
+          this.setSnapshot(res);
+          this.activate(id, { scroll: true });
+        }
+        toast('已将批注恢复到文档', { ms: 2200 });
+        return true;
+      } catch (e) {
+        log('error', `恢复历史批注失败：${e}`);
+        toast(`恢复失败：${e}`, { error: true, ms: 5000 });
+        return false;
+      }
+    };
+    const p = this.busy.then(run, run);
+    this.busy = p.catch(() => {});
+    return p;
+  }
+
+  /** 清除单条（传 id）或全部（不传 id）原文批注历史记录 */
+  async dismissHistory(id = null, { quiet = false } = {}) {
+    const path = this.path;
+    if (!path || this.v.disposed) return false;
+    try {
+      const h = await invoke('comments_history_dismiss', { path, id: id || null });
+      if (path === this.path && !this.v.disposed) {
+        this.history = h || [];
+        this.historySig = JSON.stringify(this.history);
+        this.afterChange();
+      }
+      if (!quiet) toast(id ? '已清除这条历史记录' : '已清空原文批注历史', { ms: 1600 });
+      return true;
+    } catch (e) {
+      toast(`清除历史失败：${e}`, { error: true, ms: 4000 });
+      return false;
+    }
+  }
+
+  /** 打开“已处理的原文批注历史”对话框（查看并支持单条恢复或清除） */
+  async openHistory() {
+    if (!this.history.length) {
+      toast('当前文档没有已移除的原文批注历史');
+      return;
+    }
+    const wrap = el('div', 'ih-wrap');
+    const lead = el('p', 'ih-lead', {
+      text: '以下原文批注在 AI 或外部工具修改文档时被删掉，Postil 已将其视为“已处理”并保存在本机历史里，可随时查看或恢复到文档。',
+    });
+    const listEl = el('div', 'ih-list');
+    const renderItems = () => {
+      listEl.replaceChildren();
+      if (!this.history.length) {
+        listEl.append(el('div', 'ih-empty', { text: '历史记录已清空。' }));
+        return;
+      }
+      for (const h of this.history) {
+        const c = h.comment || {};
+        const first = c.thread && c.thread[0];
+        const item = el('div', 'ih-item', { 'data-id': h.id });
+        const head = el('div', 'ih-head');
+        const kindLabel = KINDS[c.kind] || '评论';
+        head.append(el('span', `ih-kind k-${c.kind || 'comment'}`, { text: kindLabel }));
+        if (c.priority && PRIORITIES[c.priority]) head.append(el('span', `ih-prio p-${c.priority}`, { text: PRIORITIES[c.priority] }));
+        if (first && first.author && first.author.name) head.append(el('span', 'ih-author', { text: first.author.name }));
+        head.append(el('span', 'ih-time', { text: `移除于 ${fmtHistTime(h.removedAt)}` }));
+        item.append(head);
+        if (c.anchor && c.anchor.quote) item.append(el('div', 'ih-quote', { text: c.anchor.quote }));
+        if (first && first.body) item.append(el('div', 'ih-body', { text: first.body }));
+        if (c.thread && c.thread.length > 1) {
+          const replies = el('div', 'ih-replies');
+          for (const m of c.thread.slice(1)) {
+            const who = (m.author && m.author.name) || '外部';
+            replies.append(el('div', 'ih-reply', { text: `${who}：${m.body || ''}` }));
+          }
+          item.append(replies);
+        }
+        const acts = el('div', 'ih-acts');
+        const btnRestore = el('button', 'cmt-btn primary', { type: 'button', 'data-hist-act': 'restore', 'data-id': h.id, text: '恢复到文档' });
+        const btnDismiss = el('button', 'cmt-btn', { type: 'button', 'data-hist-act': 'dismiss', 'data-id': h.id, text: '清除' });
+        acts.append(btnRestore, btnDismiss);
+        item.append(acts);
+        listEl.append(item);
+      }
+    };
+    renderItems();
+    listEl.addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-hist-act]');
+      if (!btn || btn.disabled) return;
+      const hid = btn.dataset.id;
+      btn.disabled = true;
+      if (btn.dataset.histAct === 'restore') await this.restoreHistory(hid);
+      else if (btn.dataset.histAct === 'dismiss') await this.dismissHistory(hid);
+      renderItems();
+    });
+    wrap.append(lead, listEl);
+    const r = await ask({
+      kind: 'inline-history',
+      title: `已处理的原文批注历史（${basename(this.path)}）`,
+      wide: true,
+      body: wrap,
+      buttons: [
+        { id: 'clear', label: '清空全部', danger: true },
+        { id: 'ok', label: '关闭', primary: true },
+      ],
+      cancel: 'ok',
+    });
+    if (r.id === 'clear' && this.history.length) await this.dismissHistory(null);
   }
 
   // ---------- 交给 AI（F5.1 ① 复制为提示词、② 审阅文件） ----------
@@ -742,10 +1163,20 @@ export class Comments {
     return best;
   }
 
-  /** 另存为之后：批注复制到新文件（新文件已经有批注时不动），原文件上未落盘的已应用建议恢复待处理，之后跟着新文件 */
+  /** 另存为之后：旁路模式复制批注到新文件；原文模式批注已随正文保存，登记新路径为原文模式 */
   async renamed(from, mergedReopens = []) {
     const applied = new Map(this.applied);
     this.clearApplied();
+    if (this.storage === 'inline') {
+      await invoke('comments_renamed_inline', { path: this.path }).catch((e) => log('error', `登记原文批注路径失败：${e}`));
+      this.hash = null;
+      this.list = [];
+      this.history = [];
+      this.historySig = '[]';
+      this.undoStack.splice(0).forEach((e) => e.dispose && e.dispose());
+      await this.load({ detectRemoved: false });
+      return;
+    }
     if (from && this.list.length) {
       try {
         const n = await invoke('comments_copy', { from, to: this.path });
@@ -788,7 +1219,12 @@ export class Comments {
         located: !!r, exact: r ? r.exact : null, how: r ? r.how : null, text: r && r.range ? r.range.toString() : null,
       };
     });
-    return { path: this.path, hash: this.hash, error: this.error, readonly: this.readonly, active: this.active, comments: out, counts: this.counts(), rail: this.rail.state() };
+    return {
+      path: this.path, hash: this.hash, error: this.error, readonly: this.readonly, active: this.active,
+      storage: this.storage, storageExplicit: this.storageExplicit, inlineConfirmed: this.inlineConfirmed,
+      canInline: this.canInline, history: this.history,
+      comments: out, counts: this.counts(), rail: this.rail.state(),
+    };
   }
 
   hidden() { this.rail.hidden(); }
@@ -799,4 +1235,10 @@ export class Comments {
     this.undoStack.splice(0).forEach((e) => e.dispose && e.dispose());
     this.rail.dispose();
   }
+}
+
+function fmtHistTime(iso) {
+  if (!iso) return '';
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}:\d{2})/.exec(String(iso));
+  return m ? `${m[1]}-${m[2]}-${m[3]} ${m[4]}` : String(iso);
 }

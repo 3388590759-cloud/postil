@@ -5,7 +5,7 @@ import { showMenu } from './menu.js';
 import { ui, KINDS, PRIORITIES } from './comments.js';
 import { setStatus } from './rail.js';
 import { cardEl, bindCards } from './cards.js';
-import { aiBar, onAiBar, reviewMenu, templateDialog } from './handoff.js';
+import { aiBar, onAiBar, reviewMenu, templateDialog, storageMenu } from './handoff.js';
 
 const STATUS = { open: '待处理', resolved: '已解决', all: '全部状态' };
 
@@ -32,8 +32,14 @@ export class CommentList {
     this.ai = aiBar();
     this.ai.classList.add('cl-ai');
     this.ai.addEventListener('click', (e) => onAiBar(e, this.cm()));
+    // 原文模式：AI 修改文件时删掉的批注历史入口（F4.3）
+    this.histBar = el('div', 'cmt-history-bar cl-hist');
+    this.histBar.hidden = true;
+    this.histBar.addEventListener('click', (e) => {
+      if (e.target.closest('[data-act="history"]')) { const c = this.cm(); if (c) c.openHistory(); }
+    });
     this.list = el('div', 'cl-list', { role: 'list', 'aria-label': '批注列表' });
-    this.box.append(this.bar, this.ai, this.list);
+    this.box.append(this.bar, this.ai, this.histBar, this.list);
     this.bar.addEventListener('click', (e) => this.onBar(e));
     bindCards(this.list, () => { const v = this.getView(); return v ? v.cmts : null; });
     this.list.addEventListener('click', (e) => {
@@ -56,6 +62,14 @@ export class CommentList {
     const cm = this.cm();
     this.renderBar(cm);
     this.ai.hidden = !cm || !!cm.error || !cm.counts().open;
+    const hn = cm && !cm.error ? cm.history.length : 0;
+    this.histBar.hidden = !hn;
+    if (hn) {
+      this.histBar.replaceChildren(
+        el('span', 'cmt-hist-text', { text: `AI 已移除 ${hn} 条批注` }),
+        el('button', 'cmt-hist-btn', { type: 'button', 'data-act': 'history', text: '查看历史' }),
+      );
+    }
     if (!cm) { this.list.replaceChildren(el('div', 'toc-empty', { text: '打开文档后，这里显示它的批注' })); return; }
     if (cm.error) {
       this.list.replaceChildren(el('div', 'cl-error', { text: `批注文件无法读取：${cm.error}` }));
@@ -112,13 +126,22 @@ export class CommentList {
     if (f.priority !== 'all') parts.push(f.priority === 'none' ? '未设优先级' : PRIORITIES[f.priority]);
     if (f.author !== 'all') parts.push(f.author);
     const filtered = ui.status !== 'open' || f.kind !== 'all' || f.priority !== 'all' || f.author !== 'all';
-    this.bar.replaceChildren(
+    const partsEl = [
       el('button', 'cl-btn' + (filtered ? ' on' : ''), { type: 'button', 'data-act': 'filter', text: parts.join(' · ') + ' ▾', title: '筛选' }),
       el('button', 'cl-btn', { type: 'button', 'data-act': 'sort', text: f.sort === 'pos' ? '按位置' : '按时间', title: '排序：按位置 / 按时间' }),
+    ];
+    if (cm && cm.storage === 'inline') {
+      partsEl.push(el('button', 'cmt-storage-chip', {
+        type: 'button', 'data-act': 'storage', text: '原文',
+        title: '当前文档使用原文模式（HTML 注释）：点击切换存储模式',
+      }));
+    }
+    partsEl.push(
       el('span', 'side-fill'),
       el('button', 'cl-btn', { type: 'button', 'data-act': 'doc-add', text: '＋ 全文意见', title: '添加针对全文的意见', disabled: cm ? null : '' }),
       el('button', 'cl-btn icon', { type: 'button', 'data-act': 'more', text: '⋯', title: '更多', disabled: cm ? null : '' }),
     );
+    this.bar.replaceChildren(...partsEl);
   }
 
   onBar(e) {
@@ -149,18 +172,25 @@ export class CommentList {
         return;
       }
       case 'sort': set('sort', f.sort === 'pos' ? 'time' : 'pos'); return;
+      case 'storage': if (cm) storageMenu(cm, at); return;
       case 'doc-add': { const v = this.getView(); if (v) this.compose(v, { document: true }, r); return; }
       case 'more': {
         if (!cm) return;
         const n = cm.counts();
-        showMenu([
+        const items = [
           { label: `全部解决（${n.open}）`, disabled: !n.open, action: () => cm.resolveAll() },
           { label: `删除所有已解决的批注（${n.resolved}）`, disabled: !n.resolved, action: () => cm.deleteResolved() },
           { sep: true },
           { label: '复制为提示词', kbd: 'Ctrl+Shift+C', disabled: !n.open, action: () => cm.copyPrompt() },
           { label: '审阅文件…', action: () => reviewMenu(cm, at) },
           { label: '提示词模板…', action: () => templateDialog() },
-        ], at);
+          { sep: true },
+          { label: '存储模式…', note: cm.storage === 'inline' ? '原文注释' : '旁路文件', action: () => storageMenu(cm, at) },
+        ];
+        if (cm.history.length) {
+          items.push({ label: `已处理的原文批注历史（${cm.history.length}）…`, action: () => cm.openHistory() });
+        }
+        showMenu(items, at);
         return;
       }
       default:

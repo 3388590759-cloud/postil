@@ -63,6 +63,76 @@ export async function reviewMenu(cm, at) {
   ], pos);
 }
 
+/** 切换全局默认批注存储模式（settings.comments.storage） */
+export async function setGlobalStorage(mode) {
+  try {
+    await setSettings({ comments: { storage: mode } });
+    toast(
+      mode === 'inline'
+        ? '全局默认已改为原文模式（HTML 注释）；新文档首次写入前仍会请你确认'
+        : '全局默认已改为旁路文件（.postil）',
+      { ms: 3200 },
+    );
+  } catch (e) {
+    toast(String(e), { error: true });
+  }
+}
+
+/**
+ * 批注存储模式菜单（PRD F4.3）：
+ * - 单文件切换（自动迁移已有批注）
+ * - 查看被 AI 修改文件时移除的原文批注历史
+ * - 全局默认存储模式设置
+ */
+export function storageMenu(cm, at, opts) {
+  const globalMode = (settings.comments && settings.comments.storage) || 'sidecar';
+  const pos = at && at.bottom != null ? { x: at.left, y: at.bottom + 4 } : at || { x: innerWidth / 2, y: innerHeight / 3 };
+  const items = [];
+  if (cm && cm.v && cm.v.data) {
+    const cur = cm.storage || 'sidecar';
+    const can = !!cm.canInline;
+    items.push(
+      { title: `当前文档（${basename(cm.path)}）` },
+      {
+        label: '旁路文件（.postil）',
+        note: cur === 'sidecar' && !cm.storageExplicit ? '默认' : '',
+        checked: cur === 'sidecar',
+        action: () => cm.switchStorage('sidecar'),
+      },
+      {
+        label: '原文模式（HTML 注释）',
+        note: can ? (cur === 'inline' && !cm.storageExplicit ? '自动/默认' : '') : '仅可写 Markdown',
+        disabled: !can,
+        checked: cur === 'inline',
+        action: () => cm.switchStorage('inline'),
+      },
+    );
+    if (cm.history.length || cur === 'inline') {
+      items.push({
+        label: `已处理的原文批注历史…${cm.history.length ? `（${cm.history.length}）` : ''}`,
+        disabled: !cm.history.length,
+        action: () => cm.openHistory(),
+      });
+    }
+    items.push({ sep: true });
+  }
+  items.push(
+    { title: '全局默认（无批注的新文档）' },
+    {
+      label: '默认：旁路文件（.postil）',
+      checked: globalMode === 'sidecar',
+      action: () => setGlobalStorage('sidecar'),
+    },
+    {
+      label: '默认：原文模式（HTML 注释）',
+      note: '不建 .postil',
+      checked: globalMode === 'inline',
+      action: () => setGlobalStorage('inline'),
+    },
+  );
+  showMenu(items, pos, opts);
+}
+
 const TEMPLATE_HELP = [
   '文档：{file} 文件路径 · {name} 文件名 · {dir} 所在文件夹 · {count} 批注条数 · {mcp} 能用 Postil MCP（0.6 起）',
   '分组：{each must}…{/each} 必改 · suggestions 修改建议 · questions 提问 · others 其他意见 · overall 全文意见 · all 全部',

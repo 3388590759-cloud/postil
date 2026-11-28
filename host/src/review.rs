@@ -161,6 +161,8 @@ fn target_of(c: &Map<String, Value>) -> Option<String> {
 /// 没有页面给的位置时：按锚点在源码里找（text 已经把 CRLF 换成 LF）。原文找得到就用找到的行（离原行号最近的一处），
 /// 标题按找到的行重新取；找不到就标明 lost，行号和标题用批注时记下的
 fn fallback(text: &str, c: &Map<String, Value>) -> Loc {
+    let masked = crate::inline::mask_postil_comments(text);
+    let search = masked.as_str();
     let an = c.get("anchor").and_then(Value::as_object);
     let num = |k: &str| an.and_then(|a| a.get(k)).and_then(Value::as_u64).map(|x| x as u32);
     let mut loc = Loc { line: num("line"), end_line: num("endLine"), ..Default::default() };
@@ -168,10 +170,10 @@ fn fallback(text: &str, c: &Map<String, Value>) -> Loc {
     let elem = an.and_then(|a| a.get("element")).and_then(Value::as_object);
     if s_of(c, "scope") == "range" {
         if let Some(q) = quote {
-            let hit = find_near(text, &q, loc.line).or_else(|| {
+            let hit = find_near(search, &q, loc.line).or_else(|| {
                 // 阅读视图里的文字和源码不完全一样（去掉了标记、段落之间少了空行）：用第一行找
                 let first = q.lines().map(str::trim).find(|l| l.chars().count() >= 4)?;
-                let (a, _) = find_near(text, first, loc.line)?;
+                let (a, _) = find_near(search, first, loc.line)?;
                 let span = loc.end_line.zip(loc.line).map(|(e, s)| e.saturating_sub(s)).unwrap_or(0);
                 Some((a, a + span))
             });
@@ -180,7 +182,7 @@ fn fallback(text: &str, c: &Map<String, Value>) -> Loc {
                     loc.line = Some(a);
                     loc.end_line = Some(b);
                     // 标题按现在的位置重新取；上面没有标题就是空的，不沿用批注时的
-                    loc.heading = Some(heading_at(text, a).unwrap_or_default());
+                    loc.heading = Some(heading_at(search, a).unwrap_or_default());
                 }
                 // 磁盘上的文本里找不到：标明行号和标题是批注时的
                 None => loc.lost = true,
@@ -222,7 +224,7 @@ fn find_near(text: &str, needle: &str, near: Option<u32>) -> Option<(u32, u32)> 
 }
 
 /// 源码第 line 行（从 1 开始）所属的标题：这一行及以上最近的 `#` 标题（跳过代码块里的）
-fn heading_at(text: &str, line: u32) -> Option<String> {
+pub(crate) fn heading_at(text: &str, line: u32) -> Option<String> {
     let mut fence: Option<&str> = None;
     let mut last = None;
     for l in text.lines().take(line as usize) {
@@ -885,9 +887,15 @@ pub struct Prompt {
     pub template_error: Option<String>,
 }
 
-/// 复制为提示词（F5.1 ①）：待处理的批注按优先级整理成一份修改意见清单
-pub fn prompt(doc: &Path, locs: &HashMap<String, Loc>, template: &str) -> Result<Prompt, String> {
-    let snap = comments::load(doc)?;
+/// 复制为提示词（F5.1 ①）：待处理的批注按优先级整理成一份修改意见清单（支持旁路与原文两种存储模式）
+pub fn prompt_with(
+    paths: &crate::paths::Paths,
+    doc: &Path,
+    global_default: crate::inline::StorageMode,
+    locs: &HashMap<String, Loc>,
+    template: &str,
+) -> Result<Prompt, String> {
+    let snap = comments::load_with(paths, doc, global_default, false)?;
     let g = group(build(doc, &snap.comments, locs));
     let count = g.len();
     if count == 0 {
@@ -902,6 +910,12 @@ pub fn prompt(doc: &Path, locs: &HashMap<String, Loc>, template: &str) -> Result
         }
     };
     Ok(Prompt { text: tpl.render(top_scope(doc, &g)), count, template_error })
+}
+
+#[cfg(test)]
+pub fn prompt(doc: &Path, locs: &HashMap<String, Loc>, template: &str) -> Result<Prompt, String> {
+    let paths = crate::paths::Paths::resolve();
+    prompt_with(&paths, doc, crate::inline::StorageMode::Sidecar, locs, template)
 }
 
 // ---------------------------------------------------------------------------
@@ -1227,9 +1241,15 @@ fn from_human(c: &Map<String, Value>, note: &str) -> bool {
 }
 
 /// 审阅文件 → 要对批注做的操作：勾上的标为已解决，处理说明写进线程（作者 AI）
-fn plan(p: &Parsed, list: &[Value], now: &str) -> (Vec<Op>, usize, usize) {
+fn plan_with(
+    p: &Parsed,
+    list: &[Value],
+    now: &str,
+    inline_ctx: Option<(&crate::paths::Paths, &Path)>,
+) -> (Vec<Op>, usize, usize, Vec<(String, String)>) {
     let generated = p.generated.clone().unwrap_or_default();
     let mut ops = Vec::new();
+    let mut note_records: Vec<(String, String)> = Vec::new();
     let (mut resolved, mut replied) = (0, 0);
     let by_id: HashMap<&str, &Map<String, Value>> =
         list.iter().filter_map(Value::as_object).map(|c| (s_of(c, "id"), c)).collect();
@@ -1241,19 +1261,46 @@ fn plan(p: &Parsed, list: &[Value], now: &str) -> (Vec<Op>, usize, usize) {
         if let Some(note) = e.notes.iter().rev().find(|n| !from_human(c, n)) {
             let mid = note_id(&generated, &e.id);
             let thread = c.get("thread").and_then(Value::as_array);
-            match thread.and_then(|t| t.iter().find(|m| m.get("id").and_then(Value::as_str) == Some(mid.as_str()))) {
-                None => {
+            let by_mid = thread.and_then(|t| t.iter().find(|m| m.get("id").and_then(Value::as_str) == Some(mid.as_str())));
+            if let Some(m) = by_mid {
+                if m.get("body").and_then(Value::as_str) != Some(note.as_str()) {
+                    ops.push(Op::Edit { id: e.id.clone(), mid, body: note.clone(), at: now.to_string() });
+                    replied += 1;
+                }
+            } else if let Some((paths, doc)) = inline_ctx {
+                // 原文模式 HTML 注释不写内部 m_R... 消息 ID：借助本地记录与 AI 作者正文去重并支持修改同一轮说明
+                let rkey = format!("{generated}|{}", e.id);
+                let prev = crate::inline::get_review_note_body(paths, doc, &rkey);
+                let ai_msg = |body: &str| {
+                    thread.and_then(|t| {
+                        t.iter().rev().find(|m| {
+                            m.get("author").and_then(|a| a.get("name")).and_then(Value::as_str) == Some(AI_NAME)
+                                && m.get("body").and_then(Value::as_str) == Some(body)
+                        })
+                    })
+                };
+                if ai_msg(note).is_some() {
+                    note_records.push((rkey, note.clone()));
+                } else if let Some(old_m) = prev.as_deref().and_then(ai_msg) {
+                    if let Some(old_mid) = old_m.get("id").and_then(Value::as_str) {
+                        ops.push(Op::Edit { id: e.id.clone(), mid: old_mid.to_string(), body: note.clone(), at: now.to_string() });
+                        note_records.push((rkey, note.clone()));
+                        replied += 1;
+                    }
+                } else {
                     ops.push(Op::Reply {
                         id: e.id.clone(),
                         message: json!({ "id": mid, "author": { "name": AI_NAME, "kind": "agent" }, "at": now, "body": note }),
                     });
+                    note_records.push((rkey, note.clone()));
                     replied += 1;
                 }
-                Some(m) if m.get("body").and_then(Value::as_str) != Some(note.as_str()) => {
-                    ops.push(Op::Edit { id: e.id.clone(), mid, body: note.clone(), at: now.to_string() });
-                    replied += 1;
-                }
-                _ => {}
+            } else {
+                ops.push(Op::Reply {
+                    id: e.id.clone(),
+                    message: json!({ "id": mid, "author": { "name": AI_NAME, "kind": "agent" }, "at": now, "body": note }),
+                });
+                replied += 1;
             }
         }
         if e.checked && s_of(c, "status") != "resolved" {
@@ -1264,7 +1311,7 @@ fn plan(p: &Parsed, list: &[Value], now: &str) -> (Vec<Op>, usize, usize) {
             resolved += 1;
         }
     }
-    (ops, resolved, replied)
+    (ops, resolved, replied, note_records)
 }
 
 /// 一次同步的结果
@@ -1279,6 +1326,9 @@ pub struct Synced {
     pub resolved: usize,
     /// 写进线程（新增或修改）的处理说明条数
     pub replied: usize,
+    /// 原文模式下此次同步是否修改了文档本身
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub updated_doc: bool,
 }
 
 /// 是这份文档的、这个版本能读写的审阅文件：postil-review 为 1，而且 file 写的就是这份文档
@@ -1286,48 +1336,101 @@ fn ours_for(p: &Parsed, doc: &Path) -> bool {
     p.ours && p.file.as_deref().is_some_and(|f| same_name(f, &doc_name(doc)))
 }
 
-/// 把审阅文件里 AI 的进度同步到批注（审阅文件变化后、打开文档时调用）。没有要做的就不加锁、不写
-pub fn sync(doc: &Path) -> Result<Option<Synced>, String> {
+/// 把审阅文件里 AI 的进度同步到批注（支持旁路与原文两种存储模式）。没有要做的就不加锁、不写
+pub fn sync_with(paths: &crate::paths::Paths, doc: &Path, global_default: crate::inline::StorageMode) -> Result<Option<Synced>, String> {
     let Some(rp) = review_path(doc) else { return Ok(None) };
     let Some(text) = read_text(&rp)? else { return Ok(None) };
     let p = parse(&text);
     if !ours_for(&p, doc) {
         return Ok(None);
     }
+    let resolved = crate::inline::resolve_storage(paths, doc, global_default);
+    if resolved.mode == crate::inline::StorageMode::Inline {
+        match comments::load_with(paths, doc, global_default, false) {
+            Ok(s) if !s.readonly => {
+                if plan_with(&p, &s.comments, "", Some((paths, doc))).0.is_empty() {
+                    return Ok(None);
+                }
+            }
+            _ => return Ok(None),
+        }
+        let _lock = crate::inline::acquire_doc_lock(paths, doc)?;
+        let Some(text2) = read_text(&rp)? else { return Ok(None) };
+        return sync_parsed_inline(paths, doc, &rp, &parse(&text2), global_default);
+    }
     // 先不加锁看一眼：没有要做的（绝大多数情况）就到此为止
-    match comments::load(doc) {
+    match comments::load_sidecar(doc) {
         Ok(s) if !s.readonly => {
-            if plan(&p, &s.comments, "").0.is_empty() {
+            if plan_with(&p, &s.comments, "", None).0.is_empty() {
                 return Ok(None);
             }
         }
         _ => return Ok(None),
     }
     let _lock = comments::lock(doc)?;
-    sync_locked(doc, &rp)
+    sync_locked_sidecar(doc)
 }
 
-/// 锁内：重新读审阅文件和批注（别人可能刚改过），再执行
-fn sync_locked(doc: &Path, rp: &Path) -> Result<Option<Synced>, String> {
-    let Some(text) = read_text(rp)? else { return Ok(None) };
-    sync_parsed(doc, rp, &parse(&text))
+#[cfg(test)]
+pub fn sync(doc: &Path) -> Result<Option<Synced>, String> {
+    let paths = crate::paths::Paths::resolve();
+    sync_with(&paths, doc, crate::inline::StorageMode::Sidecar)
 }
 
-/// 锁内：按已经读好的审阅文件同步（批注重新读）
-fn sync_parsed(doc: &Path, rp: &Path, p: &Parsed) -> Result<Option<Synced>, String> {
+/// 锁内（已持有 `.postil/.lock`）：旁路模式下同步审阅文件
+pub(crate) fn sync_locked_sidecar(doc: &Path) -> Result<Option<Synced>, String> {
+    let Some(rp) = review_path(doc) else { return Ok(None) };
+    let Some(text) = read_text(&rp)? else { return Ok(None) };
+    sync_parsed_sidecar(doc, &rp, &parse(&text))
+}
+
+/// 锁内：按已经读好的审阅文件同步到旁路批注
+fn sync_parsed_sidecar(doc: &Path, rp: &Path, p: &Parsed) -> Result<Option<Synced>, String> {
     if !ours_for(p, doc) {
         return Ok(None);
     }
-    let snap = comments::load(doc)?;
+    let snap = comments::load_sidecar(doc)?;
     if snap.readonly {
         return Ok(None);
     }
-    let (ops, resolved, replied) = plan(p, &snap.comments, &now_iso());
+    let (ops, resolved, replied, _) = plan_with(p, &snap.comments, &now_iso(), None);
     if ops.is_empty() {
         return Ok(None);
     }
     comments::apply_locked(doc, &ops)?;
-    Ok(Some(Synced { path: crate::cli::path_string(doc), review: crate::cli::path_string(rp), resolved, replied }))
+    Ok(Some(Synced { path: crate::cli::path_string(doc), review: crate::cli::path_string(rp), resolved, replied, updated_doc: false }))
+}
+
+/// 锁内（已持有文档本地锁）：按已经读好的审阅文件同步到原文批注
+fn sync_parsed_inline(
+    paths: &crate::paths::Paths,
+    doc: &Path,
+    rp: &Path,
+    p: &Parsed,
+    global_default: crate::inline::StorageMode,
+) -> Result<Option<Synced>, String> {
+    if !ours_for(p, doc) {
+        return Ok(None);
+    }
+    let snap = crate::inline::load_from_disk_locked(paths, doc, global_default, false)?;
+    if snap.readonly {
+        return Ok(None);
+    }
+    let (ops, resolved, replied, records) = plan_with(p, &snap.comments, &now_iso(), Some((paths, doc)));
+    if ops.is_empty() {
+        return Ok(None);
+    }
+    let res = crate::inline::apply_to_disk_locked(paths, doc, &ops, None)?;
+    for (k, v) in records {
+        crate::inline::set_review_note_body(paths, doc, &k, &v);
+    }
+    Ok(Some(Synced {
+        path: crate::cli::path_string(doc),
+        review: crate::cli::path_string(rp),
+        resolved,
+        replied,
+        updated_doc: res.doc.is_some(),
+    }))
 }
 
 fn set_box(line: &str, done: bool) -> String {
@@ -1427,31 +1530,69 @@ pub struct Written {
     pub synced: Option<Synced>,
 }
 
-/// 生成审阅文件（F5.1 ②）。已有 Postil 生成的审阅文件时先把里面 AI 的进度同步回批注，再按现在待处理的批注重写；
-/// 同名文件不是这个版本能更新的审阅文件，force 为假时不覆盖
+/// 生成审阅文件（F5.1 ②，支持旁路与原文两种存储模式）。已有 Postil 生成的审阅文件时先把里面 AI 的进度同步回批注，
+/// 再按现在待处理的批注重写；同名文件不是这个版本能更新的审阅文件，force 为假时不覆盖
+pub fn write_with_paths(
+    paths: &crate::paths::Paths,
+    doc: &Path,
+    global_default: crate::inline::StorageMode,
+    locs: &HashMap<String, Loc>,
+    force: bool,
+) -> Result<Written, String> {
+    write_core(paths, doc, global_default, locs, force, &mut |_| {})
+}
+
+#[cfg(test)]
 pub fn write(doc: &Path, locs: &HashMap<String, Loc>, force: bool) -> Result<Written, String> {
-    write_with(doc, locs, force, &mut |_| {})
+    let paths = crate::paths::Paths::resolve();
+    write_core(&paths, doc, crate::inline::StorageMode::Sidecar, locs, force, &mut |_| {})
 }
 
 /// before_replace：单测用来在“生成好、替换前”模拟别的编辑器写审阅文件
+#[cfg(test)]
 fn write_with(doc: &Path, locs: &HashMap<String, Loc>, force: bool, before_replace: &mut dyn FnMut(&Path)) -> Result<Written, String> {
+    let paths = crate::paths::Paths::resolve();
+    write_core(&paths, doc, crate::inline::StorageMode::Sidecar, locs, force, before_replace)
+}
+
+fn write_core(
+    paths: &crate::paths::Paths,
+    doc: &Path,
+    global_default: crate::inline::StorageMode,
+    locs: &HashMap<String, Loc>,
+    force: bool,
+    before_replace: &mut dyn FnMut(&Path),
+) -> Result<Written, String> {
     if is_review_doc(doc) {
         return Err("这是审阅文件本身，不能再为它生成审阅文件".into());
     }
     let rp = review_path(doc).ok_or("无效的文件路径")?;
     let path = crate::cli::path_string(&rp);
-    let _lock = comments::lock(doc)?;
+    let resolved = crate::inline::resolve_storage(paths, doc, global_default);
+    let is_inline = resolved.mode == crate::inline::StorageMode::Inline;
+    let _inline_lock = if is_inline { Some(crate::inline::acquire_doc_lock(paths, doc)?) } else { None };
+    let _sidecar_lock = if is_inline { None } else { Some(comments::lock(doc)?) };
     let mut synced: Option<Synced> = None;
-    // 别的编辑器改审阅文件时不取 .postil/.lock：整份替换前再核对一次，变了就带着它的新内容再来一轮
+    // 别的编辑器改审阅文件时不取锁：整份替换前再核对一次，变了就带着它的新内容再来一轮
     for _ in 0..3 {
         let before = read_raw(&rp)?;
         let mut old_gen = None;
         if let Some(raw) = &before {
             let p = parse(&decode(raw));
             if ours_for(&p, doc) {
-                if let Some(s) = sync_parsed(doc, &rp, &p)? {
+                let s_res = if is_inline {
+                    sync_parsed_inline(paths, doc, &rp, &p, global_default)?
+                } else {
+                    sync_parsed_sidecar(doc, &rp, &p)?
+                };
+                if let Some(s) = s_res {
                     synced = Some(match synced {
-                        Some(a) => Synced { resolved: a.resolved + s.resolved, replied: a.replied + s.replied, ..s },
+                        Some(a) => Synced {
+                            resolved: a.resolved + s.resolved,
+                            replied: a.replied + s.replied,
+                            updated_doc: a.updated_doc || s.updated_doc,
+                            ..s
+                        },
                         None => s,
                     });
                 }
@@ -1460,7 +1601,11 @@ fn write_with(doc: &Path, locs: &HashMap<String, Loc>, force: bool, before_repla
                 return Ok(Written { status: "foreign", path, count: 0, synced });
             }
         }
-        let snap = comments::load(doc)?;
+        let snap = if is_inline {
+            crate::inline::load_from_disk_locked(paths, doc, global_default, false)?
+        } else {
+            comments::load_sidecar(doc)?
+        };
         if snap.readonly {
             return Err("批注文件是更新版本的 Postil 写的，这个版本不能据此生成审阅文件".into());
         }
@@ -1720,9 +1865,9 @@ mod tests {
         // 人写的意见里本来就有“处理说明：”：不当成 AI 的说明
         let mut c = cmt("c_1", "comment", None, "range", "原文", 3, "", "处理说明：要写清楚");
         let p = parse("---\npostil-review: 1\n---\n- [ ] **c_1**\n  处理说明：要写清楚\n");
-        assert!(plan(&p, &[c.clone()], "t").0.is_empty());
+        assert!(plan_with(&p, &[c.clone()], "t", None).0.is_empty());
         c["thread"][0]["body"] = json!("别的");
-        assert_eq!(plan(&p, &[c], "t").0.len(), 1);
+        assert_eq!(plan_with(&p, &[c], "t", None).0.len(), 1);
         // 不是 Postil 生成的文件
         assert!(!parse("# 随便写的\n- [x] **c_1** x\n").ours);
     }
@@ -2112,5 +2257,58 @@ mod tests {
         assert!(review_item(&del, false).starts_with("- [ ] **c_9** · 第 2 行：删除「多余」\n"));
         assert_eq!(yaml_str("a: b.md"), "\"a: b.md\"");
         assert_eq!(parse("---\npostil-review: 1\nfile: \"a: b.md\"\n---\n").file.as_deref(), Some("a: b.md"));
+    }
+
+    #[test]
+    fn inline_mode_prompt_write_and_review_sync_roundtrip() {
+        let d = tmp("inline-review");
+        let data = d.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let paths = crate::paths::Paths { data_dir: data, portable: false };
+        let doc = d.join("设计.md");
+        fs::write(
+            &doc,
+            "# 设计\n\n<!-- @postil id=c_in1 kind=comment priority=must status=open\nquote: 预计耗时 30 分钟\n[林工 2026-11-20 10:00] 请给出依据\n-->\n本阶段预计耗时 30 分钟。\n",
+        )
+        .unwrap();
+
+        // 1. prompt_with 能读到原文批注，且 fallback 跳过注释里的 quote:，精确找到第 7 行正文
+        let p = prompt_with(&paths, &doc, crate::inline::StorageMode::Sidecar, &HashMap::new(), "").unwrap();
+        assert_eq!(p.count, 1);
+        assert!(p.text.contains("[c_in1] 第 7 行（设计）"), "{}", p.text);
+        assert!(p.text.contains("请给出依据"), "{}", p.text);
+
+        // 2. 生成 .review.md（不产生 .postil/ 目录）
+        let w = write_with_paths(&paths, &doc, crate::inline::StorageMode::Sidecar, &HashMap::new(), false).unwrap();
+        assert_eq!(w.status, "written");
+        assert_eq!(w.count, 1);
+        assert!(!comments::sidecar_dir(&doc).exists(), "原文模式生成审阅文件不得创建 .postil/");
+
+        // 3. 模拟 AI 勾选 [x] 并写下处理说明 → sync_with 更新 .md 里的 HTML 注释
+        let rp = review_path(&doc).unwrap();
+        let rev = fs::read_to_string(&rp).unwrap();
+        let edited = rev
+            .replace("- [ ] **c_in1**", "- [x] **c_in1**")
+            .replace("  请给出依据\n", "  请给出依据\n  处理说明：已补充演练实测 22 分钟。\n");
+        fs::write(&rp, &edited).unwrap();
+        let s = sync_with(&paths, &doc, crate::inline::StorageMode::Sidecar).unwrap().unwrap();
+        assert_eq!((s.resolved, s.replied, s.updated_doc), (1, 1, true));
+        let md_after = fs::read_to_string(&doc).unwrap();
+        assert!(md_after.contains("status=resolved"), "{md_after}");
+        assert!(md_after.contains("已补充演练实测 22 分钟。"), "{md_after}");
+
+        // 4. 再次同步幂等无变化
+        assert!(sync_with(&paths, &doc, crate::inline::StorageMode::Sidecar).unwrap().is_none());
+
+        // 5. AI 修改处理说明：原地编辑那条回复，不重复新增
+        fs::write(&rp, edited.replace("实测 22 分钟。", "实测 20 分钟。")).unwrap();
+        let s2 = sync_with(&paths, &doc, crate::inline::StorageMode::Sidecar).unwrap().unwrap();
+        assert_eq!((s2.resolved, s2.replied, s2.updated_doc), (0, 1, true));
+        let parsed = crate::inline::parse(&fs::read_to_string(&doc).unwrap());
+        assert_eq!(parsed[0].comment["thread"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed[0].comment["thread"][1]["body"], "已补充演练实测 20 分钟。");
+        assert!(!comments::sidecar_dir(&doc).exists());
+
+        let _ = fs::remove_dir_all(&d);
     }
 }

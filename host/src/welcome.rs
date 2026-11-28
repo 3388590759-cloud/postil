@@ -150,6 +150,8 @@ pub fn ensure(paths: &Paths, reset: bool, expected_review: Option<&str>) -> Resu
         }
     }
     if reset {
+        let _ = crate::inline::set_file_pref(paths, &doc, Some(crate::inline::StorageMode::Sidecar), Some(false));
+        let _ = crate::inline::dismiss_history(paths, &doc, None);
         let remove = confirmed_review(&doc, expected_review).and_then(|review| {
             if let Some(path) = review {
                 if let Err(e) = fs::remove_file(&path) {

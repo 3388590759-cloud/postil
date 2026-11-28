@@ -409,7 +409,7 @@ export class DocView {
           return false;
         }
         if (res.doc) {
-          this.applyExternalDoc(res.doc);
+          this.applyExternalDoc(res.doc, { detectRemoved: reason !== 'peer-save' && reason !== 'welcome-reset' });
           updated = true;
           if (reason !== 'peer-save') await this.hooks.settingsReloaded?.(path, reason);
           // 编辑器已换成磁盘内容、备份已删：剩下重开本轮已应用但没落盘的修改建议
@@ -440,7 +440,7 @@ export class DocView {
   }
 
   /** 应用外部新版本：无未保存修改时静默增量更新，按锚点块保持阅读位置（F6-02） */
-  applyExternalDoc(doc) {
+  applyExternalDoc(doc, { detectRemoved = true } = {}) {
     const hadData = !!this.data && !this.error;
     const vis = this.visible();
     // 传入新全文：视口顶部块在改动范围之外时按行号换算找回，不必遍历全部正文块
@@ -470,7 +470,7 @@ export class DocView {
 
     if (!hadData) {
       this.render();
-      this.cmts.load();
+      this.cmts.load({ detectRemoved });
     } else if (this.gated && doc.size <= LARGE_DOC) {
       this.gated = false;
       this.render();
@@ -488,6 +488,11 @@ export class DocView {
       this.update({ anchor });
     }
 
+    // 原文模式（或外部新写入了 @postil 注释）：重新加载原文批注并检测 AI 删除的注释
+    if (hadData && (this.cmts.storage === 'inline' || /@postil/i.test(doc.text))) {
+      this.cmts.load({ detectRemoved });
+    }
+
     if (!vis) {
       // 后台标签重载后，旧的像素滚动位置失效，切回时改按 beforeHide 捕获的锚点恢复
       this.hidePos = null;
@@ -496,6 +501,40 @@ export class DocView {
     this.reloadCount++;
     this.reloadedAt = Date.now();
     this.el.dataset.loaded = '1';
+    this.hooks.status(this);
+  }
+
+  /** 原文模式批注写入磁盘后同步文档状态（不进入未保存、保留阅读/源码位置、不触发文件树误标“改”） */
+  syncInlineDoc(doc) {
+    if (!doc || this.disposed) return;
+    const vis = this.visible();
+    const anchor = vis && this.data && this.tab.mode !== 'source' && !this.gated ? captureAnchor(this, doc.text) : null;
+    const srcAnchor = vis && this.editor && this.tab.mode !== 'read' ? captureSourceAnchor(this.editor) : null;
+    this.data = doc;
+    this.error = null;
+    this.baseHash = doc.hash;
+    this.baseText = doc.text;
+    this.eolOverride = null;
+    this.reloadSeq++;
+    this.clearExternalState();
+    if (this.editor) {
+      this.external = true;
+      try {
+        this.editor.reset(doc.text, { preserveScroll: false, keepSelection: true });
+        if (srcAnchor) restoreSourceAnchor(this.editor, srcAnchor);
+      } finally {
+        this.external = false;
+      }
+      this.updateDirty();
+      this.hooks.cursor && this.hooks.cursor(this);
+    }
+    if (!this.gated && !(this.tab.mode === 'source' && doc.text.length > DEFER_HIDDEN_RENDER)) {
+      this.update({ anchor });
+    } else if (this.tab.mode === 'source' && doc.text.length > DEFER_HIDDEN_RENDER) {
+      this.stale = true;
+      this.computeStats();
+    }
+    window.dispatchEvent(new CustomEvent('postil:saved', { detail: { path: doc.path, mtime: doc.mtime, size: doc.size } }));
     this.hooks.status(this);
   }
 
@@ -631,6 +670,9 @@ export class DocView {
     this.computeStats();
     this.renderSeq++;
     this.cmts.rendered();
+    if (this.dirty && this.data && (this.cmts.storage === 'inline' || /@postil/i.test(this.text()))) {
+      this.cmts.syncLiveDraft();
+    }
     this.hooks.rendered && this.hooks.rendered(this);
   }
 
@@ -825,6 +867,14 @@ export class DocView {
     if (!d && this.externalState === 'modified') {
       queueMicrotask(() => { if (!this.disposed && !this.dirty && this.externalState === 'modified') this.checkExternal({ reason: 'clean' }); });
     }
+    // 撤销全部修改回到干净状态后，原文模式若曾修改过内存草稿则重新与磁盘同步
+    if (!d && !this.saving && this.data && this.cmts.storage === 'inline' && this.cmts.hash === null) {
+      queueMicrotask(() => {
+        if (!this.disposed && !this.dirty && !this.saving && this.cmts.storage === 'inline' && this.cmts.hash === null) {
+          this.cmts.load({ detectRemoved: true });
+        }
+      });
+    }
   }
 
   /** 编辑器设置变了（自动换行） */
@@ -902,6 +952,10 @@ export class DocView {
     } else if (!merged) {
       // 原文件已保存：本轮应用过的建议已落盘，不再需要在放弃时重开
       this.cmts.clearApplied();
+    }
+    // 本窗口主动保存正文（save_doc 已同步更新原文批注基线，这里等批注快照刷新完再结束保存）
+    if (!renamed && (this.cmts.storage === 'inline' || /@postil/i.test(text))) {
+      return this.cmts.load({ detectRemoved: true }).finally(() => { this.hooks.status(this); });
     }
     this.hooks.status(this);
   }
