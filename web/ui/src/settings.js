@@ -17,7 +17,7 @@ export function onSettings(fn) {
   return () => subs.delete(fn);
 }
 
-export function applySettings(v) {
+function applySettings(v) {
   if (!v || typeof v !== 'object') return;
   for (const [k, val] of Object.entries(v)) {
     settings[k] = val && typeof val === 'object' && !Array.isArray(val) ? { ...(settings[k] || {}), ...val } : val;
@@ -27,9 +27,18 @@ export function applySettings(v) {
   }
 }
 
+let latestRead = 0;
+
+/** 广播与写入回执可交错到达。回读最新提交的设置，过时的读取不能覆盖新快照。 */
+export async function refreshSettings() {
+  const id = ++latestRead;
+  const v = await invoke('get_settings');
+  if (id === latestRead) applySettings(v);
+  return v;
+}
+
 /** 修改设置（深度合并），写进 settings.json 并通知所有窗口 */
 export async function setSettings(patch) {
-  const v = await invoke('set_settings', { patch });
-  applySettings(v);
-  return v;
+  await invoke('set_settings', { patch });
+  return refreshSettings();
 }

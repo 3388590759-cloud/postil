@@ -10,7 +10,7 @@ import { Sidebar } from './sidebar.js';
 import { FindBar } from './find.js';
 import { lightboxKey, lightboxOpen, lightboxState, closeLightbox, copyImage, useClipboard } from './lightbox.js';
 import { ask, choose, dialogOpen, dialogState, answerDialog } from './dialog.js';
-import { settings, applySettings, onSettings, setSettings } from './settings.js';
+import { settings, refreshSettings, onSettings, setSettings } from './settings.js';
 import { loadEditor } from './editor.js';
 import { saveView, ENCODE_TARGETS } from './save.js';
 import { VERSION } from './version.js';
@@ -944,7 +944,7 @@ async function boot() {
     on('postil://drag', (p) => dropOverlay(p.state)),
     on('postil://toast', (p) => toast(p.msg, { error: !!p.error })),
     on('postil://close-request', async () => { await ready; mgr.confirmCloseWindow(); }),
-    on('postil://settings', (p) => applySettings(p)),
+    on('postil://settings', refreshSettings),
     on('postil://doc-saved', async (p) => { await ready; docSaved(p); }),
     on('postil://docs-changed', async (p) => { await ready; docsChanged(p); }),
     on('postil://watch-status', async (p) => { await ready; applyWatchModes(p && p.modes); }),
@@ -955,7 +955,7 @@ async function boot() {
   init = await invoke('init_window');
   cmtUi.user = init.user || '';
   applyWatchModes(init.watchStatus);
-  applySettings(init.settings);
+  await refreshSettings();
   lastAutoReload = !settings.follow || settings.follow.autoReload !== false;
   mgr.workspace = init.workspace || null;
   sidebar.restore(init.side);

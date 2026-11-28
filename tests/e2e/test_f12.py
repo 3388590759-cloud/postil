@@ -739,6 +739,31 @@ def t_review_settings_pixels(app: Postil):
     set_ap(page, scheme="system")
 
 
+@case("V0.4.10 设置回归：两个窗口交错保存，最后的明暗和宽度均保留")
+def t_settings_overlap(app: Postil):
+    page = main_page(app)
+    page.evaluate("()=>__postil.run('newWindow')")
+    other = next(p for p in app.windows(2).values() if p != page)
+    try:
+        for i in range(10):
+            scheme = "dark" if i % 2 == 0 else "light"
+            width = 720 + i
+            page.evaluate("""s=>{window.pendingScheme=__postil.setSettings({appearance:{scheme:s}});}""", scheme)
+            other.evaluate("w=>__postil.setSettings({appearance:{contentWidth:w}})", width)
+            page.evaluate("()=>window.pendingScheme")
+            for window in (page, other):
+                window.wait_for_function("""([scheme,width])=>{
+                  const a=__postil.appearance(); return a.pref===scheme && a.width===width;
+                }""", arg=[scheme, width], timeout=5000)
+            disk = app.read_json("settings.json")["appearance"]
+            assert (disk["scheme"], disk["contentWidth"]) == (scheme, width)
+            assert win_themes(app, page) == {scheme.capitalize()}
+    finally:
+        other.evaluate("()=>__postil.run('closeTab')")
+        app.windows(1)
+        set_ap(page, scheme="system", contentWidth=860)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default=str(ROOT / "host" / "target" / "release" / "postil.exe"))
@@ -761,7 +786,7 @@ def main():
         Postil.wait_loaded(page)
         page.evaluate("() => window.__postil.toggleSidebar(false)")
         for t in (t_scale, t_width, t_tables, t_freeze, t_relayout, t_diagrams, t_scheme, t_system, t_theme, t_export,
-                  t_review_tables, t_review_diagrams, t_review_settings_pixels):
+                  t_review_tables, t_review_diagrams, t_review_settings_pixels, t_settings_overlap):
             t(app)
             if not app.alive():
                 raise SystemExit("应用退出了")
