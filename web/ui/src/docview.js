@@ -46,11 +46,11 @@ const DEFER_HIDDEN_RENDER = 512 * 1024;
 const CJK_RE = /[㐀-鿿豈-﫿\u{20000}-\u{2fa1f}]/gu;
 const WORD_RE = /[A-Za-z0-9À-ɏ]+(?:['’.\-][A-Za-z0-9À-ɏ]+)*/g;
 // 提示卡片的英文标题只在卡片标题里隐藏（主题 .callout-title .ct-en），正文里同名的元素照常统计
-const STATS_SKIP = '.katex-mathml, .mermaid-src, .ln, .code-head, .front-matter, .callout-title .ct-en, .welcome-actions';
+const STATS_SKIP = '.katex-mathml, .mermaid-src, .ln, .code-head, .front-matter, .callout-title .ct-en, #views > .doc.is-welcome .welcome-actions';
 /** 锚点跳转后闪一下的块：标题、段落、列表项（脚注）、表格行等 */
 const FLASH_BLOCK = 'h1, h2, h3, h4, h5, h6, p, li, tr, dt, dd, blockquote, pre, .code-block, .mermaid-block, .math-block, figure';
 /** 分屏时点击这些元素不跳源码（它们有自己的点击行为） */
-const NO_CLICK_JUMP = 'a, button, input, summary, label, img, .mermaid-block, .doc-gate, .code-copy, .welcome-actions';
+const NO_CLICK_JUMP = 'a, button, input, summary, label, img, .mermaid-block, .doc-gate, .code-copy, #views > .doc.is-welcome .welcome-actions';
 const ABS_LOCAL = /^([a-zA-Z]:[\\/]|\\\\|\/\/)/;
 const URI_SCHEME = /^([a-zA-Z][a-zA-Z0-9+.-]+):/;
 
@@ -273,7 +273,7 @@ export class DocView {
     this.loadedAt = Date.now();
     this.el.dataset.loaded = '1';
     this.hooks.status(this);
-    if (first) this.checkBackup();
+    if (first) this.checkingBackup = this.checkBackup();
   }
 
   /** 以指定编码重新读取（状态栏切换编码） */
@@ -365,6 +365,7 @@ export class DocView {
       // 发起读取之后又有输入：这些输入不在确认丢弃的范围内，不能被磁盘内容覆盖
       const typed = (this.editor ? this.editor.version : 0) !== ver0;
       if (res.status === 'unchanged') {
+        if (reason === 'manual' && !this.dirty) await this.hooks.settingsReloaded?.(path, reason);
         if (this.externalState) {
           this.clearExternalState();
           this.hooks.status(this);
@@ -406,6 +407,7 @@ export class DocView {
         if (res.doc) {
           this.applyExternalDoc(res.doc);
           updated = true;
+          if (reason !== 'peer-save') await this.hooks.settingsReloaded?.(path, reason);
           // 编辑器已换成磁盘内容、备份已删：剩下重开本轮已应用但没落盘的修改建议
           if (discard) await this.discard();
         } else {
@@ -536,6 +538,12 @@ export class DocView {
     if (this.error) {
       this.el.dataset.kind = 'error';
       this.content.innerHTML = `<div class="doc-error"><h2>无法打开这个文件</h2><p>${esc(this.error)}</p><p class="doc-error-path">${esc(this.tab.path)}</p></div>`;
+      const replacement = this.hooks.portableReplacement?.(this);
+      if (replacement) {
+        const btn = el('button', 'doc-banner-btn', { type: 'button', text: '打开当前便携包中的 ' + replacement.target });
+        btn.addEventListener('click', replacement.open);
+        this.content.firstElementChild.append(btn);
+      }
       this.srcMsg.textContent = '无法打开这个文件';
       this.stats = null;
       this.afterContent();
@@ -935,7 +943,8 @@ export class DocView {
     if (ver === this.backupVer) return null;
     this.backupVer = ver;
     try {
-      await invoke('backup_write', { backup: this.backupData() });
+      this.writingBackup = invoke('backup_write', { backup: this.backupData() });
+      await this.writingBackup;
       this.hasBackup = true;
     } catch (e) {
       this.backupVer = null;
@@ -973,15 +982,32 @@ export class DocView {
     }
   }
 
+  async clearWelcomeBackup() {
+    await this.checkingBackup;
+    this.backupEpoch = (this.backupEpoch || 0) + 1;
+    await this.writingBackup?.catch(() => {});
+    const ids = new Set([this.tab.id, this.pendingBackup?.id].filter(Boolean));
+    for (const id of ids) await invoke('backup_remove', { id });
+    this.hasBackup = false;
+    this.backupVer = null;
+    this.pendingBackup = null;
+    if (this.bannerKind === 'backup') {
+      this.bannerKind = null;
+      this.banner.hidden = true;
+      this.banner.replaceChildren();
+    }
+  }
+
   /** 打开后找有没有异常退出留下的未保存内容 */
   async checkBackup() {
+    const epoch = this.backupEpoch;
     // 打不开的文件只在“文件不存在”时找备份（文件被删了，未保存的内容还能恢复）
     if (!this.data && this.error !== '文件不存在') return;
     const from = this.tab.extra && this.tab.extra.draftFrom;
     if (from) { delete this.tab.extra.draftFrom; this.hooks.changed(this, true); }
     let b = null;
     try { b = await invoke('backup_find', { id: this.tab.id, path: this.tab.path, from: from || null }); } catch { /* 没有 */ }
-    if (!b || this.disposed) return;
+    if (!b || this.disposed || this.backupEpoch !== epoch) return;
     // 标签从别的窗口拖过来：随它转来的未保存内容直接接上
     if (from && b.id === from) { await this.applyBackup(b); return; }
     this.pendingBackup = b;

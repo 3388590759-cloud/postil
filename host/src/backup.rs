@@ -51,9 +51,20 @@ pub fn write(dir: &Path, b: &Backup) -> Result<(), String> {
     write_atomic(&f, &j).map_err(|e| format!("写备份失败：{e}"))
 }
 
-pub fn remove(dir: &Path, id: &str) {
-    if let Some(f) = file_of(dir, id) {
-        let _ = fs::remove_file(f);
+pub fn relocate(dir: &Path, id: &str, path: &str) -> Result<(), String> {
+    let f = file_of(dir, id).ok_or("无效的备份 id")?;
+    let bytes = fs::read(&f).map_err(|e| e.to_string())?;
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    value["path"] = serde_json::Value::String(path.to_owned());
+    write_atomic(&f, &serde_json::to_vec(&value).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
+pub fn remove(dir: &Path, id: &str) -> Result<(), String> {
+    let f = file_of(dir, id).ok_or("无效的备份 id")?;
+    match fs::remove_file(&f) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("清除草稿 {} 失败：{e}", f.display())),
     }
 }
 
@@ -141,7 +152,7 @@ mod tests {
         assert_eq!(find(&d, "t7", r"C:\docs\b.md", Some("t2"), &["t2".into(), "t7".into()]).map(|b| b.text), Some("乙".into()));
         // 路径不符的不给
         assert!(find(&d, "t1", r"C:\docs\other.md", None, &[]).is_none());
-        remove(&d, "t1");
+        remove(&d, "t1").unwrap();
         assert!(read(&d, "t1").is_none());
         assert_eq!(list(&d).len(), 1);
         let _ = fs::remove_dir_all(&d);

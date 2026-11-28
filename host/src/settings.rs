@@ -61,10 +61,18 @@ pub const TEMPLATE_MAX: usize = 20_000;
 /// 修改设置前检查：超长的提示词模板直接拒绝（不写盘），不能像读文件时那样静默改回默认值
 pub fn check_patch(patch: &Value) -> Result<(), String> {
     if let Some(t) = patch.get("comments").and_then(|c| c.get("promptTemplate")).and_then(Value::as_str) {
-        let n = t.chars().count();
-        if n > TEMPLATE_MAX {
-            return Err(format!("提示词模板最多 {TEMPLATE_MAX} 字，现在是 {n} 字，没有保存"));
-        }
+        validate_template(t)?;
+    }
+    Ok(())
+}
+
+pub fn validate_template(t: &str) -> Result<(), String> {
+    let n = t.chars().count();
+    if n > TEMPLATE_MAX {
+        return Err(format!("提示词模板最多 {TEMPLATE_MAX} 字，现在是 {n} 字，没有保存"));
+    }
+    if !t.trim().is_empty() {
+        crate::review::compile(t)?;
     }
     Ok(())
 }
@@ -160,13 +168,10 @@ pub fn load(path: &std::path::Path) -> Value {
     v
 }
 
-/// 严格读取磁盘上的 `settings.json`（JSON 通道热重载用）：
-/// - 语法错误或顶层不是 JSON 对象时报错，保留内存里的旧设置、绝不覆盖用户文件
-/// - 返回 `(清洗后的设置, 是否有无效项被回退或夹到边界)`
-pub fn load_strict(path: &std::path::Path) -> Result<(Value, bool), String> {
+fn read_raw(path: &std::path::Path) -> Result<(Value, Option<String>), String> {
     let bytes = match crate::docs::read_retry(path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((defaults(), false)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((defaults(), None)),
         Err(e) => return Err(format!("读取设置文件失败：{e}")),
     };
     let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
@@ -174,12 +179,38 @@ pub fn load_strict(path: &std::path::Path) -> Result<(Value, bool), String> {
     if !parsed.is_object() {
         return Err("settings.json 顶层必须是 JSON 对象".into());
     }
+    Ok((parsed, Some(crate::docs::hash_bytes(&bytes))))
+}
+
+fn effective(raw: &Value) -> (Value, Option<String>) {
     let mut merged = defaults();
-    merge(&mut merged, &parsed);
+    merge(&mut merged, raw);
     let mut clean = merged.clone();
     sanitize(&mut clean);
-    let adjusted = clean != merged;
-    Ok((clean, adjusted))
+    if let Some(e) = raw["comments"]["promptTemplate"].as_str().and_then(|s| validate_template(s).err()) {
+        clean["comments"]["promptTemplate"] = json!("");
+        return (clean, Some(format!("comments.promptTemplate：{e}，已使用默认模板")));
+    }
+    let warning = (clean != merged).then(|| "部分无效项已回退默认值".to_string());
+    (clean, warning)
+}
+
+pub fn load_strict(path: &std::path::Path) -> Result<(Value, Option<String>), String> {
+    let (raw, _) = read_raw(path)?;
+    Ok(effective(&raw))
+}
+
+pub fn save_patch(path: &std::path::Path, patch: &Value) -> Result<(Value, Option<String>), String> {
+    check_patch(patch)?;
+    for _ in 0..2 {
+        let (mut raw, hash) = read_raw(path)?;
+        merge(&mut raw, patch);
+        let bytes = serde_json::to_vec_pretty(&raw).map_err(|e| e.to_string())?;
+        if crate::docs::write_version(path, &bytes, hash.as_deref()).map_err(|e| format!("保存设置失败：{e}"))? {
+            return Ok(effective(&raw));
+        }
+    }
+    Err("设置文件再次被修改，请重试".into())
 }
 
 /// 确保 `settings.json` 已经在磁盘上存在（从菜单打开设置文件时调用）；已存在时原样保留
@@ -189,7 +220,11 @@ pub fn ensure_file(path: &std::path::Path, current: &Value) -> Result<(), String
     }
     let mut bytes = serde_json::to_vec_pretty(current).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
-    crate::util::write_atomic(path, &bytes).map_err(|e| format!("创建设置文件失败：{e}"))
+    match crate::util::create_atomic(path, &bytes) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(format!("创建设置文件失败：{e}")),
+    }
 }
 
 #[cfg(test)]
@@ -293,6 +328,30 @@ mod tests {
     }
 
     #[test]
+    fn menu_patch_preserves_raw_config_and_reports_template_error() {
+        let dir = std::env::temp_dir().join(format!("postil-settings-patch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("settings.json");
+        let raw = json!({"future": [7], "comments": {"promptTemplate": "{if items}custom"}, "appearance": {"contentWidth": 1111}});
+        std::fs::write(&f, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let (applied, warning) = save_patch(&f, &json!({"editor":{"wordWrap":false}})).unwrap();
+        assert_eq!(applied["appearance"]["contentWidth"], 1111);
+        assert_eq!(applied["comments"]["promptTemplate"], "");
+        assert!(warning.unwrap().contains("comments.promptTemplate"));
+        let mut expected = raw;
+        expected["editor"] = json!({"wordWrap":false});
+        assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&f).unwrap()).unwrap(), expected);
+        std::fs::write(&f, b"{ bad").unwrap();
+        assert!(save_patch(&f, &json!({"editor":{"wordWrap":true}})).is_err());
+        assert_eq!(std::fs::read(&f).unwrap(), b"{ bad");
+        assert!(!crate::docs::write_version(&f, b"{}", None).unwrap());
+        assert!(!crate::docs::write_version(&f, b"{}", Some("stale")).unwrap());
+        assert_eq!(std::fs::read(&f).unwrap(), b"{ bad");
+        std::fs::remove_file(f).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn general_language_and_strict_load() {
         let mut v = json!({ "general": { "language": "en" } });
         sanitize(&mut v);
@@ -309,7 +368,7 @@ mod tests {
         // 不存在时返回默认值
         let (v0, adj0) = load_strict(&f).unwrap();
         assert_eq!(v0, defaults());
-        assert!(!adj0);
+        assert!(adj0.is_none());
 
         // ensure_file 写出默认设置，已存在时不覆盖
         ensure_file(&f, &v0).unwrap();
@@ -317,14 +376,14 @@ mod tests {
         std::fs::write(&f, "{\n  \"appearance\": { \"scheme\": \"dark\", \"contentWidth\": 960 }\n}\n").unwrap();
         ensure_file(&f, &v0).unwrap();
         let (v1, adj1) = load_strict(&f).unwrap();
-        assert!(!adj1);
+        assert!(adj1.is_none());
         assert_eq!(v1["appearance"]["scheme"], json!("dark"));
         assert_eq!(v1["appearance"]["contentWidth"], json!(960));
 
         // 带 BOM 且有越界项：成功解析并标记 adjusted = true
         std::fs::write(&f, "\u{FEFF}{\"appearance\":{\"contentWidth\":99999}}").unwrap();
         let (v2, adj2) = load_strict(&f).unwrap();
-        assert!(adj2);
+        assert!(adj2.is_some());
         assert_eq!(v2["appearance"]["contentWidth"], json!(WIDTH_MAX));
 
         // 语法错误或顶层非对象：报错

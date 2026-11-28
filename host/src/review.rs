@@ -1497,6 +1497,7 @@ fn new_generated(old: Option<&str>) -> String {
 #[serde(rename_all = "camelCase")]
 pub struct Info {
     pub path: String,
+    pub fingerprint: Option<String>,
     pub exists: bool,
     /// 是这份文档的、Postil 生成的审阅文件
     pub ours: bool,
@@ -1510,11 +1511,12 @@ pub struct Info {
 pub fn info(doc: &Path) -> Result<Info, String> {
     let rp = review_path(doc).ok_or("无效的文件路径")?;
     let path = crate::cli::path_string(&rp);
-    let Some(text) = read_text(&rp)? else { return Ok(Info { path, exists: false, ours: false, generated: None, items: 0, done: 0 }) };
-    let p = parse(&text);
+    let Some(bytes) = read_raw(&rp)? else { return Ok(Info { path, fingerprint: None, exists: false, ours: false, generated: None, items: 0, done: 0 }) };
+    let p = parse(&decode(&bytes));
     let live: Vec<&Entry> = p.entries.iter().filter(|e| !e.deleted).collect();
     Ok(Info {
         path,
+        fingerprint: Some(crate::docs::hash_bytes(&bytes)),
         exists: true,
         ours: ours_for(&p, doc),
         generated: p.generated.clone(),

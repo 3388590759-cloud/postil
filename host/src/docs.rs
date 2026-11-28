@@ -529,6 +529,23 @@ fn check(p: &Path, expect: Option<&str>) -> Check {
     }
 }
 
+/// 合并设置时复用文档保存的替换前检查。false 表示需要重新读取磁盘。
+pub(crate) fn write_version(path: &Path, bytes: &[u8], expected: Option<&str>) -> Result<bool, String> {
+    if let Some(hash) = expected {
+        match write_checked(path, bytes, &|| check(path, Some(hash))) {
+            Ok(()) => Ok(true),
+            Err(Fail::Refused(_)) => Ok(false),
+            Err(Fail::Io(e)) => Err(e),
+        }
+    } else {
+        match crate::util::create_atomic(path, bytes) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(io_msg(&e)),
+        }
+    }
+}
+
 /// 不核对、直接写（单元测试用）
 #[cfg(test)]
 fn write_doc_file(path: &Path, data: &[u8]) -> Result<(), String> {

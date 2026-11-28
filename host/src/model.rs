@@ -144,6 +144,8 @@ pub const CLOSED_MAX: usize = 25;
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portable_data_dir: Option<String>,
     #[serde(default)]
     pub version: u32,
     /// 按最近激活排序：最后一个是最近激活的窗口

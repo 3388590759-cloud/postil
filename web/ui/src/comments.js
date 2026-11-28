@@ -374,6 +374,11 @@ export class Comments {
     if (msg) toast(msg, { action: { label: '撤销', run: () => this.undo(entry) } });
   }
 
+  clearHistory() {
+    this.undoStack.splice(0).forEach((entry) => entry.dispose?.());
+    this.applied.clear();
+  }
+
   canUndo() { return this.undoStack.length > 0; }
 
   /** 撤销最近一次（或指定的）批注操作；写入失败时保留记录，恢复可写后仍可重试 */

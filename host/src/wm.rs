@@ -289,6 +289,12 @@ pub fn startup<R: Runtime>(app: &AppHandle<R>, req: OpenRequest) -> Result<(), S
         .collect();
     let mut restored = 0;
     if let Some(s) = session {
+        let welcome = crate::util::path_key(&crate::welcome::welcome_doc_string(&core.paths));
+        if s.windows.iter().flat_map(|w| &w.tabs).filter_map(|t| t.path.as_deref()).any(|p| crate::util::path_key(p) == welcome) {
+            if let Err(e) = crate::welcome::ensure(&core.paths, false, None) {
+                crate::log_err!("恢复欢迎文档时准备资源失败：{e}");
+            }
+        }
         let n = s.windows.len();
         for (i, w) in s.windows.into_iter().enumerate() {
             // 没有标签也没有工作区的窗口只恢复最上层那个
@@ -320,7 +326,7 @@ pub fn startup<R: Runtime>(app: &AppHandle<R>, req: OpenRequest) -> Result<(), S
         open(app, req, None)?;
     } else if restored == 0 {
         if fresh {
-            match crate::welcome::ensure(&core.paths, false) {
+            match crate::welcome::ensure(&core.paths, false, None) {
                 Ok(res) => {
                     let _ = app.asset_protocol_scope().allow_directory(crate::welcome::welcome_dir(&core.paths), true);
                     let tab = make_tab(&core, &res.path, None);

@@ -159,9 +159,33 @@ mgr.hooks.showComments = (v) => { if (v === activeView()) sidebar.showPanel('com
 mgr.hooks.isWelcome = (p) => isWelcomePath(p);
 mgr.hooks.welcomeAction = (act, anchorEl) => handleWelcomeAction(act, anchorEl);
 
+// 旧便携会话未记录数据根。仅在用户点选后换掉缺失的旧标签。
+mgr.hooks.portableReplacement = (view) => {
+  if (!init?.portable || view.error !== '文件不存在') return null;
+  const path = pathKey(view.tab.path).replaceAll('/', '\\');
+  let target = null;
+  if (path.endsWith('\\data\\welcome\\欢迎使用 postil.md')) target = init.welcomePath;
+  else if (path.endsWith('\\data\\settings.json')) target = init.settingsPath;
+  if (!target || pathKey(target) === pathKey(view.tab.path)) return null;
+  return { target, open: async () => {
+    const opened = isWelcomePath(target) ? await openWelcome() : await openSettingsFile();
+    if (opened && !view.dirty && !view.pendingBackup) await mgr.close(view.tab.id, { record: false });
+  } };
+};
+
 function isWelcomePath(p) {
   return !!(init && init.welcomePath && p && pathKey(p) === pathKey(init.welcomePath));
 }
+
+mgr.hooks.settingsReloaded = async (p, reason) => {
+  if (!isSettingsPath(p)) return;
+  try {
+    const r = await invoke('reload_settings');
+    if (r.warning || r.changed || reason === 'manual') {
+      toast(r.warning || '设置已从磁盘重新加载', { error: !!r.warning, ms: r.warning ? 5000 : 2400 });
+    }
+  } catch (e) { toast(`${e}，仍使用之前的设置`, { error: true, ms: 5000 }); }
+};
 
 function isSettingsPath(p) {
   return !!(init && init.settingsPath && p && pathKey(p) === pathKey(init.settingsPath));
@@ -222,21 +246,12 @@ function applyWatchModes(modes) {
 }
 
 /** 磁盘上的文档发生了外部变化（Rust 200ms 防抖或轮询上报）：逐个匹配的标签检查并按需静默重载 */
-function docsChanged({ paths }) {
+function docsChanged({ paths, welcomeReset }) {
   const keys = new Set((paths || []).map(pathKey));
   for (const t of mgr.tabs) {
     if (!t.view || !t.path || !keys.has(pathKey(t.path))) continue;
-    const isCfg = isSettingsPath(t.path);
-    const p = t.view.checkExternal({ reason: 'watch' });
-    // 外部编辑器改了正打开着的 settings.json：只在磁盘相对本窗口确有外部变化时热重载，避免保存非法 JSON 后重复提示
-    if (isCfg) {
-      Promise.resolve(p).then((updated) => {
-        if (!updated) return;
-        invoke('reload_settings').then((r) => {
-          if (r && r.changed) toast(r.adjusted ? '设置已从磁盘重新加载（部分无效项已回退默认值）' : '设置已从磁盘重新加载', { ms: 2400 });
-        }, (e) => toast(`${e}，仍使用之前的设置`, { error: true, ms: 5000 }));
-      });
-    }
+    if (welcomeReset && t.view.isWelcome()) t.view.cmts.clearHistory();
+    t.view.checkExternal({ reason: 'watch' });
   }
 }
 
@@ -304,6 +319,7 @@ async function manualReload(v) {
     discard = true;
   }
   const changed = await v.checkExternal({ force: true, discard, reason: 'manual' });
+  if (isSettingsPath(v.tab.path)) return changed;
   if (changed) toast('已重新加载', { ms: 1400 });
   else if (!v.externalState) toast('已是最新版本', { ms: 1400 });
   return changed;
@@ -506,31 +522,50 @@ async function fileTypesMenu(at = $('#menu-btn'), opts = { align: 'right' }) {
 async function openWelcome({ reset = false } = {}) {
   const openTab = init && init.welcomePath ? mgr.byPath(init.welcomePath) : null;
   if (reset) {
+    let diskReset = false;
     if (openTab && openTab.view) openTab.view.holdAutoSave(true);
     try {
+      const info = await invoke('review_info', { path: init.welcomePath });
+      const deleting = info.exists && info.ours;
       const r = await choose({
         title: '重置欢迎文档？',
-        message: '将恢复内置的《欢迎使用 Postil.md》原文和两条示例批注，你对欢迎文档的修改会被覆盖。',
+        message: '将恢复内置的《欢迎使用 Postil.md》原文和两条示例批注，你对欢迎文档的修改会被覆盖。'
+          + (deleting ? `同时将删除《${basename(info.path)}》，其中的手写笔记也会删除。` : ''),
         buttons: [{ id: 'reset', label: '重置并打开', danger: true }, { id: 'cancel', label: '取消', primary: true }],
         cancel: 'cancel',
       });
       if (r !== 'reset') return null;
+      const view = openTab?.view;
+      const version = view?.editor?.version ?? 0;
+      if (view) {
+        clearTimeout(view.backupTimer);
+        view.backupTimer = 0;
+        await Promise.all([view.saving, view.writingBackup?.catch(() => {}), view.cmts.busy, view.checkingBackup]);
+      }
       const cur = mgr.active();
       if (cur && !cur.path) mgr.replaceStart = cur.id;
-      const res = await invoke('open_welcome', { reset: true });
+      const res = await invoke('open_welcome', { reset: true, expectedReview: deleting ? info.fingerprint : null });
+      diskReset = true;
       const t = mgr.byPath(res.path);
       if (t && t.view) {
-        await t.view.checkExternal({ force: true, discard: true, reason: 'welcome-reset' });
+        t.view.cmts.clearHistory();
+        const keepInput = t.view.dirty && (t.view.editor?.version ?? 0) !== version;
+        if (!keepInput) await t.view.clearWelcomeBackup();
+        await t.view.checkExternal({ force: true, discard: !keepInput, reason: 'welcome-reset', ver: version });
         await t.view.cmts.load();
       }
       toast('已重置欢迎文档与示例批注', { ms: 2200 });
       return res;
     } catch (e) {
       mgr.replaceStart = null;
-      toast(`重置欢迎文档失败：${e}`, { error: true, ms: 5000 });
+      const status = diskReset ? '原文与示例批注已恢复，清理当前标签失败，请重试' : '重置欢迎文档失败';
+      toast(`${status}：${e}`, { error: true, ms: 5000 });
       return null;
     } finally {
-      if (openTab && openTab.view && !openTab.view.disposed) openTab.view.holdAutoSave(false);
+      if (openTab?.view && !openTab.view.disposed) {
+        openTab.view.holdAutoSave(false);
+        if (openTab.view.dirty) openTab.view.scheduleBackup();
+      }
     }
   }
   const cur = mgr.active();

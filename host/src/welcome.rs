@@ -50,83 +50,119 @@ fn meta_path(paths: &Paths) -> PathBuf {
     welcome_dir(paths).join(META_NAME)
 }
 
-fn read_meta(path: &Path) -> Meta {
-    fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
-}
-
-fn write_meta(path: &Path, meta: &Meta) {
-    if let Ok(b) = serde_json::to_vec_pretty(meta) {
-        let _ = crate::util::write_atomic(path, &b);
+fn previous(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match crate::docs::read_retry(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("读取{}失败：{e}", path.display())),
     }
 }
 
-/// 物化内置欢迎文档到 `<data_dir>/welcome/`：
-/// - `reset = false`：文件不存在时新建（连同图标和两条示例批注）；若用户未改动过且版本升级了内置内容，自动刷新；用户改过则绝不覆盖（PRD 原则 2）
-/// - `reset = true`：恢复内置原文、图标与两条示例批注；若存在由 Postil 生成的审阅文件则一并清理，避免旧勾选立即把示例批注同步为已解决
-pub fn ensure(paths: &Paths, reset: bool) -> Result<EnsureResult, String> {
-    let dir = welcome_dir(paths);
-    fs::create_dir_all(dir.join("assets")).map_err(|e| format!("无法创建欢迎文档目录：{e}"))?;
-
-    let doc_path = welcome_doc_path(paths);
-    let icon_path = dir.join(ICON_REL);
-    let mp = meta_path(paths);
-    let mut meta = read_meta(&mp);
-
-    let builtin_doc_hash = crate::docs::hash_bytes(DOC_BYTES);
-    let builtin_cmt_hash = crate::docs::hash_bytes(COMMENTS_BYTES);
-
-    // 图标缺失或重置时补写
-    if reset || !icon_path.is_file() {
-        crate::util::write_atomic(&icon_path, ICON_BYTES).map_err(|e| format!("写入欢迎文档图标失败：{e}"))?;
+fn confirmed_review(doc: &Path, expected: Option<&str>) -> Result<Option<PathBuf>, String> {
+    let info = crate::review::info(doc)?;
+    if !info.exists { return Ok(None); }
+    if info.ours && info.fingerprint.as_deref() != expected {
+        return Err("审阅文件在确认期间有变化，请重新确认重置".into());
     }
+    Ok(info.ours.then(|| PathBuf::from(info.path)))
+}
 
-    let existed = doc_path.is_file();
-    let disk_doc_hash = if existed { fs::read(&doc_path).ok().map(|b| crate::docs::hash_bytes(&b)) } else { None };
-    let upgrade_doc = existed
-        && !meta.doc_hash.is_empty()
-        && disk_doc_hash.as_deref() == Some(meta.doc_hash.as_str())
-        && meta.doc_hash != builtin_doc_hash;
+struct Change<'a> {
+    path: &'a Path,
+    old: Option<&'a [u8]>,
+    new: &'a [u8],
+}
 
-    let mut wrote_doc = false;
-    if reset || !existed || upgrade_doc {
-        crate::util::write_atomic(&doc_path, DOC_BYTES).map_err(|e| format!("写入欢迎文档失败：{e}"))?;
-        meta.doc_hash = builtin_doc_hash;
-        wrote_doc = true;
-    }
-
-    // 批注写入走同一把 `.postil/.lock` 锁，避免与前端或外部工具并发冲突
-    let mut wrote_comments = false;
-    let fresh_doc = !existed;
-    let cmt_path = crate::comments::sidecar_path(&doc_path).ok_or("无效的欢迎文档路径")?;
-    let need_cmt_check = reset || fresh_doc || (!meta.comments_hash.is_empty() && meta.comments_hash != builtin_cmt_hash);
-    if need_cmt_check {
-        let _lock = crate::comments::lock(&doc_path)?;
-        let cmt_exists = cmt_path.is_file();
-        let disk_cmt_hash = if cmt_exists { fs::read(&cmt_path).ok().map(|b| crate::docs::hash_bytes(&b)) } else { None };
-        let upgrade_cmt = cmt_exists
-            && !meta.comments_hash.is_empty()
-            && disk_cmt_hash.as_deref() == Some(meta.comments_hash.as_str())
-            && meta.comments_hash != builtin_cmt_hash;
-        if reset || (fresh_doc && !cmt_exists) || upgrade_cmt {
-            crate::util::write_atomic(&cmt_path, COMMENTS_BYTES).map_err(|e| format!("写入示例批注失败：{e}"))?;
-            meta.comments_hash = builtin_cmt_hash;
-            wrote_comments = true;
-        }
-        // 重置时清掉本应用生成的审阅文件，防止下次打开时旧的 [x] 把刚恢复的示例批注同步为已解决
-        if reset {
-            if let Ok(info) = crate::review::info(&doc_path) {
-                if info.exists && info.ours {
-                    let _ = fs::remove_file(&info.path);
+fn rollback(changes: &[Change<'_>], mut error: String) -> String {
+    for c in changes.iter().rev() {
+        let result = match c.old {
+            Some(bytes) => crate::util::write_atomic(c.path, bytes),
+            None => fs::remove_file(c.path),
+        };
+        if let Err(e) = result {
+            error.push_str(&format!("。还原 {} 失败：{e}", c.path.display()));
+            if let Some(bytes) = c.old {
+                let copy = c.path.with_extension(format!("recovery-{}", crate::util::now_ms()));
+                match crate::util::create_atomic(&copy, bytes) {
+                    Ok(()) => error.push_str(&format!("，原件已保存在 {}", copy.display())),
+                    Err(e) => error.push_str(&format!("，保存原件也失败：{e}")),
                 }
             }
         }
     }
+    error
+}
 
-    if wrote_doc || wrote_comments {
-        write_meta(&mp, &meta);
+/// 普通打开只升级仍为内置原件的资源。重置时在同一把批注锁内处理整组文件。
+pub fn ensure(paths: &Paths, reset: bool, expected_review: Option<&str>) -> Result<EnsureResult, String> {
+    let dir = welcome_dir(paths);
+    let doc = welcome_doc_path(paths);
+    let icon = dir.join(ICON_REL);
+    let meta_path = meta_path(paths);
+    let sidecar = crate::comments::sidecar_path(&doc).ok_or("无效的欢迎文档路径")?;
+    let doc_hash = crate::docs::hash_bytes(DOC_BYTES);
+    let comments_hash = crate::docs::hash_bytes(COMMENTS_BYTES);
+    let mut result = EnsureResult { path: path_string(&doc), wrote_doc: false, wrote_comments: false };
+    if !reset && doc.is_file() && icon.is_file() {
+        if let Some(meta) = previous(&meta_path)?.and_then(|b| serde_json::from_slice::<Meta>(&b).ok()) {
+            if meta.doc_hash == doc_hash && meta.comments_hash == comments_hash { return Ok(result); }
+        }
     }
+    fs::create_dir_all(dir.join("assets")).map_err(|e| format!("无法创建欢迎文档目录：{e}"))?;
+    let _lock = crate::comments::lock(&doc)?;
+    if reset { confirmed_review(&doc, expected_review)?; }
 
-    Ok(EnsureResult { path: path_string(&doc_path), wrote_doc, wrote_comments })
+    let old_doc = previous(&doc)?;
+    let old_icon = previous(&icon)?;
+    let old_meta = previous(&meta_path)?;
+    let mut meta = old_meta.as_deref().and_then(|b| serde_json::from_slice::<Meta>(b).ok()).unwrap_or_default();
+    let old_comments = previous(&sidecar)?;
+    let untouched = |bytes: &Option<Vec<u8>>, hash: &str| bytes.as_ref().is_some_and(|b| crate::docs::hash_bytes(b) == hash);
+    let partial = old_meta.is_none() && old_doc.as_deref() == Some(DOC_BYTES) && old_icon.as_deref() == Some(ICON_BYTES);
+    let install_doc = reset || old_doc.is_none() || (meta.doc_hash != doc_hash && untouched(&old_doc, &meta.doc_hash));
+    let install_comments = reset || ((old_doc.is_none() || partial) && old_comments.is_none())
+        || (meta.comments_hash != comments_hash && untouched(&old_comments, &meta.comments_hash));
+    let mut changes = Vec::new();
+    if (reset || old_icon.is_none()) && old_icon.as_deref() != Some(ICON_BYTES) {
+        changes.push(Change { path: &icon, old: old_icon.as_deref(), new: ICON_BYTES });
+    }
+    if install_doc || partial {
+        meta.doc_hash = doc_hash;
+        if old_doc.as_deref() != Some(DOC_BYTES) {
+            changes.push(Change { path: &doc, old: old_doc.as_deref(), new: DOC_BYTES });
+            result.wrote_doc = true;
+        }
+    }
+    if install_comments {
+        meta.comments_hash = comments_hash;
+        if old_comments.as_deref() != Some(COMMENTS_BYTES) {
+            changes.push(Change { path: &sidecar, old: old_comments.as_deref(), new: COMMENTS_BYTES });
+            result.wrote_comments = true;
+        }
+    }
+    let metadata = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
+    if (install_doc || install_comments) && old_meta.as_deref() != Some(metadata.as_slice()) {
+        changes.push(Change { path: &meta_path, old: old_meta.as_deref(), new: &metadata });
+    }
+    for (index, c) in changes.iter().enumerate() {
+        if let Err(e) = crate::util::write_atomic(c.path, c.new) {
+            return Err(rollback(&changes[..index], format!("写入 {} 失败：{e}", c.path.display())));
+        }
+    }
+    if reset {
+        let remove = confirmed_review(&doc, expected_review).and_then(|review| {
+            if let Some(path) = review {
+                if let Err(e) = fs::remove_file(&path) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(format!("无法删除 {}：{e}。请关闭占用文件的程序后重试", path.display()));
+                    }
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = remove { return Err(rollback(&changes, e)); }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -166,7 +202,7 @@ mod tests {
     #[test]
     fn ensure_preserves_user_edits_and_reset_restores() {
         let p = tmp_paths("ensure");
-        let r1 = ensure(&p, false).unwrap();
+        let r1 = ensure(&p, false, None).unwrap();
         assert!(r1.wrote_doc && r1.wrote_comments);
         let doc = welcome_doc_path(&p);
         assert!(doc.is_file());
@@ -178,7 +214,7 @@ mod tests {
         fs::write(&doc, "# 我的笔记\n").unwrap();
         let cmt = crate::comments::sidecar_path(&doc).unwrap();
         fs::remove_file(&cmt).unwrap();
-        let r2 = ensure(&p, false).unwrap();
+        let r2 = ensure(&p, false, None).unwrap();
         assert!(!r2.wrote_doc && !r2.wrote_comments);
         assert_eq!(fs::read_to_string(&doc).unwrap(), "# 我的笔记\n");
         assert!(!cmt.exists());
@@ -189,7 +225,7 @@ mod tests {
         let rev_path = doc.with_file_name("欢迎使用 Postil.review.md");
         fs::write(&rev_path, "---\npostil-review: 1\nfile: 欢迎使用 Postil.md\n---\n\n- [x] **c_welcome_01** 演示\n").unwrap();
 
-        let r3 = ensure(&p, true).unwrap();
+        let r3 = ensure(&p, true, crate::review::info(&doc).unwrap().fingerprint.as_deref()).unwrap();
         assert!(r3.wrote_doc && r3.wrote_comments);
         assert!(fs::read_to_string(&doc).unwrap().contains("# 欢迎使用 Postil"));
         assert!(!rev_path.exists(), "重置时应清除旧审阅文件");
@@ -200,16 +236,52 @@ mod tests {
     }
 
     #[test]
+    fn unfinished_install_is_repaired_but_deliberately_removed_comments_stay_removed() {
+        let p = tmp_paths("partial");
+        let doc = welcome_doc_path(&p);
+        let icon = welcome_dir(&p).join(ICON_REL);
+        let sidecar = crate::comments::sidecar_path(&doc).unwrap();
+        fs::create_dir_all(icon.parent().unwrap()).unwrap();
+        fs::write(doc, DOC_BYTES).unwrap();
+        fs::write(icon, ICON_BYTES).unwrap();
+        assert!(ensure(&p, false, None).unwrap().wrote_comments);
+        assert_eq!(fs::read(&sidecar).unwrap(), COMMENTS_BYTES);
+        fs::remove_file(&sidecar).unwrap();
+        assert!(!ensure(&p, false, None).unwrap().wrote_comments);
+        assert!(!sidecar.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rolls_back_document_when_writing_comments_fails() {
+        let p = tmp_paths("rollback");
+        ensure(&p, false, None).unwrap();
+        let doc = welcome_doc_path(&p);
+        let sidecar = crate::comments::sidecar_path(&doc).unwrap();
+        fs::write(&doc, b"# before").unwrap();
+        fs::write(&sidecar, b"custom").unwrap();
+        let original = fs::metadata(&sidecar).unwrap().permissions();
+        let mut ro = original.clone();
+        ro.set_readonly(true);
+        fs::set_permissions(&sidecar, ro).unwrap();
+        let result = ensure(&p, true, None);
+        fs::set_permissions(&sidecar, original).unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read(doc).unwrap(), b"# before");
+        assert_eq!(fs::read(sidecar).unwrap(), b"custom");
+    }
+
+    #[test]
     fn upgrade_refreshes_untouched_welcome_doc() {
         let p = tmp_paths("upgrade");
-        ensure(&p, false).unwrap();
+        ensure(&p, false, None).unwrap();
         let doc = welcome_doc_path(&p);
         // 模拟上一版写入了旧内容，且用户没改动过
         let old = b"# old welcome\n";
         fs::write(&doc, old).unwrap();
         let old_hash = crate::docs::hash_bytes(old);
-        write_meta(&meta_path(&p), &Meta { doc_hash: old_hash, comments_hash: crate::docs::hash_bytes(COMMENTS_BYTES) });
-        let r = ensure(&p, false).unwrap();
+        fs::write(meta_path(&p), serde_json::to_vec(&Meta { doc_hash: old_hash, comments_hash: crate::docs::hash_bytes(COMMENTS_BYTES) }).unwrap()).unwrap();
+        let r = ensure(&p, false, None).unwrap();
         assert!(r.wrote_doc);
         assert!(fs::read_to_string(&doc).unwrap().contains("# 欢迎使用 Postil"));
         let _ = fs::remove_dir_all(&p.data_dir);

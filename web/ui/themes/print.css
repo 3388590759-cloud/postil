@@ -17,7 +17,7 @@
   html.export-prepare .doc:not(.export-target),
   .doc .pane-source, .doc .rail, .doc .doc-banner,
   .cmt-tools, .cmt-blockbtn, .cmt-composer, .cmt-ins,
-  .code-copy, .welcome-actions, details.front-matter { display: none !important; }
+  .code-copy, #views > .doc.is-welcome .welcome-actions, details.front-matter { display: none !important; }
   body > #main, body > #main > #views, body.exported > .postil-main {
     display: block !important;
     position: static !important;

@@ -689,7 +689,7 @@ html.export-prepare .cmt-tools,
 html.export-prepare .cmt-blockbtn,
 html.export-prepare .cmt-composer,
 html.export-prepare .cmt-ins,
-html.export-prepare .welcome-actions { display: none !important; }
+html.export-prepare #views > .doc.is-welcome .welcome-actions { display: none !important; }
 html.export-prepare .doc.export-target .pane-read { display: block !important; }
 html.export-prepare .doc.export-target .pane-read > .content { zoom: 1 !important; margin-right: 0 !important; }
 html.export-prepare .content ::selection { background: transparent !important; }
@@ -727,7 +727,7 @@ html.export-capture body > #linktip,
 html.export-capture .lightbox,
 html.export-capture .doc:not(.export-target),
 html.export-capture .code-copy,
-html.export-capture .welcome-actions,
+html.export-capture #views > .doc.is-welcome .welcome-actions,
 html.export-capture details.front-matter { display: none !important; }
 html.export-capture body > #main,
 html.export-capture body > #main > #views,

@@ -138,7 +138,7 @@ def t_welcome_comments_interaction(app: Postil):
     ok = page.evaluate("() => window.__postil.cm().applySuggestion('c_welcome_02')")
     assert ok is True
     wait_for(lambda: Postil.active(page)["dirty"] is True, what="应用建议后进入未保存状态")
-    assert "页边划选批注并一键交给 AI" in page.evaluate("() => window.__postil.mgr.active().view.text()")
+    assert "在 Postil 里审阅 AI 文档时，可以选中原文添加批注，再把意见交给 AI。直接点击右侧第二张卡片" in page.evaluate("() => window.__postil.mgr.active().view.text()")
     cm_after = page.evaluate("() => window.__postil.comments()")
     assert cm_after["counts"]["open"] == 1 and cm_after["counts"]["resolved"] == 1, cm_after["counts"]
 
@@ -331,6 +331,124 @@ def t_settings_json_channel(app: Postil):
     page.keyboard.press("Control+W")
 
 
+@case("V0.5.0 普通文档的 welcome-actions 正文可查找、批注及导出")
+def t_normal_doc_export(app: Postil):
+    import fitz
+    from PIL import Image, ImageChops
+    p = next(iter(app.windows(1).values()))
+    doc = WORK / "docs" / "enrolment.md"
+    marker = "Registration closes in September."
+    raw = f'# Dates\n\n<div class="welcome-actions"><p>{marker}</p></div>\n'
+    doc.write_text(raw, encoding="utf8")
+    app.send(str(doc))
+    Postil.wait_loaded(p, doc.name)
+    p.keyboard.press("Control+f")
+    p.locator("#find-input").fill(marker)
+    wait_for(lambda: p.evaluate("() => window.__postil.find().count") == 1)
+    p.keyboard.press("Escape")
+    quote = p.evaluate("""() => {
+      const v = window.__postil.mgr.active().view;
+      const r = new Range();
+      r.selectNodeContents(v.content.querySelector('.welcome-actions p'));
+      return v.cmts.anchorForRange(r)?.anchor?.quote;
+    }""")
+    assert quote == marker, quote
+    stats = Postil.active(p)["stats"]
+    p.evaluate("() => window.__postil.useExportClipboard(() => {})")
+    rich = p.evaluate("() => window.__postil.exportRich()")
+    assert marker in rich["html"] and marker in rich["text"]
+    html = doc.with_suffix(".html")
+    pdf = doc.with_suffix(".pdf")
+    assert p.evaluate("s => window.__postil.exportHtml(s)", str(html))
+    assert marker in html.read_text(encoding="utf8")
+    assert p.evaluate("s => window.__postil.exportPdf(s)", str(pdf))
+    with fitz.open(pdf) as saved:
+        assert marker in "".join(pg.get_text() for pg in saved)
+    def image(path):
+        assert p.evaluate("s => window.__postil.exportLongImage({scope:'all',dest:'file',path:s})", str(path))
+        with Image.open(path) as im:
+            return im.convert("RGB")
+    rendered = image(doc.with_suffix(".png"))
+    doc.write_text(raw.replace("welcome-actions", "ordinary"), encoding="utf8")
+    wait_for(lambda: p.locator(".doc.active .ordinary p").count())
+    expected = image(doc.with_name("ordinary.png"))
+    assert rendered.size == expected.size and ImageChops.difference(rendered, expected).getbbox() is None
+    assert Postil.active(p)["stats"] == stats
+    p.keyboard.press("Control+w")
+
+
+
+@case("V0.5.0 设置回归：完整保留外部字段，手动重载跨窗应用，损坏原稿可继续修正")
+def t_settings_preserve(app: Postil):
+    from test_f1 import close_window
+    p = next(iter(app.windows(1).values()))
+    label = p.evaluate("() => window.__postil.label")
+    p.evaluate("() => window.__postil.run('newWindow')")
+    peer = next(q for k, q in app.windows(2).items() if k != label)
+    sf = Path(p.evaluate("() => window.__postil.paths().settings"))
+    raw = {"appearance": {"contentWidth": 1111}, "comments": {"promptTemplate": "个人模板"}, "future": {"mode": 7}}
+    try:
+        sf.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf8")
+        p.keyboard.press("Control+,")
+        Postil.wait_loaded(p, "settings.json")
+        for q in (p, peer):
+            wait_for(lambda: q.evaluate("() => window.__postil.appearance().width") == 1111)
+        p.evaluate("() => window.__postil.run('wordWrap')")
+        after = json.loads(sf.read_text(encoding="utf8"))
+        assert after == dict(raw, editor={"wordWrap": False}), after
+        p.evaluate("() => window.__postil.run('autoReload')")
+        wait_for(lambda: not p.evaluate("() => window.__postil.settings().follow.autoReload"))
+        after["appearance"]["contentWidth"] = 1180
+        after["follow"] = {"autoReload": True}
+        sf.write_text(json.dumps(after), encoding="utf8")
+        wait_for(lambda: p.evaluate("() => window.__postil.mgr.active().view.externalState === 'pending'"))
+        p.evaluate("() => window.__postil.reload()")
+        for q in (p, peer):
+            wait_for(lambda: q.evaluate("() => window.__postil.appearance().width === 1180 && window.__postil.settings().follow.autoReload"))
+        sf.write_text("{ invalid", encoding="utf8")
+        p.evaluate("() => window.__postil.run('wordWrap')")
+        assert sf.read_bytes() == b"{ invalid"
+        assert p.evaluate("() => window.__postil.appearance().width") == 1180
+        after["comments"]["promptTemplate"] = "{if items}custom"
+        sf.write_text(json.dumps(after), encoding="utf8")
+        wait_for(lambda: "comments.promptTemplate" in p.locator("#toast").text_content())
+        assert json.loads(sf.read_text(encoding="utf8"))["comments"]["promptTemplate"] == "{if items}custom"
+        assert p.evaluate("() => window.__postil.settings().comments.promptTemplate") == ""
+    finally:
+        sf.write_text(json.dumps(raw), encoding="utf8")
+        close_window(peer)
+        app.windows(1)
+        p.keyboard.press("Control+w")
+
+
+@case("V0.5.0 欢迎重置回归：取消及确认期间新增的审阅笔记必须保留")
+def t_reset_review_change(app: Postil):
+    p = next(iter(app.windows(1).values()))
+    p.evaluate("() => window.__postil.run('welcome')")
+    wp = Path(Postil.wait_loaded(p, "欢迎使用 Postil.md")["path"])
+    rev = wp.with_suffix(".review.md")
+    content = f"---\npostil-review: 1\nfile: {wp.name}\n---\n\n我的独立笔记\n"
+    rev.write_text(content, encoding="utf8")
+
+    def begin():
+        p.evaluate("() => { window.__pendingReset = window.__postil.run('resetWelcome'); }")
+        wait_for(lambda: p.evaluate("() => window.__postil.dialog()?.title"))
+        return p.evaluate("() => window.__postil.dialog().message")
+
+    def answer(choice):
+        p.evaluate("v => window.__postil.answer(v)", choice)
+        return p.evaluate("() => window.__pendingReset")
+
+    assert rev.name in begin()
+    assert answer("cancel") is None and rev.read_text(encoding="utf8") == content
+    assert "手写笔记" in begin()
+    with rev.open("a", encoding="utf8") as f:
+        f.write("确认后新增")
+    assert answer("reset") is None and "确认后新增" in rev.read_text(encoding="utf8")
+    assert rev.name in begin()
+    assert answer("reset") and not rev.exists()
+
+
 @case("§6.4 关于 Postil 与一页纸隐私说明对话框")
 def t_about_and_privacy(app: Postil):
     page = next(iter(app.windows(1).values()))
@@ -339,7 +457,7 @@ def t_about_and_privacy(app: Postil):
     dlg = wait_for(lambda: page.evaluate("() => window.__postil.dialog()"), what="关于 Postil 对话框")
     assert dlg["kind"] == "about" and dlg["title"] == "关于 Postil", dlg
     body = dlg["bodyText"]
-    for need in ("GPL-3.0", "不收集任何数据", "完全本地存储", "不主动联网", str(app.data_dir)):
+    for need in ("GPL-3.0", "不收集任何数据", "完全本地存储", "自动向图片来源站点请求图片", str(app.data_dir)):
         assert need in body, (need, body)
     page.keyboard.press("Escape")
     wait_for(lambda: page.evaluate("() => window.__postil.dialog() === null"), what="关闭关于对话框")
@@ -412,6 +530,9 @@ def main():
             t_help_menu_and_reset,
             t_shortcuts_dialog,
             t_settings_json_channel,
+            t_normal_doc_export,
+            t_settings_preserve,
+            t_reset_review_change,
             t_about_and_privacy,
             t_no_repeat_after_close_and_startpage_btn,
             t_fresh_with_file_arg_skips_welcome,

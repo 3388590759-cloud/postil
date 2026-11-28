@@ -82,6 +82,31 @@ pub fn fnv64(data: &[u8]) -> u64 {
 /// 临时文件名带进程号和序号，用 create_new 创建：同名文件已经在了（例如用户自己的 `x.tmp` 草稿）就换下一个，
 /// 绝不截断别人的文件。以点开头、带 .postil- 和 .tmp：和保存文档的临时文件一样被文件监视忽略
 pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    atomic_write_with(path, data, |tmp, dst| fs::rename(tmp, dst))
+}
+
+/// 仅当目标仍不存在时提交完整的新文件。
+pub fn create_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    atomic_write_with(path, data, |tmp, dst| {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+            let (from, to) = (wide(tmp), wide(dst));
+            if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            fs::hard_link(tmp, dst)?;
+            fs::remove_file(tmp)
+        }
+    })
+}
+
+fn atomic_write_with(path: &Path, data: &[u8], commit: impl Fn(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
     static SEQ: AtomicU32 = AtomicU32::new(0);
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
@@ -104,7 +129,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut last = None;
     // 杀毒软件或索引服务短暂占用目标文件时重试
     for _ in 0..10 {
-        match fs::rename(&tmp, path) {
+        match commit(&tmp, path) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 last = Some(e);

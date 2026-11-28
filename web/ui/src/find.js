@@ -7,7 +7,7 @@ import { $, textWalker, toast } from './util.js';
 
 // .callout-title .ct-en：提示卡片的英文标题，主题里隐藏着，不能算匹配（否则计数里有看不见的结果）。
 // 范围与主题一致：正文里同名、看得见的元素照常查找
-const SKIP = '.mermaid-src, .katex-mathml, .ln, .code-head, .doc-gate, .callout-title .ct-en, .welcome-actions, script, style';
+const SKIP = '.mermaid-src, .katex-mathml, .ln, .code-head, .doc-gate, .callout-title .ct-en, #views > .doc.is-welcome .welcome-actions, script, style';
 const LIMIT = 10000;
 const HL = !!(window.CSS && CSS.highlights && window.Highlight);
 

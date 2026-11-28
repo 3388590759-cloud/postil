@@ -184,6 +184,7 @@ impl State {
             }
         }
         Session {
+            portable_data_dir: None,
             version: 1,
             windows: order.into_iter().map(Win::snap).collect(),
             closed: self.closed.clone(),
@@ -203,6 +204,8 @@ pub struct Core {
     pub paths: Paths,
     /// settings.json 的内容（已合并默认值）
     pub settings: Mutex<serde_json::Value>,
+    /// 串行化设置文件的读取、替换和通知，避免旧快照晚于新设置生效。
+    pub settings_io: Mutex<()>,
     /// 本次启动时数据目录还没有任何会话或文件记录（用于 F13-01 首次启动自动打开欢迎文档）
     fresh_install: AtomicBool,
     state: Mutex<State>,
@@ -220,6 +223,39 @@ impl Core {
             s.sanitize();
             s
         });
+        let old_root = st.loaded.as_ref().and_then(|s| s.portable_data_dir.as_deref())
+            .filter(|root| paths.portable && path_key(root) != path_key(&crate::cli::path_string(&paths.data_dir)))
+            .map(std::path::PathBuf::from);
+        let relocated = |path: &str| -> Option<String> {
+            let old = old_root.as_ref()?;
+            for rel in [std::path::PathBuf::from("settings.json"), std::path::Path::new("welcome").join(crate::welcome::DOC_NAME)] {
+                if path_key(path) == path_key(&crate::cli::path_string(&old.join(&rel))) {
+                    return Some(crate::cli::path_string(&paths.data_dir.join(rel)));
+                }
+            }
+            None
+        };
+        if old_root.is_some() {
+            let remap_tab = |tab: &mut TabState| {
+                if let Some(new) = tab.path.as_deref().and_then(&relocated) { tab.path = Some(new); }
+            };
+            if let Some(s) = &mut st.loaded {
+                for w in &mut s.windows { w.tabs.iter_mut().for_each(&remap_tab); }
+                for record in &mut s.closed {
+                    match record {
+                        Closed::Tab { tab, .. } => remap_tab(tab),
+                        Closed::Window { window } => window.tabs.iter_mut().for_each(&remap_tab),
+                    }
+                }
+            }
+            for b in crate::backup::list(&paths.backup_dir()) {
+                if let Some(new) = relocated(&b.path) {
+                    if let Err(e) = crate::backup::relocate(&paths.backup_dir(), &b.id, &new) {
+                        crate::log_err!("更新便携草稿路径失败（{}）：{e}", b.path);
+                    }
+                }
+            }
+        }
         if let Some(s) = &st.loaded {
             st.closed = s.closed.clone();
         }
@@ -231,13 +267,16 @@ impl Core {
                 if !MODES.contains(&fs.mode.as_str()) {
                     fs.mode = "read".into();
                 }
+                if let Some(new) = relocated(&fs.path) { fs.path = new; }
                 st.files.insert(path_key(&fs.path), fs);
             }
         }
-        let settings = crate::settings::load(&paths.settings_file());
+        let settings = crate::settings::load_strict(&paths.settings_file())
+            .map(|(value, _)| value).unwrap_or_else(|_| crate::settings::defaults());
         Arc::new(Core {
             paths,
             settings: Mutex::new(settings),
+            settings_io: Mutex::new(()),
             fresh_install: AtomicBool::new(fresh),
             state: Mutex::new(st),
             saver: Mutex::new(None),
@@ -278,7 +317,11 @@ impl Core {
     pub fn save_now(&self) {
         let (session, files) = {
             let st = self.lock();
-            (st.session(), st.file_state_file())
+            let mut session = st.session();
+            if self.paths.portable {
+                session.portable_data_dir = Some(crate::cli::path_string(&self.paths.data_dir));
+            }
+            (session, st.file_state_file())
         };
         let _g = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(j) = serde_json::to_vec_pretty(&session) {

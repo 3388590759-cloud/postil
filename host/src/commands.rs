@@ -298,25 +298,33 @@ pub fn set_dirty<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, dirty:
 #[tauri::command]
 pub async fn save_doc<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, req: crate::docs::SaveReq) -> Result<crate::docs::SaveRes, String> {
     let path = req.path.clone();
-    let mut res = tauri::async_runtime::spawn_blocking(move || crate::docs::save_doc(&req)).await.map_err(|e| e.to_string())??;
-    if res.status == "saved" {
-        if let Some(dir) = Path::new(&path).parent() {
-            let _ = app.asset_protocol_scope().allow_directory(dir, true);
-        }
-        crate::log_info!("已保存 {path}（{}，{} 字节）", res.encoding, res.size);
-        wm::broadcast(&app, wm::EV_DOC_SAVED, json!({ "path": path, "hash": res.hash }), Some(window.label()));
-        // JSON 通道热生效（F13-03）：保存 settings.json 后立即重新读取并同步到所有窗口
-        let settings_path = path_string(&core(&app).paths.settings_file());
-        if crate::util::path_key(&path) == crate::util::path_key(&settings_path) {
-            match apply_settings_from_disk(&app) {
-                Ok((_, false, _)) => res.notice = Some("已保存，设置已生效".into()),
-                Ok((_, true, _)) => res.notice = Some("已保存，设置已生效（部分无效项已回退默认值）".into()),
+    let writer = app.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let c = core(&writer);
+        let config = crate::util::path_key(&req.path) == crate::util::path_key(&path_string(&c.paths.settings_file()));
+        let _guard = config.then(|| c.settings_io.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut res = crate::docs::save_doc(&req)?;
+        if config && res.status == "saved" {
+            match reload_settings_locked(&writer) {
+                Ok(r) => {
+                    res.notice_error = r.warning.is_some();
+                    res.notice = Some(r.warning.map_or_else(|| "已保存，设置已生效".into(), |w| format!("文件已保存，{w}")));
+                }
                 Err(e) => {
                     res.notice = Some(format!("文件已保存，但 {e}，仍使用之前的设置"));
                     res.notice_error = true;
                 }
             }
         }
+        Ok::<_, String>(res)
+    }).await.map_err(|e| e.to_string())??;
+    if res.status == "saved" {
+        if let Some(dir) = Path::new(&path).parent() {
+            let _ = app.asset_protocol_scope().allow_directory(dir, true);
+        }
+        crate::log_info!("已保存 {path}（{}，{} 字节）", res.encoding, res.size);
+        wm::broadcast(&app, wm::EV_DOC_SAVED, json!({ "path": path, "hash": res.hash }), Some(window.label()));
+
     }
     Ok(res)
 }
@@ -344,8 +352,8 @@ pub async fn backup_write<R: Runtime>(app: AppHandle<R>, backup: crate::backup::
 }
 
 #[tauri::command]
-pub fn backup_remove<R: Runtime>(app: AppHandle<R>, id: String) {
-    crate::backup::remove(&core(&app).paths.backup_dir(), &id);
+pub fn backup_remove<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), String> {
+    crate::backup::remove(&core(&app).paths.backup_dir(), &id)
 }
 
 /// 给标签找可以恢复的未保存内容（F3-05）；from：标签从别的窗口拖来时原标签的 id
@@ -364,49 +372,13 @@ pub fn get_settings<R: Runtime>(app: AppHandle<R>) -> Value {
 
 /// 修改设置：patch 深度合并进现有设置，写盘，通知所有窗口。超出范围、不能静默改回默认值的（太长的提示词模板）直接拒绝
 #[tauri::command]
-pub fn set_settings<R: Runtime>(app: AppHandle<R>, patch: Value) -> Result<Value, String> {
-    crate::settings::check_patch(&patch)?;
-    let c = core(&app);
-    let (v, scheme_before) = {
-        let mut s = c.settings.lock().unwrap_or_else(|e| e.into_inner());
-        let before = crate::settings::scheme(&s);
-        let mut candidate = s.clone();
-        crate::settings::merge(&mut candidate, &patch);
-        crate::settings::sanitize(&mut candidate);
-        let j = serde_json::to_vec_pretty(&candidate).map_err(|e| e.to_string())?;
-        crate::util::write_atomic(&c.paths.settings_file(), &j).map_err(|e| format!("保存设置失败：{e}"))?;
-        *s = candidate.clone();
-        (candidate, before)
-    };
-    // 明暗变了：所有窗口的标题栏一起切换（F12-06；页面由各窗口收到设置广播后自己切换）
-    let scheme = crate::settings::scheme(&v);
-    if scheme != scheme_before {
-        wm::apply_theme_all(&app, &scheme);
-    }
-    wm::broadcast(&app, wm::EV_SETTINGS, v.clone(), None);
-    Ok(v)
-}
-
-/// 从磁盘重新读取 `settings.json` 并同步到所有窗口：返回 `(新设置, 是否有无效项被修正, 相比内存设置是否变化)`
-fn apply_settings_from_disk<R: Runtime>(app: &AppHandle<R>) -> Result<(Value, bool, bool), String> {
-    let c = core(app);
-    let (v, adjusted) = crate::settings::load_strict(&c.paths.settings_file())?;
-    let (changed, scheme_changed) = {
-        let mut s = c.settings.lock().unwrap_or_else(|e| e.into_inner());
-        let ch = *s != v;
-        let sc = crate::settings::scheme(&s) != crate::settings::scheme(&v);
-        if ch {
-            *s = v.clone();
-        }
-        (ch, sc)
-    };
-    if scheme_changed {
-        wm::apply_theme_all(app, &crate::settings::scheme(&v));
-    }
-    if changed {
-        wm::broadcast(app, wm::EV_SETTINGS, v.clone(), None);
-    }
-    Ok((v, adjusted, changed))
+pub async fn set_settings<R: Runtime>(app: AppHandle<R>, patch: Value) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let c = core(&app);
+        let _guard = c.settings_io.lock().unwrap_or_else(|e| e.into_inner());
+        let (value, warning) = crate::settings::save_patch(&c.paths.settings_file(), &patch)?;
+        Ok(commit_settings(&app, value, warning).settings)
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[derive(Serialize)]
@@ -414,33 +386,51 @@ fn apply_settings_from_disk<R: Runtime>(app: &AppHandle<R>) -> Result<(Value, bo
 pub struct ReloadSettingsRes {
     pub settings: Value,
     pub adjusted: bool,
+    pub warning: Option<String>,
     pub changed: bool,
 }
 
-/// 从磁盘重新加载 `settings.json`（外部编辑器修改设置文件后由前端调用）
+fn commit_settings<R: Runtime>(app: &AppHandle<R>, v: Value, warning: Option<String>) -> ReloadSettingsRes {
+    let c = core(app);
+    let (changed, scheme_changed) = {
+        let mut s = c.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = *s != v;
+        let sc = crate::settings::scheme(&s) != crate::settings::scheme(&v);
+        if changed { *s = v.clone(); }
+        (changed, sc)
+    };
+    if scheme_changed { wm::apply_theme_all(app, &crate::settings::scheme(&v)); }
+    if changed { wm::broadcast(app, wm::EV_SETTINGS, v.clone(), None); }
+    ReloadSettingsRes { settings: v, adjusted: warning.is_some(), warning, changed }
+}
+
+// 调用方持有 settings_io，配置值的锁在通知窗口前释放。
+fn reload_settings_locked<R: Runtime>(app: &AppHandle<R>) -> Result<ReloadSettingsRes, String> {
+    let (v, warning) = crate::settings::load_strict(&core(app).paths.settings_file())?;
+    Ok(commit_settings(app, v, warning))
+}
+
 #[tauri::command]
 pub async fn reload_settings<R: Runtime>(app: AppHandle<R>) -> Result<ReloadSettingsRes, String> {
-    let app2 = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let (settings, adjusted, changed) = apply_settings_from_disk(&app2)?;
-        Ok(ReloadSettingsRes { settings, adjusted, changed })
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        let c = core(&app);
+        let _guard = c.settings_io.lock().unwrap_or_else(|e| e.into_inner());
+        reload_settings_locked(&app)
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// 打开内置欢迎文档（F13-01）；reset = true 时恢复内置原文与两条示例批注
 #[tauri::command]
-pub async fn open_welcome<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, reset: Option<bool>) -> Result<crate::welcome::EnsureResult, String> {
+pub async fn open_welcome<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, reset: Option<bool>, expected_review: Option<String>) -> Result<crate::welcome::EnsureResult, String> {
     let c = core(&app);
     let paths = c.paths.clone();
     let do_reset = reset.unwrap_or(false);
-    let res = tauri::async_runtime::spawn_blocking(move || crate::welcome::ensure(&paths, do_reset))
+    let res = tauri::async_runtime::spawn_blocking(move || crate::welcome::ensure(&paths, do_reset, expected_review.as_deref()))
         .await
         .map_err(|e| e.to_string())??;
     let _ = app.asset_protocol_scope().allow_directory(crate::welcome::welcome_dir(&c.paths), true);
     if do_reset || res.wrote_doc {
-        wm::broadcast(&app, wm::EV_DOCS_CHANGED, json!({ "paths": [&res.path] }), None);
+        wm::broadcast(&app, wm::EV_DOCS_CHANGED, json!({ "paths": [&res.path], "welcomeReset": do_reset }), if do_reset { Some(window.label()) } else { None });
     }
     if do_reset || res.wrote_comments {
         app.state::<Arc<Watch>>().resync();
@@ -459,11 +449,18 @@ pub async fn open_welcome<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R
 pub async fn open_settings_file<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>) -> Result<String, String> {
     let c = core(&app);
     let path = c.paths.settings_file();
-    let cur = c.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let p_write = path.clone();
-    tauri::async_runtime::spawn_blocking(move || crate::settings::ensure_file(&p_write, &cur))
-        .await
-        .map_err(|e| e.to_string())??;
+    let reader = app.clone();
+    let notice = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = c.settings_io.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = c.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        crate::settings::ensure_file(&c.paths.settings_file(), &cur)?;
+        let notice = match reload_settings_locked(&reader) {
+            Ok(r) => r.warning,
+            Err(e) => Some(format!("{e}，仍使用之前的设置")),
+        };
+        Ok::<_, String>(notice)
+    }).await.map_err(|e| e.to_string())??;
+    if let Some(msg) = notice { wm::toast(&app, window.label(), &msg, true); }
     let s = path_string(&path);
     wm::open(
         &app,
@@ -696,14 +693,7 @@ pub async fn review_info(path: String) -> Result<crate::review::Info, String> {
 #[tauri::command]
 pub fn review_template(template: Option<String>) -> Value {
     let max = crate::settings::TEMPLATE_MAX;
-    let error = template.filter(|t| !t.trim().is_empty()).and_then(|t| {
-        let n = t.chars().count();
-        if n > max {
-            Some(format!("模板最多 {max} 字，现在是 {n} 字"))
-        } else {
-            crate::review::compile(&t).err()
-        }
-    });
+    let error = template.as_deref().and_then(|t| crate::settings::validate_template(t).err());
     json!({ "default": crate::review::DEFAULT_TEMPLATE, "max": max, "error": error })
 }
 

@@ -51,9 +51,9 @@
       "status": "open",
       "scope": "range",
       "anchor": {
-        "quote": "传统人工拷贝",
-        "prefix": "在 Postil 里审阅 AI 文档不再需要",
-        "suffix": "，直接点击右侧第二张卡片里的「应用」按钮",
+        "quote": "不再需要传统人工拷贝，",
+        "prefix": "在 Postil 里审阅 AI 文档",
+        "suffix": "直接点击右侧第二张卡片里的「应用」按钮",
         "line": 38,
         "endLine": 38,
         "heading": "2. 动手试试：页边批注与 AI 协作",
@@ -61,7 +61,7 @@
         "element": null
       },
       "suggestion": {
-        "replace": "页边划选批注并一键交给 AI"
+        "replace": "时，可以选中原文添加批注，再把意见交给 AI。"
       },
       "resolution": null,
       "thread": [
