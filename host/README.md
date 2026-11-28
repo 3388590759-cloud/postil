@@ -11,7 +11,7 @@ Tauri 2 应用（crate 名 `postil`），负责窗口与标签路由、单实例
 ## 测试
 
 - 单元测试：`cargo test`（命令行解析、编码识别与写出、保存与外部变化检查、独占锁重试、备份、批注文件的读写与合并、文件监视与轮询回退、文件夹树的列出与监视、导出剪贴板格式与长图分片拼接、内置欢迎文档物化与重置、设置与严格加载、会话与文件状态、文件关联注册表读写等；文件关联测试写在隔离的 HKCU 子键下）
-- 端到端测试：仓库根目录 `python -X utf8 tests/e2e/test_f1.py`（`test_f2.py`、`test_f3.py`、`test_f4.py`、`test_f6.py`、`test_f8.py`、`test_f9.py`、`test_f12.py`、`test_f13.py` 参数相同）
+- 端到端测试：仓库根目录 `python -X utf8 tests/e2e/test_f1.py`（`test_f2.py`、`test_f3.py`、`test_f4.py`、`test_f4_inline.py`、`test_f6.py`、`test_f8.py`、`test_f9.py`、`test_f12.py`、`test_f13.py` 参数相同）
 
 ## 模块
 
@@ -26,7 +26,8 @@ Tauri 2 应用（crate 名 `postil`），负责窗口与标签路由、单实例
 | `src/docs.rs` | 读文件：BOM → UTF-8 → chardetng 猜编码，换行符识别，按扩展名区分文档类型，内容指纹，占用重试（12 次 × 50ms）；`check_doc` 外部变化检查（未变不解码不传全文）；写文件：按原编码和 BOM 编码（GBK 写不出时用 GB18030）、保存前比对磁盘指纹、临时文件 + `ReplaceFileW` 原子替换 |
 | `src/merge.rs` | 冲突合并（F3-07）：行级 Myers 差异与三方合并（不重叠与收敛修改自动合并、冲突块剥离首尾收敛行、无基准回退二方对比、保留每行换行符并对齐磁盘统一换行变更）；`prepare` 读取磁盘最新版并生成合并方案 |
 | `src/backup.rs` | 未保存内容的备份（数据目录 `backups/<标签 id>.json`）：写、删、按标签 id / 来源标签 / 路径查找 |
-| `src/comments.rs` | 批注文件 `.postil/<文件名>.comments.json`（F4.3）：读取校验；按操作修改（新建或合并、回复、改字段、编辑、删除），在 `.postil/.lock` 上加锁后作用在磁盘上最新的版本，原子替换；格式有误或更新版本写的文件不覆盖。格式契约见 `../contracts/comments-v1.schema.json` |
+| `src/comments.rs` | 批注文件 `.postil/<文件名>.comments.json`（F4.3 旁路模式）与统一批注读写路由（`load_with` / `apply_with`）：按操作修改、加锁合并、原子替换；格式有误或更新版本写的文件不覆盖。格式契约见 `../contracts/comments-v1.schema.json` |
+| `src/inline.rs` | 批注原文模式（F4.3 模式二、`<!-- @postil ... -->` HTML 注释）：单文件偏好与写入确认记录（`<data_dir>/comment-storage.json`）、本地文件锁（`<data_dir>/locks/`）、AI 删除批注历史与恢复（`<data_dir>/inline-history/`）、Markdown 顶层块扫描与零破坏放置、宽松解析、`-->` 可逆转义、字节级局部写回及旁路 ⇄ 原文自动迁移。格式契约见 `../contracts/inline-comments-v1.md` |
 | `src/watch.rs` | 稳健文件监视（F6-01、F4.3、F5.1 ②）：监视已打开文档的父目录、符号链接目标父目录和 `.postil`，回调层精确过滤，文档 200ms / 批注与审阅 150ms 独立防抖，兼容原子写入与先删后建；每秒核对父目录身份，目录被换掉时重新注册；网络盘（UNC / `DRIVE_REMOTE`）或系统监视失败时自动切到轮询回退（每 3 轮为小文件算一次内容哈希），汇报各文档的监视方式 |
 | `src/tree.rs` | 侧栏文件夹树（F9-02）：列出文件夹的一层（子文件夹和受支持的文件，带修改 / 创建时间；跳过隐藏项和依赖目录；自然顺序；上限 2000 项）；`TreeWatch` 监视各窗口展开着的文件夹：每个根一次系统递归监视 + 回调过滤（不给子文件夹开句柄，不妨碍在资源管理器里改名），网络盘逐个轮询目录签名，根被删除时改轮询、重新出现后恢复 |
 | `src/review.rs` | 交给 AI（F5.1 ①②）：整理待处理批注、提示词模板（`{变量}`、`{if}`、`{each}`）、审阅文件 `<文件名>.review.md` 的生成、解析、同步回批注、按批注状态写回条目。格式契约见 `../contracts/review-v1.md` |
