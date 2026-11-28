@@ -42,6 +42,12 @@ def case(name):
                 RESULTS.append((name, False, f"{type(e).__name__}: {e}"))
                 print(f"  ✘ {name}: {type(e).__name__}: {e}")
                 traceback.print_exc(limit=3)
+                try:
+                    if a and hasattr(a[0], "pages"):
+                        for pg in a[0].pages():
+                            pg.evaluate("() => { if (window.__postil?.merge()) window.__postil.mergeAct('cancel'); }")
+                except Exception:  # noqa: BLE001
+                    pass
         return run
     return deco
 
@@ -62,6 +68,16 @@ def write_bytes(name: str, data: bytes) -> str:
 
 def write_text(name: str, text: str, enc: str = "utf-8") -> str:
     return write_bytes(name, text.encode(enc))
+
+
+def put_utf8(path: str | Path, text: str) -> None:
+    """精确写出 UTF-8 字节（不触发 Windows Path.write_text 把 \\n 改成 \\r\\n）"""
+    Path(path).write_bytes(text.encode("utf-8"))
+
+
+def get_utf8(path: str | Path) -> str:
+    """按原始字节解码 UTF-8（保留 \\r\\n 与 \\n 差异）"""
+    return Path(path).read_bytes().decode("utf-8")
 
 
 def main_page(app: Postil):
@@ -135,7 +151,20 @@ def answer(page, bid: str, value=None):
 def no_dialog(page, wait=0.4):
     time.sleep(wait)
     d = page.evaluate("() => window.__postil.dialog()")
-    assert d is None, d
+    m = page.evaluate("() => window.__postil.merge()")
+    assert d is None and m is None, (d, m)
+
+
+def merge_dlg(page, timeout=8.0):
+    return wait_for(lambda: page.evaluate("() => window.__postil.merge()"), timeout=timeout, what="冲突合并对话框")
+
+
+def merge_act(page, cmd: str, arg=None):
+    assert page.evaluate("([c, a]) => window.__postil.mergeAct(c, a)", [cmd, arg]), f"mergeAct({cmd}) 失败"
+
+
+def wait_no_merge(page, timeout=8.0):
+    wait_for(lambda: page.evaluate("() => window.__postil.merge() === null"), timeout=timeout, what="关闭冲突合并对话框")
 
 
 def save_key(page):
@@ -400,7 +429,7 @@ def t_keep_format(app: Postil):
     close_doc(page, p)
 
 
-@case("保存前检查外部修改：取消不写、覆盖写入、另存为两份都保留；文件被删除时可以重新创建")
+@case("保存前检查外部修改：冲突进入三方合并（取消不写、全部用我的、另存为两份都保留）；文件被删除时可以重新创建")
 def t_conflict(app: Postil):
     page = main_page(app)
     p = write_text("conflict.md", "# 冲突\n\n原文。\n")
@@ -408,13 +437,15 @@ def t_conflict(app: Postil):
     put(page, 2, 3)
     page.keyboard.type("用户的修改")
     wait_for(lambda: dirty(page), what="未保存")
-    # AI 工具改了文件
+    # AI 工具改了同一行
     Path(p).write_text("# 冲突\n\nAI 改过的原文。\n", encoding="utf-8")
     save_key(page)
-    d = dialog(page, "文件已被其他程序修改")
-    assert d["buttons"] == ["overwrite", "saveas", "cancel"], d
-    answer(page, "cancel")
-    time.sleep(0.3)
+    m = merge_dlg(page)
+    assert m["hasBase"] and m["conflictCount"] == 1 and not m["canFinish"], m
+    # 取消不写：磁盘和本地编辑均保留
+    page.click(".merge-dlg [data-act='cancel']")
+    wait_no_merge(page)
+    time.sleep(0.25)
     assert Path(p).read_text(encoding="utf-8") == "# 冲突\n\nAI 改过的原文。\n"
     assert dirty(page) and "原文。用户的修改" in text(page)
     # 另存为：用户的版本存成另一个文件，磁盘上的版本不动，标签换成新文件
@@ -426,14 +457,18 @@ def t_conflict(app: Postil):
     a = Postil.active(page)
     assert a["path"] == other and page.evaluate("() => document.querySelector('.tab.active .tab-title').textContent") == "conflict-我的版本.md", a
     close_doc(page, other)
-    # 覆盖
+    # 全部用我的并完成
     open_doc(app, page, p, "source")
     put(page, 2, 0)
     page.keyboard.type("再改")
     Path(p).write_text("又被改了\n", encoding="utf-8")
     save_key(page)
-    dialog(page, "文件已被其他程序修改")
-    answer(page, "overwrite")
+    m = merge_dlg(page)
+    assert m["conflictCount"] == 1 and not m["canFinish"], m
+    page.click(".merge-dlg [data-act='all-ours']")
+    wait_for(lambda: page.evaluate("() => window.__postil.merge()?.canFinish"), what="冲突已全部选择")
+    page.click(".merge-dlg [data-act='finish']")
+    wait_no_merge(page)
     wait_clean(page)
     assert Path(p).read_text(encoding="utf-8") == "# 冲突\n\n再改AI 改过的原文。\n"
     # 磁盘上的新版本成为基准：再改再存不再提示
@@ -452,7 +487,7 @@ def t_conflict(app: Postil):
     assert Path(p).read_text(encoding="utf-8") == "# 冲突\n\n再改!?AI 改过的原文。\n"
     close_doc(page, p)
     # 等待替换期间被别的程序写入：Postil 已写出临时文件、文件被占用替换不了，这时对方写入再释放。
-    # 不覆盖：手动保存出冲突对话框，自动保存暂停，磁盘是对方的版本，编辑器里是自己的
+    # 不覆盖：手动保存出冲突合并对话框，自动保存暂停，磁盘是对方的版本，编辑器里是自己的
     for auto in (False, True):
         q = write_text(f"hold-{'auto' if auto else 'manual'}.md", "BASE\n")
         open_doc(app, page, q, "source")
@@ -472,12 +507,312 @@ def t_conflict(app: Postil):
             page.evaluate("() => window.__postil.setSettings({ editor: { autoSave: 'off', autoSaveDelay: 1000 } })")
             no_dialog(page)
         else:
-            dialog(page, "文件已被其他程序修改")
-            answer(page, "cancel")
+            merge_dlg(page)
+            page.click(".merge-dlg [data-act='cancel']")
+            wait_no_merge(page)
         assert Path(q).read_bytes() == b"EXTERNAL\n", (auto, Path(q).read_bytes())
         assert text(page) == "LOCAL_BASE\n" and dirty(page), text(page)
         wait_for(lambda: not tmp_files(q), what="删掉临时文件")
         close_doc(page, q)
+
+
+@case("F3-07 三方自动合并：改在不同处自动合并、折叠未改动上下文、保留 GBK/CRLF 与混合换行、合并后可撤销")
+def t_merge_auto(app: Postil):
+    page = main_page(app)
+    # 1. 长文档（含可折叠的大段未改动上下文）：我改顶部、AI 改底部 → 无冲突自动合并
+    mid_lines = [f"第 {i:02d} 段保持不变的上下文内容。" for i in range(1, 22)]
+    base = "\n".join(["# 自动合并测试", "", "开头段落：原文。", ""] + mid_lines + ["", "结尾段落：原文。"]) + "\n"
+    p = write_text("merge-auto.md", base)
+    open_doc(app, page, p, "split")
+    select(page, 2, 5, 2)
+    page.keyboard.type("我的修改")
+    wait_for(lambda: dirty(page), what="进入未保存")
+    disk_v2 = base.replace("结尾段落：原文。", "结尾段落：AI 补充的结论。")
+    put_utf8(p, disk_v2)
+    save_key(page)
+    m = merge_dlg(page)
+    assert m["hasBase"] and m["conflictCount"] == 0 and m["canFinish"], m
+    assert m["stats"]["autoOurs"] == 1 and m["stats"]["autoTheirs"] == 1, m["stats"]
+    # 三栏列头（左我的修改、中合并结果、右磁盘上的版本）和折叠条都正常显示
+    cols = page.evaluate("() => [...document.querySelectorAll('.merge-dlg .mg-col-head')].map((x) => x.textContent)")
+    assert len(cols) == 3 and "我的修改" in cols[0] and "合并结果" in cols[1] and "磁盘上的版本" in cols[2], cols
+    fold_count = page.evaluate("() => document.querySelectorAll('.merge-dlg .mg-fold-btn').length")
+    assert fold_count >= 1, "长段未改动上下文应折叠"
+    page.click(".merge-dlg .mg-fold-btn")
+    wait_for(lambda: page.evaluate("() => document.querySelectorAll('.merge-dlg .mg-fold-btn').length") == fold_count - 1, what="展开折叠上下文")
+    want = base.replace("开头段落：原文。", "开头段落：我的修改。").replace("结尾段落：原文。", "结尾段落：AI 补充的结论。")
+    assert m["mergedText"] == want, (m["mergedText"], want)
+    # 一键完成并保存
+    page.click(".merge-dlg [data-act='finish']")
+    wait_no_merge(page)
+    wait_clean(page)
+    assert get_utf8(p) == want
+    assert text(page) == want
+    assert Postil.active(page)["externalState"] is None
+    wait_for(lambda: page.evaluate("() => document.querySelector('.doc.active .content').textContent.includes('AI 补充的结论')"), what="预览同步更新")
+    # 合并后支持 Ctrl+Z 撤销回合并前的本地版本
+    ev(page, "ed.focus()")
+    page.keyboard.press("Control+z")
+    wait_for(lambda: dirty(page) and "结尾段落：原文。" in text(page) and "开头段落：我的修改。" in text(page), what="撤销合并")
+    close_doc(page, p)
+
+    # 1b. 原文件统一 LF，外部工具按统一 CRLF 重写并改底部 → 自动对齐为统一 CRLF，不产生混合换行
+    u_base = "首行\n中行\n尾行\n"
+    u = write_text("merge-eol-align.md", u_base)
+    open_doc(app, page, u, "source")
+    put(page, 0, 2)
+    page.keyboard.type("1")
+    put_utf8(u, "首行\r\n中行\r\n尾行2\r\n")
+    save_key(page)
+    m = merge_dlg(page)
+    assert m["conflictCount"] == 0 and m["canFinish"] and m["mergedText"] == "首行1\r\n中行\r\n尾行2\r\n", m
+    page.click(".merge-dlg [data-act='finish']")
+    wait_no_merge(page)
+    wait_clean(page)
+    assert get_utf8(u) == "首行1\r\n中行\r\n尾行2\r\n"
+    assert Postil.active(page)["eol"] == "CRLF"
+    close_doc(page, u)
+
+    # 2. GBK + CRLF 编码与换行原样保留
+    gbk_base = "# 合并编码\r\n\r\n" + ZH + "\r\n\r\n第一项：甲\r\n第二项：乙\r\n第三项：丙\r\n"
+    g = write_bytes("merge-gbk.md", gbk_base.encode("gbk"))
+    open_doc(app, page, g, "source")
+    assert Postil.active(page)["encoding"] == "GBK" and Postil.active(page)["eol"] == "CRLF"
+    select(page, 4, 4, 1)
+    page.keyboard.type("甲一")
+    Path(g).write_bytes(gbk_base.replace("第三项：丙", "第三项：丙二").encode("gbk"))
+    save_key(page)
+    m = merge_dlg(page)
+    assert m["conflictCount"] == 0 and m["canFinish"] and m["diskEncoding"] in ("GBK", "GB18030"), m
+    page.click(".merge-dlg [data-act='finish']")
+    wait_no_merge(page)
+    wait_clean(page)
+    want_gbk = gbk_base.replace("第一项：甲", "第一项：甲一").replace("第三项：丙", "第三项：丙二").encode("gbk")
+    assert Path(g).read_bytes() == want_gbk, Path(g).read_bytes()
+    assert Postil.active(page)["encoding"] == "GBK" and Postil.active(page)["eol"] == "CRLF"
+    close_doc(page, g)
+
+    # 3. UTF-8 BOM + 混合换行原样保留
+    mix_base = "a\r\nb\nc\r\nd\r\ne\n"
+    mx = write_bytes("merge-mixed.md", b"\xef\xbb\xbf" + mix_base.encode("utf-8"))
+    open_doc(app, page, mx, "source")
+    assert Postil.active(page)["bom"] and Postil.active(page)["eol"] == "Mixed"
+    put(page, 0, 1)
+    page.keyboard.type("1")
+    Path(mx).write_bytes(b"\xef\xbb\xbf" + mix_base.replace("e\n", "e2\n").encode("utf-8"))
+    save_key(page)
+    m = merge_dlg(page)
+    assert m["conflictCount"] == 0 and m["canFinish"], m
+    page.click(".merge-dlg [data-act='finish']")
+    wait_no_merge(page)
+    wait_clean(page)
+    assert Path(mx).read_bytes() == b"\xef\xbb\xbf" + b"a1\r\nb\nc\r\nd\r\ne2\n"
+    close_doc(page, mx)
+
+
+@case("F3-07 逐处解决冲突：用我的 / 用磁盘的 / 两者都保留（含换序）/ 手动编辑，未全选前禁用完成，支持冲突导航")
+def t_merge_conflicts(app: Postil):
+    page = main_page(app)
+    base = "\n".join([
+        "# 多冲突测试",
+        "",
+        "自动段一：原稿",
+        "",
+        "冲突一：原稿",
+        "",
+        "冲突二：原稿",
+        "",
+        "冲突三：原稿",
+        "",
+        "冲突四：停机 30 分钟，周六凌晨",
+        "",
+        "自动段二：原稿",
+    ]) + "\n"
+    ours = (base
+            .replace("自动段一：原稿", "自动段一：我的新增")
+            .replace("冲突一：原稿", "冲突一：用我的版本")
+            .replace("冲突二：原稿", "冲突二：我的改法")
+            .replace("冲突三：原稿", "冲突三：我的条目")
+            .replace("冲突四：停机 30 分钟，周六凌晨", "冲突四：停机 30 分钟，周六凌晨两点"))
+    theirs = (base
+              .replace("冲突一：原稿", "冲突一：AI 改法")
+              .replace("冲突二：原稿", "冲突二：用磁盘版本")
+              .replace("冲突三：原稿", "冲突三：AI 条目")
+              .replace("冲突四：停机 30 分钟，周六凌晨", "冲突四：停机 25 分钟，周六凌晨")
+              .replace("自动段二：原稿", "自动段二：AI 补充"))
+
+    p = write_text("merge-multi.md", base)
+    open_doc(app, page, p, "source")
+    ev(page, "ed.replaceText(a)", ours)
+    wait_for(lambda: dirty(page), what="未保存")
+    Path(p).write_bytes(theirs.encode("utf-8"))
+    save_key(page)
+
+    m = merge_dlg(page)
+    assert m["conflictCount"] == 4 and m["resolvedCount"] == 0 and not m["canFinish"], m
+    assert m["stats"]["autoOurs"] == 1 and m["stats"]["autoTheirs"] == 1, m["stats"]
+    assert page.evaluate("() => document.querySelector('.merge-dlg [data-act=\"finish\"]').disabled")
+
+    # 导航：下一处 / 上一处 + Alt+ArrowDown
+    assert page.evaluate("() => document.querySelector('.merge-dlg .mg-nav-pos').textContent") == "1 / 4"
+    page.click(".merge-dlg [data-nav='next']")
+    wait_for(lambda: page.evaluate("() => window.__postil.merge().activeConflict") == 1, what="下一处冲突")
+    page.keyboard.press("Alt+ArrowDown")
+    wait_for(lambda: page.evaluate("() => window.__postil.merge().activeConflict") == 2, what="Alt+↓ 下一处冲突")
+    page.click(".merge-dlg [data-nav='prev']")
+    wait_for(lambda: page.evaluate("() => window.__postil.merge().activeConflict") == 1, what="上一处冲突")
+
+    # 逐处选择：冲突 1 用我的、冲突 2 用磁盘的、冲突 3 两者都保留并换序、冲突 4 手动编辑融合
+    page.click(".merge-dlg [data-conflict-index='0'] [data-pick='ours']")
+    page.click(".merge-dlg [data-conflict-index='1'] [data-pick='theirs']")
+    page.click(".merge-dlg [data-conflict-index='2'] [data-pick='both']")
+    # 切换“两者都保留”的顺序：磁盘在前
+    page.click(".merge-dlg [data-conflict-index='2'] [data-act='swap']")
+    # 还没选第 4 处，完成按钮仍禁用
+    assert not page.evaluate("() => window.__postil.merge().canFinish")
+    assert page.evaluate("() => document.querySelector('.merge-dlg [data-act=\"finish\"]').disabled")
+
+    # 第 4 处手动编辑
+    page.click(".merge-dlg [data-conflict-index='3'] [data-pick='custom']")
+    page.fill(".merge-dlg [data-conflict-index='3'] .mg-custom-input", "冲突四：停机 25 分钟，周六凌晨两点")
+    wait_for(lambda: page.evaluate("() => window.__postil.merge().canFinish"), what="4 处冲突全部解决")
+    page.click(".merge-dlg [data-act='finish']")
+    wait_no_merge(page)
+    wait_clean(page)
+
+    want = "\n".join([
+        "# 多冲突测试",
+        "",
+        "自动段一：我的新增",
+        "",
+        "冲突一：用我的版本",
+        "",
+        "冲突二：用磁盘版本",
+        "",
+        "冲突三：AI 条目",
+        "冲突三：我的条目",
+        "",
+        "冲突四：停机 25 分钟，周六凌晨两点",
+        "",
+        "自动段二：AI 补充",
+    ]) + "\n"
+    assert get_utf8(p) == want, get_utf8(p)
+    assert text(page) == want
+    close_doc(page, p)
+
+
+@case("F3-07 批量选择、合并期间磁盘再次变动保护、提示条入口、关闭标签合并、崩溃恢复后三方/二方合并")
+def t_merge_edges(app: Postil):
+    page = main_page(app)
+
+    # 1. 顶部非阻塞提示条入口（对比并合并…）+ 批量全部用磁盘的 / 重置 + 合并期间磁盘再变自动拦截重比对
+    base = "# 边界\n\n顶部原文\n\n中间冲突\n\n底部原文\n"
+    p = write_text("merge-edge.md", base)
+    open_doc(app, page, p, "source")
+    ev(page, "ed.replaceText(a)", base.replace("顶部原文", "顶部我的").replace("中间冲突", "中间我的"))
+    wait_for(lambda: dirty(page), what="未保存")
+    # 外部修改触发提示条
+    put_utf8(p, base.replace("中间冲突", "中间AI一").replace("底部原文", "底部AI"))
+    wait_for(lambda: Postil.active(page)["externalState"] == "modified", timeout=4, what="外部已修改状态")
+    wait_for(lambda: page.evaluate("() => { const b = document.querySelector('.doc.active .doc-banner'); return b && !b.hidden; }"), what="冲突提示条")
+    page.click(".doc.active .doc-banner [data-act='save']")
+    m = merge_dlg(page)
+    assert m["conflictCount"] == 1 and m["stats"]["autoOurs"] == 1 and m["stats"]["autoTheirs"] == 1, m
+
+    # 批量“全部用磁盘的”保留无冲突自动合并；点重置回到未选择
+    page.click(".merge-dlg [data-act='all-theirs']")
+    m2 = wait_for(lambda: (lambda x: x if x and x["canFinish"] else None)(page.evaluate("() => window.__postil.merge()")), what="全部用磁盘的")
+    assert "顶部我的" in m2["mergedText"] and "中间AI一" in m2["mergedText"] and "底部AI" in m2["mergedText"], m2["mergedText"]
+    page.click(".merge-dlg [data-act='reset']")
+    wait_for(lambda: not page.evaluate("() => window.__postil.merge().canFinish"), what="重置选择")
+
+    # 合并对话框开着期间，AI 再次修改磁盘文件：顶部即时提醒“刷新比对”；不刷新直接点完成也绝不覆盖最新磁盘，而是自动重比对
+    put_utf8(p, base.replace("中间冲突", "中间AI二").replace("底部原文", "底部AI"))
+    wait_for(lambda: page.evaluate("() => window.__postil.merge()?.diskChangedNotice"), timeout=4, what="合并期间磁盘再变提醒")
+    # 直接选“全部用我的”并点完成 → expect=旧diskHash 拦下写入并自动刷新到“中间AI二”
+    page.click(".merge-dlg [data-act='all-ours']")
+    page.click(".merge-dlg [data-act='finish']")
+    m3 = wait_for(
+        lambda: (lambda x: x if x and any("中间AI二" in h["theirsLines"] for h in x["hunks"]) else None)(page.evaluate("() => window.__postil.merge()")),
+        timeout=5,
+        what="自动重比对最新磁盘版本",
+    )
+    assert "中间AI二" in get_utf8(p), "不应覆盖合并期间的新磁盘写入"
+    assert not m3["canFinish"]
+    page.click(".merge-dlg [data-act='all-theirs']")
+    page.click(".merge-dlg [data-act='finish']")
+    wait_no_merge(page)
+    wait_clean(page)
+    assert get_utf8(p) == base.replace("顶部原文", "顶部我的").replace("中间冲突", "中间AI二").replace("底部原文", "底部AI")
+    close_doc(page, p)
+
+    # 2. 关闭未保存标签 → 选保存 → 遇到外部修改进入合并 → 完成后标签自动关闭
+    c_base = "L1\nL2\nL3\n"
+    cp = write_text("merge-close.md", c_base)
+    open_doc(app, page, cp, "source")
+    put(page, 0, 2)
+    page.keyboard.type("_mine")
+    put_utf8(cp, "L1\nL2\nL3_ai\n")
+    page.keyboard.press("Control+w")
+    dialog(page, "保存修改吗")
+    answer(page, "save")
+    m = merge_dlg(page)
+    assert m["conflictCount"] == 0 and m["canFinish"], m
+    page.click(".merge-dlg [data-act='finish']")
+    wait_for(lambda: page.evaluate("(p) => !window.__postil.mgr.byPath(p)", cp), what="合并保存后关闭标签")
+    assert get_utf8(cp) == "L1_mine\nL2\nL3_ai\n"
+
+    # 3. 崩溃恢复后磁盘在停机期间被 AI 修改：新备份携带 baseRaw → 仍可三方自动合并；旧备份无 baseRaw → 安全回退二方对比
+    cr_base = "第一行\n第二行\n第三行\n"
+    cr = write_text("merge-crash.md", cr_base)
+    open_doc(app, page, cr, "source")
+    tid = Postil.active(page)["id"]
+    put(page, 0, 3)
+    page.keyboard.type("（崩溃前修改）")
+    ev(page, "v.writeBackup()")
+    wait_for(lambda: f"{tid}.json" in backups(), what="写带基准的备份")
+    # 同步再写一个无 baseRaw 的旧格式备份用来测二方回退
+    leg = write_text("merge-legacy.md", "A\nB\nC\n")
+    time.sleep(0.5)
+    app.kill()
+    put_utf8(cr, "第一行\n第二行\n第三行（停机期间AI改）\n")
+    put_utf8(leg, "A\nB\nC_AI\n")
+    (DATA / "backups" / "legacyBk.json").write_text(
+        json.dumps({"id": "legacyBk", "path": leg, "text": "A_MINE\nB\nC\n", "base": "0-0000000000000000", "at": int(time.time() * 1000)}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    app.launch()
+    page = main_page_after_restart(app)
+    wait_for(lambda: page.evaluate("(p) => !!window.__postil.mgr.byPath(p)", cr), what="恢复崩溃标签")
+    page.evaluate("(p) => window.__postil.mgr.activatePath(p)", cr)
+    wait_for(lambda: page.evaluate("() => { const b = document.querySelector('.doc.active .doc-banner'); return b && !b.hidden; }"), what="崩溃恢复提示")
+    page.click(".doc.active .doc-banner [data-act='restore']")
+    wait_for(lambda: dirty(page) and "崩溃前修改" in text(page), what="恢复崩溃修改")
+    save_key(page)
+    m = merge_dlg(page)
+    assert m["hasBase"] and m["conflictCount"] == 0 and m["canFinish"], m
+    page.click(".merge-dlg [data-act='finish']")
+    wait_no_merge(page)
+    wait_clean(page)
+    assert get_utf8(cr) == "第一行（崩溃前修改）\n第二行\n第三行（停机期间AI改）\n"
+    close_doc(page, cr)
+
+    # 旧格式无 baseRaw 备份：回退二方对比（hasBase = False），不悄悄丢弃 AI 修改
+    page.evaluate("(p) => window.__postil.mgr.activatePath(p)", leg)
+    wait_for(lambda: page.evaluate("() => { const b = document.querySelector('.doc.active .doc-banner'); return b && !b.hidden; }"), what="旧备份恢复提示")
+    page.click(".doc.active .doc-banner [data-act='restore']")
+    wait_for(lambda: dirty(page) and "A_MINE" in text(page), what="恢复旧备份")
+    save_key(page)
+    m = merge_dlg(page)
+    assert not m["hasBase"] and m["conflictCount"] == 2 and not m["canFinish"], m
+    page.click(".merge-dlg [data-conflict-index='0'] [data-pick='ours']")
+    page.click(".merge-dlg [data-conflict-index='1'] [data-pick='theirs']")
+    wait_for(lambda: page.evaluate("() => window.__postil.merge().canFinish"), what="二方差异已选完")
+    page.click(".merge-dlg [data-act='finish']")
+    wait_no_merge(page)
+    wait_clean(page)
+    assert get_utf8(leg) == "A_MINE\nB\nC_AI\n"
+    close_doc(page, leg)
 
 
 @case("写不出的字符：转换为 Big5 时提示并可改用 UTF-8；GBK 文件里输入表情按兼容的 GB18030 保存，原有字节不变")
@@ -985,10 +1320,12 @@ def t_autosave(app: Postil):
     wait_for(lambda: page.evaluate("() => window.__postil.mgr.active().view.autoPaused"), what="自动保存暂停")
     assert Path(p).read_text(encoding="utf-8") == "外部改的\n" and dirty(page)
     no_dialog(page)
-    # Ctrl+S 时由用户决定
+    # Ctrl+S 时进入冲突合并对话框，由用户决定
     save_key(page)
-    dialog(page, "文件已被其他程序修改")
-    answer(page, "overwrite")
+    merge_dlg(page)
+    page.click(".merge-dlg [data-act='all-ours']")
+    page.click(".merge-dlg [data-act='finish']")
+    wait_no_merge(page)
     wait_clean(page)
     assert Path(p).read_text(encoding="utf-8") == "# 自动保存一二\n"
     assert not page.evaluate("() => window.__postil.mgr.active().view.autoPaused")
@@ -1289,7 +1626,8 @@ def main():
         t_editor(app)
         if not app.alive():
             raise SystemExit("应用没有启动")
-        for t in (t_gbk_crlf, t_keep_format, t_conflict, t_unmappable, t_convert, t_close_prompt, t_split, t_replace,
+        for t in (t_gbk_crlf, t_keep_format, t_conflict, t_merge_auto, t_merge_conflicts, t_merge_edges,
+                  t_unmappable, t_convert, t_close_prompt, t_split, t_replace,
                   t_autosave, t_readonly, t_windows, t_goto, t_perf, t_crash, t_orphans, t_no_errors):
             if not app.alive():
                 app.launch()
