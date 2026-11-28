@@ -89,6 +89,8 @@ pub enum Op {
     Upsert { comment: Value },
     /// 往线程里追加一条回复（同一 ID 的回复已经在了就不再加）
     Reply { id: String, message: Value },
+    /// 仅重开由本次应用建议产生的解决记录。在批注文件锁内比较。
+    ReopenApplied { id: String, #[serde(rename = "resolvedAt")] resolved_at: String, at: String },
     /// 修改字段：kind、priority、status、scope、anchor、suggestion、resolution（值为 null 表示清空）
     Patch { id: String, set: Map<String, Value>, at: String },
     /// 修改线程里一条消息的正文
@@ -383,6 +385,16 @@ fn apply_op(list: &mut Vec<Map<String, Value>>, op: &Op, missing: &mut Vec<Strin
                 thread.push(Value::Object(m));
             }
             bump(c, &at);
+        }
+        Op::ReopenApplied { id, resolved_at, at } => {
+            if let Some(c) = list.iter_mut().find(|c| id_of(c) == id) {
+                if c.get("status").and_then(Value::as_str) == Some("resolved")
+                    && c.get("resolution").and_then(|v| v.get("at")).and_then(Value::as_str) == Some(resolved_at.as_str()) {
+                    c.insert("status".into(), Value::String("open".into()));
+                    c.insert("resolution".into(), Value::Null);
+                    bump(c, at);
+                }
+            }
         }
         Op::Patch { id, set, at } => {
             let Some(c) = list.iter_mut().find(|x| id_of(x) == id) else {
@@ -863,6 +875,21 @@ mod tests {
         // 文档所在的文件夹不存在
         assert!(apply(&d.join("没有").join("b.md"), &[Op::Delete { id: "x".into(), if_status: None }]).is_err());
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reopening_an_applied_suggestion_respects_a_newer_resolution() {
+        let dir = tmp("reopen-applied");
+        let doc = dir.join("a.md");
+        let stamp = "2026-11-20T10:00:00+08:00";
+        let mut c = comment("c_1", "换词", stamp);
+        c["status"] = json!("resolved");
+        c["resolution"] = json!({ "at": stamp, "by": { "name":"作者", "kind":"human" }});
+        apply(&doc, &[Op::Upsert { comment: c }]).unwrap();
+        let reopen = |resolved_at: &str| Op::ReopenApplied { id: "c_1".into(), resolved_at: resolved_at.into(), at: stamp.into() };
+        assert_eq!(apply(&doc, &[reopen("older")]).unwrap().comments[0]["status"], "resolved");
+        assert_eq!(apply(&doc, &[reopen(stamp)]).unwrap().comments[0]["status"], "open");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

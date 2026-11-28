@@ -174,7 +174,7 @@ export class TabManager {
   async close(id, { record = true, ask = true } = {}) {
     let t = this.tabs.find((x) => x.id === id);
     if (!t) return false;
-    if (ask && t.view && t.view.dirty) {
+    if (ask && t.view && (t.view.dirty || t.view.cmts.pendingReopen.length)) {
       this.activate(t.id);
       if (!(await confirmClose([t.view]))) return false;
     }
@@ -228,7 +228,7 @@ export class TabManager {
     this.reportDirty();
   }
 
-  anyDirty() { return this.tabs.some((t) => t.view && t.view.dirty); }
+  anyDirty() { return this.tabs.some((t) => t.view && (t.view.dirty || t.view.cmts.pendingReopen.length)); }
 
   /** 告诉 Rust 本窗口有没有未保存的修改：有的话关窗时先拦下来交给页面询问 */
   reportDirty() {

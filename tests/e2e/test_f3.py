@@ -815,6 +815,272 @@ def t_merge_edges(app: Postil):
     close_doc(page, leg)
 
 
+@case("V0.6.0 review 01–03：合并写盘时保留新输入、仅创建缺失文件、磁盘 BOM 优先")
+def t_merge_save_review(app: Postil):
+    page = main_page(app)
+
+    def start(name):
+        path = write_text(name, "A\nB\nC\n")
+        open_doc(app, page, path, "source")
+        edit_now(page, "LOCAL_")
+        put_utf8(path, "A\nB\nDISK\n")
+        save_key(page)
+        assert merge_dlg(page)["canFinish"]
+        return path
+
+    p = start("review-input.md")
+    with Held(p):
+        merge_act(page, "finish")
+        wait_tmp(p)
+        put(page, 0, 0)
+        page.keyboard.type("NEW_")
+    wait_for(lambda: ev(page, "!v.saving"), what="合并写入结束")
+    assert get_utf8(p) == "LOCAL_A\nB\nDISK\n" and dirty(page)
+    assert text(page) == "NEW_LOCAL_A\nB\nDISK\n"
+    save_key(page)
+    wait_clean(page)
+    assert get_utf8(p) == text(page)
+    close_doc(page, p)
+
+    for window in (False, True):
+        path = write_text(f"review-closing-{window}.md", "A\nB\nC\n")
+        if window:
+            app.send("--new-window", path)
+            target = next(pg for label, pg in app.windows(2).items() if label != MAIN["label"])
+            Postil.wait_loaded(target, Path(path).name)
+            target.evaluate("()=>window.__postil.setMode('source')")
+            wait_editor(target)
+        else:
+            target = page
+            open_doc(app, target, path, "source")
+        edit_now(target, "LOCAL_")
+        put_utf8(path, "A\nB\nDISK\n")
+        if window:
+            label = target.evaluate("()=>window.__postil.label")
+            wait_for(lambda: any(w["label"] == label and w.get("dirty") for w in app.debug_state(page)["windows"]))
+            close_window(target)
+        else:
+            target.keyboard.press("Control+w")
+        dialog(target, "保存修改")
+        answer(target, "save")
+        assert merge_dlg(target)["canFinish"]
+        with Held(path):
+            merge_act(target, "finish")
+            wait_tmp(path)
+            edit_now(target, "NEW_")
+        if window:
+            app.windows(1)
+        else:
+            wait_for(lambda: target.evaluate("(p)=>!window.__postil.mgr.byPath(p)", path))
+        assert get_utf8(path) == "NEW_LOCAL_A\nB\nDISK\n"
+
+    # 另一个程序在普通删除提示停留期间重建了文件。
+    p = write_text("review-normal-recreate.md", "old")
+    open_doc(app, page, p, "source")
+    edit_now(page, "mine-")
+    Path(p).unlink()
+    save_key(page)
+    dialog(page, "文件已被删除")
+    put_utf8(p, "new writer")
+    answer(page, "overwrite")
+    assert merge_dlg(page)["conflictCount"] == 1 and get_utf8(p) == "new writer"
+    merge_act(page, "cancel")
+    close_doc(page, p)
+
+    # 精确控制删除发生在指纹检查后、merge_prepare 读取前；所有文件读写都走真实 IPC。
+    p = write_text("review-prepare-delete.md", "old\n")
+    open_doc(app, page, p, "source")
+    edit_now(page, "mine-")
+    put_utf8(p, "external\n")
+    cdp = page.context.new_cdp_session(page)
+    cdp.send("Debugger.enable")
+    def remove_before_read(_):
+        Path(p).unlink()
+        cdp.send("Debugger.resume")
+    cdp.once("Debugger.paused", remove_before_read)
+    try:
+        page.evaluate("""()=>{const v=window.__postil.mgr.active().view, raw=v.outputText;
+          v.outputText=function(live) {
+            if(live) { delete v.outputText; debugger; }
+            return raw.call(this,live);
+          };
+          setTimeout(()=>window.__postil.save(),0);
+        }""")
+        dialog(page, "文件已被删除")
+    finally:
+        cdp.detach()
+    put_utf8(p, "restored before creating\n")
+    answer(page, "overwrite")
+    assert merge_dlg(page)["conflictCount"] == 1 and get_utf8(p) == "restored before creating\n"
+    merge_act(page, "cancel")
+    close_doc(page, p)
+
+    p = start("review-recreate.md")
+    Path(p).unlink()
+    merge_act(page, "finish")
+    dialog(page, "文件已被删除")
+    put_utf8(p, "RESTORED BY OTHER WRITER\n")
+    answer(page, "overwrite")
+    m = merge_dlg(page)
+    assert get_utf8(p) == "RESTORED BY OTHER WRITER\n"
+    assert "LOCAL_A" in text(page) and "DISK" in text(page)
+    merge_act(page, "cancel")
+    close_doc(page, p)
+
+    for enc, bom, label in (("utf-8", b"\xef\xbb\xbf", "UTF-8"), ("utf-16-le", b"\xff\xfe", "UTF-16 LE"),
+                             ("utf-16-be", b"\xfe\xff", "UTF-16 BE")):
+        p = write_text("review-encoding-" + enc + ".md", "Title\nText\nEnd\n")
+        open_doc(app, page, p, "source")
+        page.evaluate("()=>window.__postil.redecode('GBK')")
+        wait_for(lambda: Postil.active(page)["encoding"] == "GBK")
+        put(page, 2, 3)
+        page.keyboard.insert_text(" 本地")
+        Path(p).write_bytes(bom + "Title\nText 更新\nEnd\n".encode(enc))
+        save_key(page)
+        m = merge_dlg(page)
+        assert m["diskEncoding"] == label and m["diskBom"] and not m["diskLossy"], m
+        assert "磁盘编码已变化" in page.locator(".mg-notices").text_content()
+        merge_act(page, "finish")
+        wait_clean(page)
+        assert Path(p).read_bytes() == bom + "Title\nText 更新\nEnd 本地\n".encode(enc)
+        close_doc(page, p)
+
+
+@case("V0.6.0 review 04、09–11：重比对和模式切换保留手写稿、导航与 Tab 落在可见控件")
+def t_merge_ui_review(app: Postil):
+    page = main_page(app)
+    p = write_text("review-navigation.md", "A\nB\nC\nD\nE\nF\nG\n")
+    open_doc(app, page, p, "source")
+    ev(page, "ed.replaceText(a)", "A\nlocal-B\nC\nlocal-D\nE\nF\nG\n")
+    disk = "A\ndisk-B\nC\ndisk-D\nE\nF\nG\n"
+    put_utf8(p, disk)
+    save_key(page)
+    assert merge_dlg(page)["conflictCount"] == 2
+    h = page.locator('.mg-hunk-conflict').first
+    h.locator('[data-pick=ours]').focus()
+    page.keyboard.press("Alt+ArrowDown")
+    assert page.evaluate("()=>document.activeElement.closest('.mg-hunk').dataset.conflictIndex") == "1"
+    page.keyboard.press("Enter")
+    assert [x["choice"] for x in merge_dlg(page)["hunks"] if x["kind"] == "conflict"] == [None, "ours"]
+    for draft in ("", "previous draft\nsecond line"):
+        h.locator('[data-pick=custom]').click()
+        h.locator('textarea').fill(draft)
+        h.locator('[data-pick=both]').click()
+        h.locator('[data-pick=custom]').click()
+        assert h.locator('textarea').input_value() == draft
+    merge_act(page, "reset")
+    h.locator('[data-pick=custom]').click()
+    assert h.locator('textarea').input_value() != "previous draft\nsecond line"
+    h.locator('textarea').fill("previous draft\nsecond line")
+    page.locator('.mg-hunk-conflict').nth(1).locator('[data-pick=ours]').click()
+    for cmd, suffix in (("refresh", "1"), ("finish", "2")):
+        old = merge_dlg(page)["diskHash"]
+        put_utf8(p, disk + suffix + "\n")
+        wait_for(lambda: page.evaluate("()=>window.__postil.merge()?.diskChangedNotice"))
+        page.locator('.merge-dlg [data-act="' + cmd + '"]').click()
+        m = wait_for(lambda: (lambda x: x if x and x["diskHash"] != old else None)(page.evaluate("()=>window.__postil.merge()")))
+        assert m["canFinish"] and h.locator('textarea').input_value() == "previous draft\nsecond line"
+    put_utf8(p, disk.replace("disk-B", "different-B"))
+    wait_for(lambda: page.evaluate("()=>window.__postil.merge()?.diskChangedNotice"))
+    page.locator('.merge-dlg [data-act=refresh]').click()
+    assert not merge_dlg(page)["canFinish"]
+    assert page.locator('.mg-notices textarea').input_value() == "previous draft\nsecond line"
+    put_utf8(p, disk.replace("disk-B", "different-B") + "again\n")
+    wait_for(lambda: page.evaluate("()=>window.__postil.merge()?.diskChangedNotice"))
+    page.locator('.merge-dlg [data-act=refresh]').click()
+    assert page.locator('.mg-notices textarea').input_value() == "previous draft\nsecond line"
+    merge_act(page, "cancel")
+    close_doc(page, p)
+
+    p = write_text("review-focus.md", "A\nB\nC")
+    open_doc(app, page, p, "source")
+    edit_now(page, "LOCAL_")
+    put_utf8(p, "A\nB\nDISK")
+    save_key(page)
+    assert merge_dlg(page)["conflictCount"] == 0
+    for key in ("Tab", "Shift+Tab"):
+        visited = set()
+        for _ in range(40):
+            page.keyboard.press(key)
+            item = page.evaluate("""()=>{const e=document.activeElement; return e.closest('.merge-dlg') &&
+                e.getClientRects().length ? [e.dataset.act, e.className, e.textContent.slice(0,20)] : null}""")
+            assert item
+            visited.add(tuple(item))
+            if item[0] == "finish":
+                break
+        assert len(visited) > 3 and item[0] == "finish", visited
+    merge_act(page, "cancel")
+    close_doc(page, p)
+
+
+@case("V0.6.0 review 05–07：独立行尾修改、二方精确选边、崩溃恢复后继续编辑混合换行")
+def t_merge_raw_review(app: Postil):
+    page = main_page(app)
+    for i, (base, local, external, want) in enumerate([
+            ("A\nB", "A\nLOCAL", "A\nB\n", "A\nLOCAL\n"),
+            ("A\nB\n", "A\nB", "A\nDISK\n", "A\nDISK"),
+            ("A\nB\nC", "A\nLOCAL\nC", "A\nB\r\nC", "A\nLOCAL\r\nC")]):
+        p = write_text(f"review-eol-{i}.md", base)
+        open_doc(app, page, p, "source")
+        ev(page, "ed.replaceText(a)", local)
+        put_utf8(p, external)
+        save_key(page)
+        assert merge_dlg(page)["mergedText"] == want
+        merge_act(page, "finish")
+        wait_clean(page)
+        assert get_utf8(p) == want
+        close_doc(page, p)
+
+    base = "A\r\nB\nC\rD\r\nE\r\nF\nG"
+    p = write_text("review-recover.md", base)
+    open_doc(app, page, p, "source")
+    edit_now(page, "LOCAL_")
+    ev(page, "v.writeBackup()")
+    wait_for(lambda: bool(backups()))
+    paths = [write_text("review-legacy-" + side + ".md", "same\n") for side in ("ours", "theirs")]
+    app.kill()
+    put_utf8(p, base + "_DISK")
+    for i, path in enumerate(paths):
+        bid = f"reviewOld{i}"
+        (DATA / "backups" / (bid + ".json")).write_text(json.dumps({
+            "id": bid, "path": path, "text": "same", "base": "oldhash", "at": int(time.time() * 1000),
+        }), encoding="utf-8")
+    app.launch()
+    page = main_page_after_restart(app)
+    for path in [p, *paths]:
+        wait_for(lambda: page.evaluate("(p)=>!!window.__postil.mgr.byPath(p)", path))
+        page.evaluate("(p)=>window.__postil.mgr.activatePath(p)", path)
+        page.locator(".doc.active [data-act=restore]").click()
+        wait_for(lambda: dirty(page))
+        if path == p:
+            edit_now(page, "NEW_")
+            assert ev(page, "v.outputText(true)") == "NEW_LOCAL_" + base
+            ev(page, "v.writeBackup()")
+            app.kill()
+            app.launch()
+            page = main_page_after_restart(app)
+            page.evaluate("(p)=>window.__postil.mgr.activatePath(p)", path)
+            page.locator(".doc.active [data-act=restore]").click()
+            wait_for(lambda: dirty(page))
+            assert ev(page, "v.outputText(true)") == "NEW_LOCAL_" + base
+        save_key(page)
+        m = merge_dlg(page)
+        if path == p:
+            want = "NEW_LOCAL_" + base + "_DISK"
+            assert m["mergedText"] == want, m
+        else:
+            assert not m["hasBase"] and m["conflictCount"] == 1
+            assert "无末尾换行" in page.locator(".mg-hunk-conflict").text_content()
+            side = "ours" if path == paths[0] else "theirs"
+            merge_act(page, "all-" + side)
+            want = "same" if side == "ours" else "same\n"
+        merge_act(page, "finish")
+        wait_clean(page)
+        wait_for(lambda: ev(page, "!v.saving"), what="合并保存回执")
+        assert get_utf8(path) == want
+        close_doc(page, path)
+
+
 @case("写不出的字符：转换为 Big5 时提示并可改用 UTF-8；GBK 文件里输入表情按兼容的 GB18030 保存，原有字节不变")
 def t_unmappable(app: Postil):
     page = main_page(app)
@@ -1627,6 +1893,7 @@ def main():
         if not app.alive():
             raise SystemExit("应用没有启动")
         for t in (t_gbk_crlf, t_keep_format, t_conflict, t_merge_auto, t_merge_conflicts, t_merge_edges,
+                  t_merge_save_review, t_merge_ui_review, t_merge_raw_review,
                   t_unmappable, t_convert, t_close_prompt, t_split, t_replace,
                   t_autosave, t_readonly, t_windows, t_goto, t_perf, t_crash, t_orphans, t_no_errors):
             if not app.alive():

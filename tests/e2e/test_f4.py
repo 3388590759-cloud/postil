@@ -1669,6 +1669,62 @@ def t_handoff_edges(app: Postil):
     return f"{7 - len(bad)}/7 项"
 
 
+@case("V0.6.0 review 08：按合并落盘正文分别保留或重开建议，旁路写失败可单独重试")
+def t_merged_suggestions(app: Postil):
+    page = MAIN["page"]
+    original = "Target one.\n\nAnchor.\n\nTarget two.\n\nThird obsolete word.\n"
+    for retry in (False, True):
+        p = write_text(f"merged-suggestions-{retry}.md", original)
+        open_doc(app, page, p)
+        page.evaluate("()=>window.__postil.setMode('split')")
+        ids = []
+        for quote, replacement in (("Target one", "Approved"), ("Target two", "Approved"), ("obsolete", "")):
+            select_text(page, quote)
+            page.keyboard.press("Control+Alt+KeyM")
+            sid = submit(page, "", kind="suggestion", replace=replacement)
+            assert page.evaluate("(id)=>window.__postil.cm().applySuggestion(id)", sid)
+            ids.append(sid)
+            wait_for(lambda: quote not in page.locator(".doc.active .content").inner_text())
+        external = original.replace("Target one.", "External one.").replace("Target two.", "External two.")
+        if retry:
+            external = external.replace("Third obsolete word.", "Third obsolete word revised.")
+        Path(p).write_bytes(external.encode())
+        page.keyboard.press("Control+s")
+        blocks = page.locator(".mg-hunk-conflict")
+        wait_for(lambda: blocks.count() == (3 if retry else 2))
+        blocks.nth(0).locator('[data-pick=custom]').click()
+        blocks.nth(0).locator('textarea').fill("Approved.")
+        blocks.nth(1).locator('[data-pick=theirs]').click()
+        if retry:
+            blocks.nth(2).locator('[data-pick=theirs]').click()
+        if retry:
+            writable = read_side(p)
+            write_side(p, {**writable, "version": 2})
+            wait_for(lambda: state(page)["readonly"])
+        page.locator('.merge-dlg [data-act=finish]').click()
+        want = "Approved.\n\nAnchor.\n\nExternal two.\n\nThird  word.\n"
+        if retry:
+            want = want.replace("Third  word.", "Third obsolete word revised.")
+        wait_for(lambda: Path(p).read_bytes() == want.encode())
+        if retry:
+            wait_for(lambda: ev(page, "!v.saving && cm.pendingReopen.length===2"))
+            before = Path(p).stat().st_mtime_ns
+            page.keyboard.press("Control+w")
+            assert ev(page, "v.tab.path") == p
+            write_side(p, writable)
+            wait_for(lambda: not state(page)["readonly"])
+            assert page.evaluate("()=>window.__postil.save()")
+            assert Path(p).stat().st_mtime_ns == before
+        expected = ["resolved", "open", "open" if retry else "resolved"]
+        def statuses():
+            return {item["id"]: item["status"] for item in read_side(p)["comments"]}
+        wait_for(lambda: [statuses().get(k) for k in ids] == expected)
+        page.keyboard.press("Control+w")
+        wait_for(lambda: page.evaluate("(p)=>!window.__postil.mgr.byPath(p)",p))
+        open_doc(app, page, p)
+        assert [statuses()[k] for k in ids] == expected
+
+
 @case("日志里没有前端错误")
 def t_no_errors(app: Postil):
     log = app.log_text()
@@ -1693,7 +1749,7 @@ def main():
         t_create(app)
         if not app.alive():
             raise SystemExit("应用没有启动")
-        for t in (t_suggest, t_thread, t_external, t_lock, t_relocate, t_narrow, t_prefs, t_persist, t_handoff, t_handoff_edges, t_no_errors):
+        for t in (t_suggest, t_thread, t_external, t_lock, t_relocate, t_narrow, t_prefs, t_persist, t_handoff, t_handoff_edges, t_merged_suggestions, t_no_errors):
             if not app.alive():
                 raise SystemExit("应用意外退出")
             t(app)

@@ -241,20 +241,32 @@ export class SourceEditor {
 
   /** 当前内容作为新的基准（打开、保存成功后） */
   markSaved() {
+    this.rawBase = null;
     this.base = this.doc;
     this.changes = CM.ChangeSet.empty(this.base.length);
     this.dirtyVer = -1;
   }
 
+  // 草稿可自带逐行换行。它是还原原文的起点，脏状态仍与磁盘基准比较。
+  useDraftRaw(raw, diskText = null) {
+    if (diskText != null) {
+      this.base = this.view.state.toText(diskText.replace(/\r\n?/g, '\n'));
+      this.dirtyVer = -1;
+    }
+    this.rawBase = raw;
+    this.changes = CM.ChangeSet.empty(this.doc.length);
+  }
+
   /** 保存开始：记下这一刻的文档；之后的输入单独记，保存成功后仍算未保存 */
   beginSave() {
-    this.pending = { doc: this.doc, changes: this.changes, after: CM.ChangeSet.empty(this.doc.length) };
+    this.pending = { doc: this.doc, rawBase: this.rawBase, changes: this.changes, after: CM.ChangeSet.empty(this.doc.length) };
   }
 
   endSave(ok) {
     const p = this.pending;
     this.pending = null;
     if (!ok || !p) return;
+    this.rawBase = null;
     this.base = p.doc;
     this.changes = p.after;
     this.dirtyVer = -1;
@@ -269,6 +281,7 @@ export class SourceEditor {
     const snap = this.pending && !live;
     const doc = snap ? this.pending.doc : this.doc;
     const changes = snap ? this.pending.changes : this.changes;
+    baseRaw = (snap ? this.pending.rawBase : this.rawBase) ?? baseRaw;
     const sep = eolString(eol);
     if (override) return doc.sliceString(0, doc.length, eolString(override));
     if (!changes) return doc.sliceString(0, doc.length, sep);

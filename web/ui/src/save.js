@@ -35,21 +35,26 @@ export function saveView(view, opts = {}) {
   return view.saving;
 }
 
-function finishSaved(v, res, { text, path, as, auto, encoding, converting, merged = false }) {
-  if (merged) v.savedMerged(res, { text, path });
-  else v.saved(res, { text, path });
+async function finishSaved(v, res, { text, path, as, auto, encoding, converting, merged = false, reopens = [] }) {
+  if (merged || v.stagedReopens != null) {
+    const pending = v.stagedReopens ?? reopens;
+    v.stagedReopens = null;
+    await v.savedMerged(res, { text, path, reopens: pending });
+    if (!(await v.cmts.syncReopens())) return false;
+  } else await v.saved(res, { text, path });
   // 文件夹树：本窗口保存的版本不算外部修改（F9-02）
   window.dispatchEvent(new CustomEvent('postil:saved', { detail: { path, mtime: res.mtime, size: res.size } }));
   // GBK 写不出的字符（如表情）：按兼容 GBK 的 GB18030 写出，原有的字节不变
   if (res.notice) toast(res.notice, { error: !!res.noticeError, ms: res.noticeError ? 5500 : 2400 });
   else if (res.encoding !== encoding) toast(`有 ${encoding} 以外的字符，已按 ${res.encoding} 保存（原有内容的字节不变）`, { ms: 4000 });
   else if (!auto) toast(as ? `已另存为 ${basename(path)}` : merged ? '已合并并保存' : converting ? `已按 ${res.encoding}${res.bom ? ' BOM' : ''} 保存` : '已保存', { ms: 1600 });
+  return true;
 }
 
 async function doSave(v, opts) {
   const { as = false, auto = false, force = false } = opts;
   const d = v.data;
-  if (!d) return false;
+  if (!d || !(await v.cmts.syncReopens())) return false;
   const encoding = opts.encoding || d.encoding;
   const bom = opts.bom ?? (opts.encoding ? opts.encoding.startsWith('UTF-16') : d.bom);
   const converting = encoding !== d.encoding || bom !== d.bom;
@@ -83,7 +88,7 @@ async function doSave(v, opts) {
   const text = v.outputText();
   let res;
   try {
-    res = await invoke('save_doc', { req: { path, text, encoding, bom, expect: as ? null : v.baseHash, force } });
+    res = await invoke('save_doc', { req: { path, text, encoding, bom, expect: as ? null : v.baseHash, force, createOnly: !!opts.createOnly && !as } });
   } catch (e) {
     v.endSave(false);
     return failed(v, String(e), opts);
@@ -102,15 +107,14 @@ async function doSave(v, opts) {
     }
     if (res.status === 'deleted') {
       const c = await askDeleted(path);
-      if (c === 'overwrite') return doSave(v, { ...opts, force: true });
+      if (c === 'overwrite') return doSave(v, { ...opts, createOnly: true });
       if (c === 'saveas') return doSave(v, { ...opts, as: true, force: false });
       return false;
     }
     // F3-07：磁盘文件已被外部修改 → 进入三方冲突合并对话框
     return resolveConflict(v, opts);
   }
-  finishSaved(v, res, { text, path, as, auto, encoding, converting });
-  return true;
+  return finishSaved(v, res, { text, path, as, auto, encoding, converting });
 }
 
 /**
@@ -124,22 +128,31 @@ async function resolveConflict(v, opts) {
   const path = v.tab.path;
   const wasClosing = v.closing;
   v.holdAutoSave(true);
+  let previous = [];
+  let comparison = null;
   try {
     while (!v.disposed) {
-      const oursRaw = v.outputText(true);
+      const version = v.editor?.version;
+      const oursRaw = comparison?.ours ?? v.outputText(true);
+      const base = comparison ? comparison.base : v.baseText;
       let plan;
       try {
         plan = await invoke('merge_prepare', {
-          req: { path, base: v.baseText, ours: oursRaw, encoding: v.tab.encoding || null },
+          req: { path, base, ours: oursRaw, encoding: v.tab.encoding || null },
         });
       } catch (e) {
         toast(`无法读取磁盘上的版本：${e}`, { error: true, ms: 5000 });
         return false;
       }
       if (v.disposed) return false;
+      if (version !== v.editor?.version) {
+        comparison = null;
+        previous = previous.map((x) => ({ ...x, key: null }));
+        continue;
+      }
       if (plan.status === 'deleted') {
         const c = await askDeleted(path);
-        if (c === 'overwrite') return doSave(v, { ...opts, force: true });
+        if (c === 'overwrite') return doSave(v, { ...opts, createOnly: true });
         if (c === 'saveas') return doSave(v, { ...opts, as: true, force: false });
         return false;
       }
@@ -152,6 +165,7 @@ async function resolveConflict(v, opts) {
       const r = await openMergeDialog({
         path,
         plan,
+        previous,
         localEncoding: d.encoding,
         localBom: !!d.bom,
         localEol: d.eol,
@@ -164,6 +178,12 @@ async function resolveConflict(v, opts) {
         if (v.externalDismissed !== v.externalHash) v.showExternalBanner();
         return false;
       }
+      previous = r.choices || [];
+      if (version !== v.editor?.version) {
+        previous = previous.map((x) => ({ ...x, key: null }));
+        comparison = null;
+        continue;
+      }
       if (r.action === 'refresh') continue;
       if (r.action === 'saveas') {
         const ok = await doSave(v, { ...opts, as: true, force: false });
@@ -171,17 +191,46 @@ async function resolveConflict(v, opts) {
         return ok;
       }
       if (r.action === 'apply') {
-        const res = await writeMerged(v, {
-          path,
-          text: r.text,
-          encoding: r.encoding,
-          bom: r.bom,
-          expect: r.diskHash,
-          force: false,
-          as: false,
-          converting: r.encoding !== d.encoding || r.bom !== d.bom,
-        });
-        if (res === 'retry-merge') {
+        const suggestions = comparison?.suggestions ?? v.cmts.appliedSnapshot();
+        const reopens = v.cmts.mergeReopens(r.keeps, suggestions);
+        // 保留尚未提交的确认稿；精确行尾与磁盘基准分别记录。
+        const editor = await v.ensureEditor();
+        if (!editor || v.disposed) return false;
+        if (version != null && editor.version !== version) { comparison = null; continue; }
+        v.stagedReopens = reopens;
+        editor.replaceText(r.text, { history: true });
+        editor.useDraftRaw(r.text, plan.diskText);
+        // 即使本次写盘失败，下次保存也必须沿用刚实际读到的磁盘版本与编码。
+        Object.assign(d, { text: plan.diskText, hash: plan.diskHash, encoding: plan.diskEncoding,
+          bom: !!plan.diskBom, lossy: !!plan.diskLossy, eol: plan.diskEol });
+        if (v.tab.encoding) v.tab.encoding = plan.diskEncoding;
+        v.baseHash = plan.diskHash;
+        v.baseText = plan.diskText;
+        v.updateDirty();
+        v.backupVer = null;
+        v.scheduleBackup();
+        v.beginSave();
+        const stagedVersion = editor.version;
+        let res;
+        try {
+          res = await writeMerged(v, {
+            path,
+            text: r.text,
+            encoding: r.encoding,
+            bom: r.bom,
+            expect: r.diskHash,
+            force: false,
+            as: false,
+            reopens,
+            converting: r.encoding !== d.encoding || r.bom !== d.bom,
+          });
+        } finally {
+          if (editor.pending) v.endSave(false);
+        }
+        if (res === 'retry-merge' || res === 'restored-file') {
+          // 没有新输入时沿用原左右栏以恢复选择；有输入时从刚比对的磁盘和实时草稿重新合并。
+          comparison = res === 'retry-merge' && editor.version === stagedVersion ? { base, ours: oursRaw, suggestions } : null;
+          if (!comparison) previous = previous.map((x) => ({ ...x, key: null }));
           toast('合并期间磁盘上的文件又被外部修改了，已重新比对最新版本', { ms: 4000 });
           continue;
         }
@@ -199,7 +248,7 @@ async function writeMerged(v, req) {
   let res;
   try {
     res = await invoke('save_doc', {
-      req: { path: req.path, text: req.text, encoding: req.encoding, bom: req.bom, expect: req.as ? null : req.expect, force: req.force },
+      req: { path: req.path, text: req.text, encoding: req.encoding, bom: req.bom, expect: req.as ? null : req.expect, force: req.force, createOnly: !!req.createOnly && !req.as },
     });
   } catch (e) {
     const msg = String(e);
@@ -225,10 +274,10 @@ async function writeMerged(v, req) {
     await choose({ title: '保存失败', message: msg, buttons: [{ id: 'ok', label: '确定', primary: true }], cancel: 'ok' });
     return false;
   }
-  if (res.status === 'modified') return 'retry-merge';
+  if (res.status === 'modified') return req.createOnly ? 'restored-file' : 'retry-merge';
   if (res.status === 'deleted') {
     const c = await askDeleted(req.path);
-    if (c === 'overwrite') return writeMerged(v, { ...req, force: true });
+    if (c === 'overwrite') return writeMerged(v, { ...req, createOnly: true });
     if (c === 'saveas') {
       const dst = await invoke('save_dialog', { path: req.path });
       if (!dst) return false;
@@ -236,8 +285,7 @@ async function writeMerged(v, req) {
     }
     return false;
   }
-  finishSaved(v, res, { text: req.text, path: req.path, as: req.as, auto: false, encoding: req.encoding, converting: req.converting, merged: true });
-  return true;
+  return finishSaved(v, res, { reopens: req.reopens, text: req.text, path: req.path, as: req.as, auto: false, encoding: req.encoding, converting: req.converting, merged: true });
 }
 
 function askDeleted(path) {
@@ -280,6 +328,7 @@ async function failed(v, msg, opts) {
  * @param views 要关闭的文档视图（可以包括没有修改的，这里自己筛）
  */
 export async function confirmClose(views) {
+  for (const v of views) if (v && !(await v.cmts.syncReopens())) return false;
   const dirty = views.filter((v) => v && v.dirty);
   if (!dirty.length) return true;
   // 询问期间停掉自动保存：定时器到点写了盘，再选“不保存”就晚了

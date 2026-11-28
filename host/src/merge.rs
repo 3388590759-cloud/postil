@@ -259,26 +259,15 @@ pub struct MergePlan {
     pub hunks: Vec<MergeHunk>,
 }
 
-/// 未改动行的行尾选择：只有“我”改了这一行的行尾（如增删文末换行）时用我的，否则保留磁盘的行尾
-fn resolved_equal_lines(base: &[Line<'_>], ours: &[Line<'_>], theirs: &[Line<'_>]) -> Vec<LineOut> {
-    let mut out = Vec::with_capacity(base.len());
-    for i in 0..base.len() {
-        let eol = if ours[i].eol != base[i].eol && theirs[i].eol == base[i].eol {
-            ours[i].eol
-        } else {
-            theirs[i].eol
-        };
-        out.push(LineOut { text: base[i].text.to_string(), eol: eol.to_string() });
-    }
-    out
+/// 可定位到同一基准行时，正文与行尾分别进行三方比较。
+fn merge_eol<'a>(base: &str, ours: &'a str, theirs: &'a str) -> Option<&'a str> {
+    if ours == theirs || theirs == base { Some(ours) }
+    else if ours == base { Some(theirs) }
+    else { None }
 }
 
 fn to_outs(lines: &[Line<'_>]) -> Vec<LineOut> {
     lines.iter().map(|l| l.to_out()).collect()
-}
-
-fn same_texts(a: &[Line<'_>], b: &[Line<'_>]) -> bool {
-    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.text == y.text)
 }
 
 /// 识别统一换行符：全部行尾一致时返回对应字符串，空文件或混合换行返回 None
@@ -300,15 +289,6 @@ fn uniform_eol(lines: &[Line<'_>]) -> Option<&'static str> {
     seen
 }
 
-/// 磁盘把整个文件的统一换行符换成了另一种（如 LF → CRLF）：把 ours 的非空行尾对齐过去，避免拼出意外的混合换行
-fn harmonize_eol(lines: &mut [LineOut], target: &str) {
-    for l in lines {
-        if !l.eol.is_empty() {
-            l.eol = target.to_string();
-        }
-    }
-}
-
 /// 计算三方合并方案；base 为 None 时回退二方对比（所有差异都标为冲突，绝不悄悄丢弃任何一方）
 pub fn compute(base: Option<&str>, ours: &str, theirs: &str) -> MergePlan {
     let default_eol = (!theirs.is_empty())
@@ -322,11 +302,39 @@ pub fn compute(base: Option<&str>, ours: &str, theirs: &str) -> MergePlan {
     }
 }
 
+/// 正文已经对齐的区间仍可能有行尾冲突。只把真正需要选择的连续行切成冲突块。
+fn push_context(hunks: &mut Vec<MergeHunk>, base: Option<&[Line<'_>]>, ours: &[Line<'_>],
+                theirs: &[Line<'_>], starts: (usize, usize, usize)) {
+    let (bs, os, ts) = starts;
+    let eol = |i: usize| match base {
+        Some(lines) => merge_eol(lines[i].eol, ours[i].eol, theirs[i].eol),
+        None => (ours[i].eol == theirs[i].eol).then_some(ours[i].eol),
+    };
+    let mut i = 0;
+    while i < ours.len() {
+        let start = i;
+        let conflict = eol(i).is_none();
+        i += 1;
+        while i < ours.len() && eol(i).is_none() == conflict { i += 1; }
+        let merged = if conflict { Vec::new() } else {
+            (start..i).map(|k| LineOut { text: ours[k].text.into(), eol: eol(k).unwrap().into() }).collect()
+        };
+        hunks.push(MergeHunk {
+            id: hunks.len(), kind: if conflict { "conflict" } else { "equal" },
+            base_start: bs + start + 1, ours_start: os + start + 1, theirs_start: ts + start + 1,
+            base_lines: Vec::new(),
+            ours_lines: if conflict { to_outs(&ours[start..i]) } else { Vec::new() },
+            theirs_lines: if conflict { to_outs(&theirs[start..i]) } else { Vec::new() },
+            merged_lines: merged,
+        });
+    }
+}
+
 fn compute_two_way(ours_str: &str, theirs_str: &str, default_eol: &'static str) -> MergePlan {
     let ours = split_lines(ours_str);
     let theirs = split_lines(theirs_str);
-    let ot: Vec<&str> = ours.iter().map(|l| l.text).collect();
-    let tt: Vec<&str> = theirs.iter().map(|l| l.text).collect();
+    let ot: Vec<_> = ours.iter().map(|l| l.text).collect();
+    let tt: Vec<_> = theirs.iter().map(|l| l.text).collect();
     let edits = diff_lines(&ot, &tt);
 
     let mut hunks = Vec::new();
@@ -335,24 +343,7 @@ fn compute_two_way(ours_str: &str, theirs_str: &str, default_eol: &'static str) 
     let mut t_pos = 0usize;
 
     let push_equal = |hunks: &mut Vec<MergeHunk>, o_s: usize, o_e: usize, t_s: usize, t_e: usize| {
-        if o_e <= o_s {
-            return;
-        }
-        let merged = (0..(o_e - o_s))
-            .map(|k| LineOut { text: ours[o_s + k].text.to_string(), eol: theirs[t_s + k].eol.to_string() })
-            .collect();
-        hunks.push(MergeHunk {
-            id: hunks.len(),
-            kind: "equal",
-            base_start: 1,
-            ours_start: o_s + 1,
-            theirs_start: t_s + 1,
-            base_lines: Vec::new(),
-            ours_lines: Vec::new(),
-            theirs_lines: Vec::new(),
-            merged_lines: merged,
-        });
-        debug_assert_eq!(o_e - o_s, t_e - t_s);
+        push_context(hunks, None, &ours[o_s..o_e], &theirs[t_s..t_e], (0, o_s, t_s));
     };
 
     for e in edits {
@@ -368,18 +359,24 @@ fn compute_two_way(ours_str: &str, theirs_str: &str, default_eol: &'static str) 
             theirs_lines: to_outs(&theirs[e.side_start..e.side_end]),
             merged_lines: Vec::new(),
         });
-        stats.conflicts += 1;
         o_pos = e.base_end;
         t_pos = e.side_end;
     }
     push_equal(&mut hunks, o_pos, ours.len(), t_pos, theirs.len());
+    stats.conflicts = hunks.iter().filter(|h| h.kind == "conflict").count();
     MergePlan { has_base: false, default_eol, stats, hunks }
 }
 
 fn compute_three_way(base_str: &str, ours_str: &str, theirs_str: &str, default_eol: &'static str) -> MergePlan {
     let base = split_lines(base_str);
-    let ours = split_lines(ours_str);
+    let mut ours = split_lines(ours_str);
     let theirs = split_lines(theirs_str);
+    let disk_conversion = uniform_eol(&base).zip(uniform_eol(&theirs)).filter(|(old, new)| old != new);
+    if let Some((old, new)) = disk_conversion {
+        for line in &mut ours {
+            if line.eol == old { line.eol = new; }
+        }
+    }
     let bt: Vec<&str> = base.iter().map(|l| l.text).collect();
     let ot: Vec<&str> = ours.iter().map(|l| l.text).collect();
     let tt: Vec<&str> = theirs.iter().map(|l| l.text).collect();
@@ -397,22 +394,8 @@ fn compute_three_way(base_str: &str, ours_str: &str, theirs_str: &str, default_e
     let mut ti = 0usize;
 
     let push_equal = |hunks: &mut Vec<MergeHunk>, bs: usize, be: usize, os: usize, ts: usize| {
-        if be <= bs {
-            return;
-        }
         let len = be - bs;
-        let merged = resolved_equal_lines(&base[bs..be], &ours[os..os + len], &theirs[ts..ts + len]);
-        hunks.push(MergeHunk {
-            id: hunks.len(),
-            kind: "equal",
-            base_start: bs + 1,
-            ours_start: os + 1,
-            theirs_start: ts + 1,
-            base_lines: Vec::new(),
-            ours_lines: Vec::new(),
-            theirs_lines: Vec::new(),
-            merged_lines: merged,
-        });
+        push_context(hunks, Some(&base[bs..be]), &ours[os..os + len], &theirs[ts..ts + len], (bs, os, ts));
     };
 
     while oi < eo.len() || ti < et.len() {
@@ -546,7 +529,35 @@ fn compute_three_way(base_str: &str, ours_str: &str, theirs_str: &str, default_e
         let o_slice = &ours[o_pos..o_end];
         let t_slice = &theirs[t_pos..t_end];
 
-        if has_o && !has_t {
+        // 保留独立的行尾修改。行数变化且另一侧也改了行尾时，映射有歧义，交给用户选择。
+        let aligned = b_slice.len() == o_slice.len() && b_slice.len() == t_slice.len();
+        let mut local;
+        let mut disk;
+        let mut eol_conflict = false;
+        let (o_slice, t_slice) = if aligned && o_slice.iter().zip(t_slice).any(|(o,t)| o.eol != t.eol) {
+            local = o_slice.to_vec();
+            disk = t_slice.to_vec();
+            for ((o, t), b) in local.iter_mut().zip(&mut disk).zip(b_slice) {
+                if let Some(eol) = merge_eol(b.eol, o.eol, t.eol) {
+                    o.eol = eol;
+                    t.eol = eol;
+                } else {
+                    eol_conflict = true;
+                    if o.text == b.text { o.text = t.text; }
+                    else if t.text == b.text { t.text = o.text; }
+                }
+            }
+            (local.as_slice(), disk.as_slice())
+        } else {
+            if !aligned {
+                let unchanged = if !has_t { Some(t_slice) } else if !has_o { Some(o_slice) } else { None };
+                eol_conflict = unchanged.is_some_and(|side| side.iter().zip(b_slice).any(|(line, original)| {
+                    line.eol != original.eol && disk_conversion != Some((original.eol, line.eol))
+                }));
+            }
+            (o_slice, t_slice)
+        };
+        if has_o && !has_t && !eol_conflict {
             hunks.push(MergeHunk {
                 id: hunks.len(),
                 kind: "ours",
@@ -559,7 +570,7 @@ fn compute_three_way(base_str: &str, ours_str: &str, theirs_str: &str, default_e
                 merged_lines: to_outs(o_slice),
             });
             stats.auto_ours += 1;
-        } else if has_t && !has_o {
+        } else if has_t && !has_o && !eol_conflict {
             hunks.push(MergeHunk {
                 id: hunks.len(),
                 kind: "theirs",
@@ -572,7 +583,7 @@ fn compute_three_way(base_str: &str, ours_str: &str, theirs_str: &str, default_e
                 merged_lines: to_outs(t_slice),
             });
             stats.auto_theirs += 1;
-        } else if same_texts(o_slice, t_slice) {
+        } else if o_slice == t_slice && !eol_conflict {
             // 两边改成了完全一样的内容：自动合并，不算冲突
             hunks.push(MergeHunk {
                 id: hunks.len(),
@@ -590,11 +601,11 @@ fn compute_three_way(base_str: &str, ours_str: &str, theirs_str: &str, default_e
             // 冲突块：剥离首尾两边改得完全一致的收敛行，只把真正不同的部分标成冲突
             let mut pre = 0;
             let lim = min(o_slice.len(), t_slice.len());
-            while pre < lim && o_slice[pre].text == t_slice[pre].text {
+            while pre < lim && o_slice[pre] == t_slice[pre] {
                 pre += 1;
             }
             let mut suf = 0;
-            while suf < lim - pre && o_slice[o_slice.len() - 1 - suf].text == t_slice[t_slice.len() - 1 - suf].text {
+            while suf < lim - pre && o_slice[o_slice.len() - 1 - suf] == t_slice[t_slice.len() - 1 - suf] {
                 suf += 1;
             }
             if pre > 0 {
@@ -624,7 +635,6 @@ fn compute_three_way(base_str: &str, ours_str: &str, theirs_str: &str, default_e
                 theirs_lines: to_outs(tm),
                 merged_lines: Vec::new(),
             });
-            stats.conflicts += 1;
             if suf > 0 {
                 hunks.push(MergeHunk {
                     id: hunks.len(),
@@ -650,24 +660,8 @@ fn compute_three_way(base_str: &str, ours_str: &str, theirs_str: &str, default_e
         push_equal(&mut hunks, b_pos, base.len(), o_pos, t_pos);
     }
 
-    // 基准和磁盘各自是统一换行且互不相同（例如原文件是 LF、外部工具按 CRLF 重写）：
-    // 把我的非空行尾与磁盘统一换行对齐，防止合并结果意外变成混合换行；原本就是混合换行的文件绝不触碰
-    let base_uni = uniform_eol(&base);
-    let theirs_uni = uniform_eol(&theirs);
-    let mut final_default_eol = default_eol;
-    if let (Some(bu), Some(tu)) = (base_uni, theirs_uni) {
-        if bu != tu {
-            final_default_eol = tu;
-            for h in &mut hunks {
-                harmonize_eol(&mut h.ours_lines, tu);
-                if h.kind != "equal" {
-                    harmonize_eol(&mut h.merged_lines, tu);
-                }
-            }
-        }
-    }
-
-    MergePlan { has_base: true, default_eol: final_default_eol, stats, hunks }
+    stats.conflicts = hunks.iter().filter(|h| h.kind == "conflict").count();
+    MergePlan { has_base: true, default_eol, stats, hunks }
 }
 
 /// 按各冲突块的选择拼接最终文本（供单元测试验证，并与前端 assembleMergedText 保持一致）
@@ -724,6 +718,7 @@ pub struct MergePrepareRes {
     pub status: &'static str,
     pub has_base: bool,
     pub disk_hash: String,
+    pub disk_text: String,
     pub disk_encoding: String,
     pub disk_bom: bool,
     pub disk_lossy: bool,
@@ -735,12 +730,12 @@ pub struct MergePrepareRes {
 
 /// 读取当前磁盘版本并计算三方合并方案（占用时沿用 docs::check_doc 的 12 × 50ms 重试）
 pub fn prepare(req: &MergePrepareReq) -> Result<MergePrepareRes, String> {
-    let chk = crate::docs::check_doc(&req.path, None, req.encoding.as_deref(), true)?;
-    if chk.status == "deleted" {
+    let Some(doc) = crate::docs::read_merge_doc(&req.path, req.encoding.as_deref())? else {
         return Ok(MergePrepareRes {
             status: "deleted",
             has_base: req.base.is_some(),
             disk_hash: String::new(),
+            disk_text: String::new(),
             disk_encoding: String::new(),
             disk_bom: false,
             disk_lossy: false,
@@ -749,13 +744,13 @@ pub fn prepare(req: &MergePrepareReq) -> Result<MergePrepareRes, String> {
             stats: MergeStats { auto_ours: 0, auto_theirs: 0, auto_both: 0, conflicts: 0 },
             hunks: Vec::new(),
         });
-    }
-    let doc = chk.doc.ok_or("无法读取磁盘上的文件")?;
+    };
     let plan = compute(req.base.as_deref(), &req.ours, &doc.text);
     Ok(MergePrepareRes {
         status: "ready",
         has_base: plan.has_base,
         disk_hash: doc.hash,
+        disk_text: doc.text,
         disk_encoding: doc.encoding,
         disk_bom: doc.bom,
         disk_lossy: doc.lossy,
@@ -781,6 +776,34 @@ mod tests {
         }
         out.extend(a[pos..].iter().map(|s| s.to_string()));
         out
+    }
+
+    #[test]
+    fn content_and_terminators_merge_independently() {
+        let choices = std::collections::HashMap::new();
+        for (base, local, disk, expected) in [
+            ("A\nB", "A\nLOCAL", "A\nB\n", "A\nLOCAL\n"),
+            ("A\nB\nC\n", "A\nX\nY\nC\n", "A\r\nB\r\nC\r\n", "A\r\nX\r\nY\r\nC\r\n"),
+            ("A\nB\n", "A\nB", "A\nDISK\n", "A\nDISK"),
+            ("A\nB", "A\nsame", "A\nsame\n", "A\nsame\n"),
+            ("A\nB\nC", "A\nlocal\nC", "A\nB\r\nC", "A\nlocal\r\nC"),
+        ] {
+            let plan = compute(Some(base), local, disk);
+            assert_eq!(plan.stats.conflicts, 0);
+            assert_eq!(assemble(&plan, &choices), expected);
+        }
+        let plan = compute(Some("a\nb\n"), "a\rb\n", "a\r\nb\n");
+        assert_eq!(plan.stats.conflicts, 1);
+        let h = plan.hunks.iter().find(|h| h.kind == "conflict").unwrap();
+        assert_eq!(assemble(&plan, &[(h.id, "theirs")].into()), "a\r\nb\n");
+    }
+
+    #[test]
+    fn two_way_differences_include_empty_final_terminator() {
+        let plan = compute(None, "same", "same\n");
+        assert_eq!(plan.stats.conflicts, 1);
+        assert_eq!(assemble(&plan, &[(0, "ours")].into()), "same");
+        assert_eq!(assemble(&plan, &[(0, "theirs")].into()), "same\n");
     }
 
     #[test]

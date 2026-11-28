@@ -125,6 +125,18 @@ fn build_doc(path: &str, bytes: &[u8], mtime: u64, forced: Option<&str>) -> DocD
     }
 }
 
+/// 冲突比对优先使用当前文件的 BOM；无 BOM 时仍尊重标签手选编码。
+pub fn read_merge_doc(path: &str, forced: Option<&str>) -> Result<Option<DocData>, String> {
+    match read_doc_bytes(Path::new(path)) {
+        Ok((bytes, mtime)) => {
+            let hint = if Encoding::for_bom(&bytes).is_some() { None } else { forced };
+            Ok(Some(build_doc(path, &bytes, mtime, hint)))
+        }
+        Err(ReadErr::NotFound) => Ok(None),
+        Err(ReadErr::Msg(msg)) => Err(msg),
+    }
+}
+
 pub fn read_doc(path: &str, forced: Option<&str>) -> Result<DocData, String> {
     let (bytes, mtime) = read_doc_bytes(Path::new(path)).map_err(|e| match e {
         ReadErr::NotFound => "文件不存在".into(),
@@ -444,6 +456,8 @@ pub struct SaveReq {
     /// 用户确认覆盖：不再检查
     #[serde(default)]
     pub force: bool,
+    #[serde(default)]
+    pub create_only: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -476,7 +490,7 @@ pub fn save_doc(req: &SaveReq) -> Result<SaveRes, String> {
         notice_error: false,
     };
     // 用户确认覆盖时不再核对
-    let expect = if req.force { None } else { req.expect.as_deref() };
+    let expect = if req.force || req.create_only { None } else { req.expect.as_deref() };
     // 写之前先核对一次：已经不一致就不必写临时文件。读到的原文留给 keep_lines 保留没改的行
     let mut orig = None;
     if let Some(expect) = expect {
@@ -488,11 +502,18 @@ pub fn save_doc(req: &SaveReq) -> Result<SaveRes, String> {
         }
     }
     let (mut bytes, encoding, bom) = encode(&req.text, &req.encoding, req.bom)?;
-    if let Some(o) = &orig {
+    if let Some(o) = orig.as_ref().filter(|b| Encoding::for_bom(b).is_none_or(|(enc, _)| Some(enc) == encoding_of(&encoding))) {
         bytes = keep_lines(bytes, &req.text, &encoding, o);
     }
     // 等待占用、重试替换期间文件可能被别的程序改写或删除：每次替换前都再核对
-    match write_checked(p, &bytes, &|| check(p, expect)) {
+    let write = if req.create_only {
+        crate::util::create_atomic(p, &bytes).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists { Fail::Refused("modified") } else { Fail::Io(save_io_msg(&e)) }
+        })
+    } else {
+        write_checked(p, &bytes, &|| check(p, expect))
+    };
+    match write {
         Ok(()) => {}
         Err(Fail::Refused(s)) => return Ok(refused(s)),
         Err(Fail::Io(m)) => return Err(m),
@@ -813,7 +834,7 @@ mod tests {
         fs::write(&f, b"one\r\n").unwrap();
         let base = hash_bytes(b"one\r\n");
         let req = |text: &str, expect: Option<String>, force: bool| SaveReq {
-            path: f.to_string_lossy().into(), text: text.into(), encoding: "UTF-8".into(), bom: false, expect, force,
+            path: f.to_string_lossy().into(), text: text.into(), encoding: "UTF-8".into(), bom: false, expect, force, create_only: false,
         };
         let r = save_doc(&req("two\r\n", Some(base.clone()), false)).unwrap();
         assert_eq!(r.status, "saved");
@@ -834,6 +855,22 @@ mod tests {
         assert!(!f.exists());
         // 没有临时文件留下
         assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn recreate_claims_the_path_once() {
+        let d = tmp_dir("create-only");
+        let f = d.join("restored.md");
+        let make = |text: &str| SaveReq { path: f.to_string_lossy().into(), text: text.into(),
+            encoding: "UTF-8".into(), bom: false, expect: None, force: false, create_only: true };
+        let a = make("writer A");
+        let b = make("writer B");
+        let t = std::thread::spawn(move || save_doc(&a).unwrap().status);
+        let right = save_doc(&b).unwrap().status;
+        let left = t.join().unwrap();
+        assert!(matches!((left, right), ("saved", "modified") | ("modified", "saved")));
+        assert_eq!(fs::read_to_string(&f).unwrap(), if left == "saved" { "writer A" } else { "writer B" });
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -883,7 +920,7 @@ mod tests {
         let dir = tmp_dir("sjis");
         let f = dir.join("s.md");
         fs::write(&f, &orig).unwrap();
-        let r = save_doc(&SaveReq { path: f.to_string_lossy().into(), text, encoding: "Shift_JIS".into(), bom: false, expect: Some(hash_bytes(&orig)), force: false }).unwrap();
+        let r = save_doc(&SaveReq { path: f.to_string_lossy().into(), text, encoding: "Shift_JIS".into(), bom: false, expect: Some(hash_bytes(&orig)), force: false, create_only: false }).unwrap();
         assert_eq!(r.status, "saved");
         assert_eq!(fs::read(&f).unwrap(), b"\xED\x40\xFA\x5C\r\n\xFA\x5C\r\nAB\r\n");
         let _ = fs::remove_dir_all(&dir);

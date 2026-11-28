@@ -86,6 +86,10 @@ function renderLines(lines, startLine, { peerLines = null, emptyLabel = '', line
     const ln = el('span', 'mg-ln', { text: startLine != null ? String(startLine + i) : '' });
     const peer = canPair ? peerLines[i].text : (lines.length === 1 && peerLines && peerLines.length === 1 ? peerLines[0].text : null);
     row.append(ln, renderLineText(lines[i].text, peer, markClass));
+    if (canPair && lines[i].eol !== peerLines[i].eol) {
+      const label = { '\n': 'LF', '\r\n': 'CRLF', '\r': 'CR', '': '无末尾换行' }[lines[i].eol];
+      row.append(el('span', 'mg-empty-hint', { text: label, title: '行尾' }));
+    }
     frag.append(row);
   }
   return frag;
@@ -147,6 +151,46 @@ export function assembleMergedText(plan, states, eolOverride = null) {
   return out;
 }
 
+// 在原冲突块内定位已应用建议。删除建议对应原位置两侧的接缝，不能靠搜索空串判断。
+function keptSuggestion(plan, states, mark, replacement) {
+  if (mark.touched) return false;
+  const normalized = (lines) => lines.map((l, i) => l.text + ((l.eol || i + 1 < lines.length) ? '\n' : '')).join('');
+  let localOffset = 0, mergedOffset = 0, covered = 0, nextOffset = null;
+  for (const h of plan.hunks) {
+    const local = normalized(h.kind === 'equal' ? h.mergedLines : h.oursLines || []);
+    const state = states.get(h.id);
+    const merged = normalized(linesForHunk(h, state, plan.defaultEol) || []);
+    const start = mark.from - localOffset, stop = mark.to - localOffset;
+    localOffset += local.length;
+    const outputStart = mergedOffset;
+    mergedOffset += merged.length;
+    if (!replacement) {
+      if (start < 0 || start > local.length || (start === local.length && h !== plan.hunks.at(-1))) continue;
+      if (local === merged || (local && state.choice === 'both')) return true;
+      const left = local.slice(Math.max(0, start - 24), start), right = local.slice(start, start + 24);
+      const seam = left + right;
+      if (seam && merged.includes(seam) && merged.indexOf(seam) === merged.lastIndexOf(seam) &&
+          (left || merged.startsWith(right)) && (right || merged.endsWith(left))) return true;
+      continue;
+    }
+    const from = Math.max(0, start), to = Math.min(local.length, stop);
+    if (from >= to) continue;
+    const piece = local.slice(from, to);
+    if (replacement.slice(covered, covered + piece.length) !== piece) return false;
+    let at;
+    if (merged.startsWith(local.slice(0, to))) at = from;
+    else if (merged.endsWith(local.slice(from))) at = merged.length - (local.length - from);
+    else if (local.indexOf(piece) === from && local.lastIndexOf(piece) === from &&
+             merged.includes(piece) && merged.indexOf(piece) === merged.lastIndexOf(piece)) at = merged.indexOf(piece);
+    else return false;
+    if (nextOffset != null && outputStart + at !== nextOffset) return false;
+    nextOffset = outputStart + at + piece.length;
+    covered += piece.length;
+    if (covered === replacement.length) return true;
+  }
+  return false;
+}
+
 function defaultTrailingEol(h, plan, isLastHunk) {
   const oLast = h.oursLines?.length ? h.oursLines[h.oursLines.length - 1].eol : '';
   const tLast = h.theirsLines?.length ? h.theirsLines[h.theirsLines.length - 1].eol : '';
@@ -172,7 +216,7 @@ function initialCustomText(h, st) {
  * 打开三栏冲突合并对话框。
  * @returns Promise<{ action: 'apply' | 'saveas' | 'cancel' | 'refresh', text?: string, diskHash?: string, encoding?: string, bom?: boolean }>
  */
-export function openMergeDialog({ path, plan, localEncoding, localBom, localEol, targetEncoding, targetBom, eolOverride }) {
+export function openMergeDialog({ path, plan, localEncoding, localBom, localEol, targetEncoding, targetBom, eolOverride, previous = [] }) {
   if (active) {
     active.close({ action: 'cancel' });
   }
@@ -200,6 +244,31 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
         states.set(h.id, { choice: 'equal' });
       }
     });
+
+    // 基准与本地行号在同一轮本地草稿内稳定，磁盘在前面插行不会改变此标识。
+    const keyOf = (h) => JSON.stringify([h.kind, h.baseStart, h.oursStart, h.baseLines, h.oursLines, h.theirsLines]);
+    const restored = new Map(previous.filter((x) => x.key != null).map((x) => [x.key, x]));
+    for (const h of hunks) {
+      if (!restored.size) break;
+      if (h.kind === 'equal' || h.kind === 'both_same') continue;
+      const key = keyOf(h);
+      const old = restored.get(key);
+      if (old) {
+        Object.assign(states.get(h.id), old.state);
+        restored.delete(key);
+      }
+    }
+    const leftovers = previous.filter((x) => x.state.customText != null && (x.key == null || restored.has(x.key)));
+    function choices() {
+      const saved = leftovers.map((x) => ({ ...x, key: null }));
+      for (const h of hunks) {
+        const st = states.get(h.id);
+        if (h.kind === 'conflict' ? st.choice || st.customText != null : (h.kind === 'ours' || h.kind === 'theirs') && st.choice !== h.kind) {
+          saved.push({ key: keyOf(h), line: h.oursStart, state: { ...st } });
+        }
+      }
+      return saved;
+    }
 
     const mask = el('div', 'merge-mask');
     const box = el('div', 'merge-dlg', {
@@ -239,6 +308,11 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
       notices.append(n);
       return n;
     };
+    for (const old of leftovers) {
+      const draft = el('textarea', 'mg-custom-input', { 'aria-label': '上一轮手写稿', readonly: 'readonly' });
+      draft.value = old.state.customText;
+      addNotice('warn', `原第 ${old.line} 行的冲突已变化，可复制上一轮手写稿。`, draft);
+    }
     if (!plan.hasBase) {
       addNotice('warn', '缺少上次保存时的基准版本（例如来自旧版恢复备份），所有差异都需要手动选择。');
     }
@@ -549,7 +623,7 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
 
     function pickConflict(h, pick) {
       const st = states.get(h.id);
-      if (pick === 'custom' && st.choice !== 'custom') {
+      if (pick === 'custom' && st.customText == null) {
         st.customText = initialCustomText(h, st);
       }
       st.choice = pick;
@@ -657,7 +731,7 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
       return false;
     }
 
-    function setActiveConflict(idx, { scroll = true } = {}) {
+    function setActiveConflict(idx, { scroll = true, focus = false } = {}) {
       if (!conflictOrder.length) return;
       activeConflictIdx = ((idx % conflictOrder.length) + conflictOrder.length) % conflictOrder.length;
       for (let i = 0; i < conflictOrder.length; i++) {
@@ -667,6 +741,11 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
       navPos.textContent = `${activeConflictIdx + 1} / ${conflictOrder.length}`;
       if (scroll) {
         const rec = hunkEls.get(conflictOrder[activeConflictIdx]);
+        if (focus && rec) {
+          const pick = document.activeElement?.dataset.pick;
+          const button = [...rec.sec.querySelectorAll('[data-pick]')].find((b) => b.dataset.pick === pick && b.getClientRects().length);
+          (button || rec.sec).focus({ preventScroll: true });
+        }
         rec?.sec.scrollIntoView({ block: 'center', behavior: 'smooth' });
       }
     }
@@ -747,7 +826,7 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
       }
       const text = assembleMergedText(plan, states, eolOverride);
       if (text == null) return false;
-      close({ action: 'apply', text, diskHash: plan.diskHash, encoding: targetEncoding, bom: targetBom });
+      close({ action: 'apply', text, keeps: (mark, replacement) => keptSuggestion(plan, states, mark, replacement), diskHash: plan.diskHash, encoding: targetEncoding, bom: targetBom });
       return true;
     }
 
@@ -773,7 +852,22 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
       if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && conflictOrder.length) {
         e.preventDefault();
         e.stopPropagation();
-        setActiveConflict(activeConflictIdx + (e.key === 'ArrowDown' ? 1 : -1));
+        setActiveConflict(activeConflictIdx + (e.key === 'ArrowDown' ? 1 : -1), { focus: true });
+        return;
+      }
+      if (e.key === 'Tab' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        const items = [...box.querySelectorAll('button:enabled, textarea:enabled, [tabindex="0"]')]
+          .filter((item) => item.getClientRects().length && getComputedStyle(item).visibility === 'visible');
+        if (!items.length) return;
+        const current = document.activeElement;
+        let index = items.indexOf(current);
+        if (index < 0) {
+          index = items.findIndex((item) => current.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING);
+          if (index < 0) index = items.length;
+          if (!e.shiftKey) index--;
+        }
+        e.preventDefault();
+        items[(index + (e.shiftKey ? -1 : 1) + items.length) % items.length].focus();
         return;
       }
       // 手动编辑框内保留正常文本编辑快捷键
@@ -784,14 +878,6 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
       }
       if ((e.ctrlKey || e.metaKey) && e.code === 'KeyC' && !e.shiftKey && !e.altKey) {
         e.stopPropagation();
-        return;
-      }
-      if (e.key === 'Tab') {
-        const items = [...box.querySelectorAll('button:not(:disabled):not([hidden]), textarea:not(:disabled), [tabindex="0"]')];
-        if (!items.length) return;
-        const i = items.indexOf(document.activeElement);
-        e.preventDefault();
-        items[(i + (e.shiftKey ? -1 : 1) + items.length) % items.length].focus();
         return;
       }
       // 阻止其他全局快捷键穿透到主文档
@@ -810,6 +896,7 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
       if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
         prevFocus.focus({ preventScroll: true });
       }
+      if (result.action === 'apply' || result.action === 'refresh') result.choices = choices();
       resolve(result);
     }
 

@@ -133,6 +133,7 @@ export class DocView {
     /** 编辑所基于的磁盘版本的指纹与原文：保存时比对磁盘指纹，冲突时作为三方合并基准（F3-04、F3-07） */
     this.baseHash = null;
     this.baseText = null;
+    this.stagedReopens = null;
     /** 正在进行的保存（save.js） */
     this.saving = null;
     /** 自动保存遇到冲突或错误后暂停，手动保存成功后恢复 */
@@ -262,6 +263,7 @@ export class DocView {
     if (this.data) {
       this.baseHash = this.data.hash;
       this.baseText = this.data.text;
+      this.stagedReopens = null;
       this.eolOverride = null;
       this.clearExternalState();
       // 重新读取（换编码重新解码、别的窗口保存了同一文件）：编辑器内容整体换成新读到的
@@ -450,6 +452,7 @@ export class DocView {
     this.error = null;
     this.baseHash = doc.hash;
     this.baseText = doc.text;
+    this.stagedReopens = null;
     this.eolOverride = null;
     // 编辑基准已和磁盘一致：冲突时暂停的自动保存恢复
     this.autoPaused = false;
@@ -812,7 +815,7 @@ export class DocView {
 
   updateDirty() {
     // 文件已被删除、按备份重建的文档（data.hash 为 null）：重新创建之前一直算未保存
-    const d = !!(this.editor && this.editor.isDirty()) || !!this.eolOverride || (!!this.data && this.data.hash == null);
+    const d = this.stagedReopens != null || !!(this.editor && (this.editor.isDirty() || (this.editor.rawBase != null && this.outputText(true) !== this.baseText))) || !!this.eolOverride || (!!this.data && this.data.hash == null);
     if (d === this.dirty) return;
     this.dirty = d;
     if (!d) this.dropBackup();
@@ -855,12 +858,12 @@ export class DocView {
   outputText(live = false) {
     const d = this.data;
     if (!this.editor) return d.text;
-    const eol = d.eol === 'Mixed' ? dominantEol(d.text) : d.eol;
+    const eol = this.editor.rawBase != null ? dominantEol(this.editor.rawBase) : d.eol === 'Mixed' ? dominantEol(d.text) : d.eol;
     return this.editor.rawText(d.text, eol, this.eolOverride, live);
   }
 
   /** 保存成功（save.js 调用）：写出的内容成为新的基准 */
-  saved(res, { text, path }) {
+  saved(res, { text, path, merged = false, reopens = [] }) {
     const d = this.data;
     const renamed = path !== this.tab.path;
     const oldPath = this.tab.path;
@@ -895,24 +898,22 @@ export class DocView {
       }
       this.hooks.renamed && this.hooks.renamed(this);
       // 批注跟到新文件（新文件已经有批注时不动）
-      this.cmts.renamed(oldPath);
-      // 相对路径的图片、链接按新位置解析
-      this.update();
-    } else {
+      return this.cmts.renamed(oldPath, reopens).finally(() => { this.update(); this.hooks.status(this); });
+    } else if (!merged) {
       // 原文件已保存：本轮应用过的建议已落盘，不再需要在放弃时重开
-      this.cmts.applied.clear();
+      this.cmts.clearApplied();
     }
     this.hooks.status(this);
   }
 
   /** 合并完成后已写入磁盘（save.js 调用）：把合并结果同步进编辑器（保留撤销历史，以便误选时撤销）并更新基准 */
-  savedMerged(res, { text, path }) {
-    if (this.editor) {
-      this.external = true;
-      try { this.editor.replaceText(text, { history: true }); } finally { this.external = false; }
-      this.editor.markSaved();
+  async savedMerged(res, { text, path, reopens }) {
+    const renamed = this.tab.path !== path;
+    if (!renamed) {
+      this.cmts.pendingReopen.push(...reopens);
+      this.cmts.clearApplied();
     }
-    this.saved(res, { text, path });
+    await this.saved(res, { text, path, merged: true, reopens });
     if (this.data) {
       const hasCrLf = /\r\n/.test(text);
       const hasLf = /(^|[^\r])\n/.test(text);
@@ -942,6 +943,7 @@ export class DocView {
 
   /** 关闭时选了“不保存”或丢弃修改：丢掉备份、重开本轮未落盘的已应用建议，不再算未保存 */
   async discard({ keepComments = false } = {}) {
+    this.stagedReopens = null;
     clearTimeout(this.autoTimer);
     this.dropBackup();
     this.eolOverride = null;
@@ -994,7 +996,7 @@ export class DocView {
     const baseRaw = this.baseText != null && this.baseText.length <= 2 * 1024 * 1024 ? this.baseText : undefined;
     return {
       id: this.tab.id, path: this.tab.path, text, eol: this.eolOverride, base: this.baseHash,
-      changes: this.editor.changes ? this.editor.changes.toJSON() : null,
+      changes: this.editor.rawBase == null && this.editor.changes ? this.editor.changes.toJSON() : null,
       file: { encoding: d.encoding, bom: d.bom, eol: d.eol, raw: raw === text ? undefined : raw, baseRaw },
     };
   }
@@ -1062,7 +1064,10 @@ export class DocView {
     const ed = await this.ensureEditor();
     if (!ed || this.disposed) return;
     // 磁盘上还是备份所基于的版本：重放记下的改动，没改过的地方连同换行符原样保留；否则整段换成备份的内容
-    if (!(b.changes && b.base === this.data.hash && ed.restoreChanges(b.changes, b.text))) ed.replaceText(b.text);
+    if (!(b.changes && b.base === this.data.hash && ed.restoreChanges(b.changes, b.text))) {
+      ed.replaceText(b.text);
+      if (b.file) ed.useDraftRaw(b.file.raw ?? b.text);
+    }
     if (b.eol && b.eol !== this.data.eol) this.eolOverride = b.eol;
     // 磁盘上的文件在那之后又被改过：保存时按冲突合并处理，不会悄悄覆盖；备份里有原基准就保留供三方合并
     if (b.base && b.base !== this.data.hash) {

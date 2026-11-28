@@ -87,6 +87,7 @@ export class Comments {
     this.undoStack = [];
     /** 本轮未保存前已应用的修改建议（id → resolution.at）：放弃保存时据此重开 */
     this.applied = new Map();
+    this.pendingReopen = [];
     this.idx = null;
     this.idxSeq = -1;
     this.reqSeq = 0;
@@ -292,8 +293,43 @@ export class Comments {
     const c = this.byId(id);
     if (!c || c.status !== 'resolved') return false;
     const s = await this.patch(id, { status: 'open', resolution: null });
-    if (s) this.applied.delete(id);
+    if (s) this.forgetApplied(id);
     return !!s;
+  }
+
+  forgetApplied(id) {
+    this.applied.get(id)?.mark.release();
+    this.applied.delete(id);
+  }
+
+  clearApplied() {
+    for (const entry of this.applied.values()) entry.mark.release();
+    this.applied.clear();
+  }
+
+  appliedSnapshot() {
+    return Array.from(this.applied, ([id, entry]) => ({ id, ...entry, mark: { ...entry.mark } }));
+  }
+
+  mergeReopens(keeps, snapshot) {
+    const ops = [];
+    for (const { id, at, mark, replacement } of snapshot) {
+      if (!keeps(mark, replacement)) ops.push({ op: 'reopenApplied', id, resolvedAt: at, at: nowIso() });
+    }
+    return ops;
+  }
+
+  async syncReopens() {
+    if (!this.pendingReopen.length) return true;
+    const snapshot = this.pendingReopen.slice();
+    if (!(await this.apply(snapshot, { quiet: true }))) {
+      this.v.hooks.dirty(this.v);
+      toast('正文已保存，批注待同步。恢复可写后请再次保存。', { error: true, ms: 5000 });
+      return false;
+    }
+    this.pendingReopen = this.pendingReopen.filter((op) => !snapshot.includes(op));
+    this.v.hooks.dirty(this.v);
+    return true;
   }
 
   /** 放弃未保存的文档修改时，把本轮尚未落盘的“已应用修改建议”重新打开 */
@@ -302,13 +338,13 @@ export class Comments {
     await this.busy;
     const ops = [];
     const at = nowIso();
-    for (const [id, resAt] of this.applied) {
+    for (const [id, { at: resAt }] of this.applied) {
       const c = this.byId(id);
       if (c && c.status === 'resolved' && c.resolution && c.resolution.at === resAt) {
-        ops.push({ op: 'patch', id, set: { status: 'open', resolution: null }, at });
+        ops.push({ op: 'reopenApplied', id, resolvedAt: resAt, at });
       }
     }
-    this.applied.clear();
+    this.clearApplied();
     if (ops.length) await this.apply(ops, { quiet: true });
   }
 
@@ -376,7 +412,7 @@ export class Comments {
 
   clearHistory() {
     this.undoStack.splice(0).forEach((entry) => entry.dispose?.());
-    this.applied.clear();
+    this.clearApplied();
   }
 
   canUndo() { return this.undoStack.length > 0; }
@@ -429,13 +465,14 @@ export class Comments {
       return false;
     }
     const mark = ed.trackRange(span.from, span.from + insert.length);
-    this.applied.set(id, at);
+    this.forgetApplied(id);
+    this.applied.set(id, { at, mark: ed.trackRange(span.from, span.from + insert.length), replacement: insert });
     this.pushUndo('应用修改建议', async () => {
       const cur = this.byId(id);
       if (this.error || this.readonly || (cur && cur.status === 'resolved')) {
         if (!(await this.reopen(id))) return false;
       } else {
-        this.applied.delete(id);
+        this.forgetApplied(id);
       }
       if (v.editor === ed && !mark.touched && mark.to - mark.from === insert.length && ed.text().slice(mark.from, mark.to) === insert) {
         ed.applyChange(mark.from, mark.to, old);
@@ -706,12 +743,13 @@ export class Comments {
   }
 
   /** 另存为之后：批注复制到新文件（新文件已经有批注时不动），原文件上未落盘的已应用建议恢复待处理，之后跟着新文件 */
-  async renamed(from) {
+  async renamed(from, mergedReopens = []) {
     const applied = new Map(this.applied);
-    this.applied.clear();
+    this.clearApplied();
     if (from && this.list.length) {
       try {
         const n = await invoke('comments_copy', { from, to: this.path });
+        if (n && mergedReopens.length) this.pendingReopen.push(...mergedReopens);
         if (n) toast(`已把 ${n} 条批注复制到新文件`, { ms: 2500 });
       } catch (e) {
         log('error', `复制批注失败：${e}`);
@@ -720,10 +758,10 @@ export class Comments {
       if (applied.size) {
         const at = nowIso();
         const ops = [];
-        for (const [id, resAt] of applied) {
+        for (const [id, { at: resAt }] of applied) {
           const c = this.byId(id);
           if (c && c.status === 'resolved' && c.resolution && c.resolution.at === resAt) {
-            ops.push({ op: 'patch', id, set: { status: 'open', resolution: null }, at });
+            ops.push({ op: 'reopenApplied', id, resolvedAt: resAt, at });
           }
         }
         if (ops.length) await invoke('comments_apply', { path: from, ops }).catch((e) => log('error', `恢复原文件批注状态失败：${e}`));
