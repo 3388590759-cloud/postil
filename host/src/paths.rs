@@ -52,6 +52,11 @@ impl Paths {
     pub fn settings_file(&self) -> PathBuf {
         self.data_dir.join("settings.json")
     }
+
+    /// 内置欢迎文档目录（F13-01）
+    pub fn welcome_dir(&self) -> PathBuf {
+        self.data_dir.join("welcome")
+    }
 }
 
 fn default_dir() -> PathBuf {

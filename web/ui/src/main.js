@@ -23,6 +23,7 @@ import {
   copyRich, buildExportHtml, exportHtml, exportLongImage, exportPdf, printDocument,
   useExportClipboard, usePrint, exportState,
 } from './export.js';
+import { shortcutsDialog, aiSetupDialog, aboutDialog, helpMenu } from './help.js';
 
 const MODE_NAMES = { read: '阅读', source: '源码', split: '分屏' };
 let init = null;
@@ -155,6 +156,16 @@ function compose(v, how, rect = null, kind = 'comment') {
 mgr.hooks.compose = (v, how, rect) => compose(v, how, rect);
 mgr.hooks.railToggle = (on) => setRail(on);
 mgr.hooks.showComments = (v) => { if (v === activeView()) sidebar.showPanel('comments'); };
+mgr.hooks.isWelcome = (p) => isWelcomePath(p);
+mgr.hooks.welcomeAction = (act, anchorEl) => handleWelcomeAction(act, anchorEl);
+
+function isWelcomePath(p) {
+  return !!(init && init.welcomePath && p && pathKey(p) === pathKey(init.welcomePath));
+}
+
+function isSettingsPath(p) {
+  return !!(init && init.settingsPath && p && pathKey(p) === pathKey(init.settingsPath));
+}
 
 /** 打开、收起右侧批注栏（按窗口记住） */
 function setRail(on) {
@@ -214,7 +225,18 @@ function applyWatchModes(modes) {
 function docsChanged({ paths }) {
   const keys = new Set((paths || []).map(pathKey));
   for (const t of mgr.tabs) {
-    if (t.view && t.path && keys.has(pathKey(t.path))) t.view.checkExternal({ reason: 'watch' });
+    if (!t.view || !t.path || !keys.has(pathKey(t.path))) continue;
+    const isCfg = isSettingsPath(t.path);
+    const p = t.view.checkExternal({ reason: 'watch' });
+    // 外部编辑器改了正打开着的 settings.json：只在磁盘相对本窗口确有外部变化时热重载，避免保存非法 JSON 后重复提示
+    if (isCfg) {
+      Promise.resolve(p).then((updated) => {
+        if (!updated) return;
+        invoke('reload_settings').then((r) => {
+          if (r && r.changed) toast(r.adjusted ? '设置已从磁盘重新加载（部分无效项已回退默认值）' : '设置已从磁盘重新加载', { ms: 2400 });
+        }, (e) => toast(`${e}，仍使用之前的设置`, { error: true, ms: 5000 }));
+      });
+    }
   }
 }
 
@@ -458,7 +480,7 @@ async function reopenClosed() {
   } catch (e) { toast(String(e), { error: true }); }
 }
 
-async function fileTypesMenu() {
+async function fileTypesMenu(at = $('#menu-btn'), opts = { align: 'right' }) {
   let st = null;
   try { st = await invoke('file_types', { action: 'status' }); } catch { /* 忽略 */ }
   if (!st || !st.supported) { toast('文件关联目前只支持 Windows'); return; }
@@ -476,8 +498,105 @@ async function fileTypesMenu() {
       { label: '打开系统默认应用设置', action: () => run('settings', () => '请在设置里把 .md 等类型设为用 Postil 打开') },
       { label: '重新注册', action: () => run('register', () => '已重新注册') },
       { label: '取消文件关联', action: () => run('unregister', () => '已取消文件关联') },
-    ], $('#menu-btn'), { align: 'right' });
+    ], at, opts);
   }
+}
+
+// ---------- 欢迎文档、帮助与关于（F13 0.5 范围） ----------
+async function openWelcome({ reset = false } = {}) {
+  const openTab = init && init.welcomePath ? mgr.byPath(init.welcomePath) : null;
+  if (reset) {
+    if (openTab && openTab.view) openTab.view.holdAutoSave(true);
+    try {
+      const r = await choose({
+        title: '重置欢迎文档？',
+        message: '将恢复内置的《欢迎使用 Postil.md》原文和两条示例批注，你对欢迎文档的修改会被覆盖。',
+        buttons: [{ id: 'reset', label: '重置并打开', danger: true }, { id: 'cancel', label: '取消', primary: true }],
+        cancel: 'cancel',
+      });
+      if (r !== 'reset') return null;
+      const cur = mgr.active();
+      if (cur && !cur.path) mgr.replaceStart = cur.id;
+      const res = await invoke('open_welcome', { reset: true });
+      const t = mgr.byPath(res.path);
+      if (t && t.view) {
+        await t.view.checkExternal({ force: true, discard: true, reason: 'welcome-reset' });
+        await t.view.cmts.load();
+      }
+      toast('已重置欢迎文档与示例批注', { ms: 2200 });
+      return res;
+    } catch (e) {
+      mgr.replaceStart = null;
+      toast(`重置欢迎文档失败：${e}`, { error: true, ms: 5000 });
+      return null;
+    } finally {
+      if (openTab && openTab.view && !openTab.view.disposed) openTab.view.holdAutoSave(false);
+    }
+  }
+  const cur = mgr.active();
+  if (cur && !cur.path) mgr.replaceStart = cur.id;
+  try {
+    return await invoke('open_welcome', { reset: false });
+  } catch (e) {
+    mgr.replaceStart = null;
+    toast(`打开欢迎文档失败：${e}`, { error: true, ms: 5000 });
+    return null;
+  }
+}
+
+async function openSettingsFile() {
+  const cur = mgr.active();
+  if (cur && !cur.path) mgr.replaceStart = cur.id;
+  try {
+    return await invoke('open_settings_file');
+  } catch (e) {
+    mgr.replaceStart = null;
+    toast(`打开设置文件失败：${e}`, { error: true, ms: 5000 });
+    return null;
+  }
+}
+
+function openDataDir() {
+  return invoke('open_data_dir').catch((e) => toast(`打开数据目录失败：${e}`, { error: true }));
+}
+
+function openAiSetup() {
+  const v = activeView();
+  const canCopyPrompt = !!(v && v.data && !v.cmts.error && v.cmts.counts().open > 0);
+  return aiSetupDialog({
+    canCopyPrompt,
+    onCopyPrompt: () => runCommand('copyPrompt'),
+    onPromptTemplate: () => runCommand('promptTemplate'),
+  });
+}
+
+function openAbout() {
+  return aboutDialog({
+    dataDir: init ? init.dataDir : '',
+    portable: !!(init && init.portable),
+    onOpenDataDir: () => runCommand('openDataDir'),
+    onOpenWelcome: () => runCommand('welcome'),
+    onOpenSettings: () => runCommand('openSettings'),
+  });
+}
+
+function openHelpMenu(at = $('#menu-btn'), opts = { align: 'right' }) {
+  helpMenu(at, opts, {
+    portable: !!(init && init.portable),
+    onWelcome: () => runCommand('welcome'),
+    onResetWelcome: () => runCommand('resetWelcome'),
+    onShortcuts: () => runCommand('shortcuts'),
+    onAiSetup: () => runCommand('aiSetup'),
+    onFileTypes: () => runCommand('fileTypes'),
+    onOpenSettings: () => runCommand('openSettings'),
+    onOpenDataDir: () => runCommand('openDataDir'),
+    onAbout: () => runCommand('about'),
+  });
+}
+
+function handleWelcomeAction(act, anchorEl) {
+  if (act === 'setup-ai') openAiSetup();
+  else if (act === 'set-default') fileTypesMenu(anchorEl || $('#menu-btn'), anchorEl ? { align: 'left' } : { align: 'right' });
 }
 
 /** Ctrl+F / Ctrl+H：源码一侧查源码（可以替换），否则查阅读视图 */
@@ -562,7 +681,14 @@ function runCommand(name) {
     case 'closeTab': return mgr.closeActiveOrWindow();
     case 'reopen': return reopenClosed();
     case 'fileTypes': return fileTypesMenu();
-    case 'about': return toast(`Postil ${VERSION} · 数据目录：${init ? init.dataDir : ''}${init && init.portable ? '（便携模式）' : ''}`, { ms: 6000 });
+    case 'welcome': return openWelcome({ reset: false });
+    case 'resetWelcome': return openWelcome({ reset: true });
+    case 'shortcuts': return shortcutsDialog();
+    case 'aiSetup': return openAiSetup();
+    case 'openSettings': return openSettingsFile();
+    case 'openDataDir': return openDataDir();
+    case 'help': return openHelpMenu();
+    case 'about': return openAbout();
     case 'find': return openFind(false);
     case 'replace': return openFind(true);
     case 'gotoLine': return gotoLine();
@@ -653,6 +779,7 @@ function mainMenu() {
     { label: '自动重载', checked: !settings.follow || settings.follow.autoReload !== false, action: () => runCommand('autoReload') },
     { sep: true },
     { label: '设为默认打开方式…', action: () => runCommand('fileTypes') },
+    { label: '帮助…', note: '欢迎文档 · 快捷键', action: () => runCommand('help') },
     { sep: true },
     { label: '关于 Postil', action: () => runCommand('about') },
   ], $('#menu-btn'), { align: 'right' });
@@ -715,10 +842,10 @@ function sidebarKey() {
   sidebar.toggle();
 }
 
-/** 浏览器自带、会让页面跳走或丢状态的快捷键（含浏览器自带的查找 F3、Ctrl+G） */
+/** 浏览器自带、会让页面跳走或丢状态的快捷键（含浏览器自带的查找 F3、Ctrl+G、帮助 F1） */
 function browserKey(e) {
   const ctrl = e.ctrlKey || e.metaKey;
-  return e.key === 'F5' || e.key === 'F3' || e.key === 'F7' || e.key === 'BrowserBack' || e.key === 'BrowserForward' ||
+  return e.key === 'F1' || e.key === 'F5' || e.key === 'F3' || e.key === 'F7' || e.key === 'BrowserBack' || e.key === 'BrowserForward' ||
     (ctrl && ['KeyR', 'KeyS', 'KeyU', 'KeyF', 'KeyG', 'KeyJ', 'KeyH', 'KeyL', 'KeyD', 'KeyB', 'KeyP'].includes(e.code)) ||
     (ctrl && e.shiftKey && e.code === 'KeyI') ||
     (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight'));
@@ -741,6 +868,7 @@ window.addEventListener('keydown', (e) => {
   const inCmt = e.target.closest && e.target.closest('.cmt-composer, .cmt-editor');
   if (inCmt && (e.key === 'Escape' || (e.key === 'Enter' && ctrl))) return;
   if (e.key === 'Escape' && composer.isOpen()) { stop(); composer.close(); return; }
+  if (e.key === 'F1' && !ctrl && !e.altKey && !e.shiftKey) { stop(); runCommand('shortcuts'); return; }
   if (e.key === 'F3' && !ctrl) { stop(); find.step(e.shiftKey ? -1 : 1, { editor: sourceContext(v) }); return; }
   if (e.altKey && !ctrl && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
     stop();
@@ -770,21 +898,22 @@ window.addEventListener('keydown', (e) => {
   if (code === 'KeyI' && shift && !e.altKey) runCommand('copyLongImage');
   else if (code === 'KeyP' && !shift && !e.altKey) runCommand('print');
   else if (code === 'KeyS') runCommand(shift ? 'saveAs' : 'save');
-  else if (code === 'KeyF' && !shift) runCommand('find');
-  else if (code === 'KeyH' && !shift) { if (sourceContext(v)) runCommand('replace'); }
-  else if (code === 'KeyG' && !shift) runCommand('gotoLine');
-  else if (code === 'KeyB' && !shift) sidebarKey();
-  else if (code === 'KeyO') runCommand(shift ? 'openFolder' : 'open');
-  else if (code === 'KeyN') runCommand(shift ? 'newWindow' : 'newTab');
-  else if (code === 'KeyW' || e.key === 'F4') runCommand('closeTab');
-  else if (code === 'KeyT' && shift) runCommand('reopen');
+  else if (code === 'KeyF' && !shift && !e.altKey) runCommand('find');
+  else if (code === 'KeyH' && !shift && !e.altKey) { if (sourceContext(v)) runCommand('replace'); }
+  else if (code === 'KeyG' && !shift && !e.altKey) runCommand('gotoLine');
+  else if (code === 'KeyB' && !shift && !e.altKey) sidebarKey();
+  else if (code === 'KeyO' && !e.altKey) runCommand(shift ? 'openFolder' : 'open');
+  else if (code === 'KeyN' && !e.altKey) runCommand(shift ? 'newWindow' : 'newTab');
+  else if ((code === 'KeyW' || e.key === 'F4') && !e.altKey) runCommand('closeTab');
+  else if (code === 'KeyT' && shift && !e.altKey) runCommand('reopen');
   else if (code === 'Tab' || code === 'PageDown' || code === 'PageUp') mgr.step(code === 'PageUp' || (code === 'Tab' && shift) ? -1 : 1);
-  else if (/^Digit[1-9]$/.test(code) && !shift) mgr.nth(code === 'Digit9' ? -1 : Number(code.slice(5)) - 1);
-  else if (code === 'KeyE' && !shift) { if (v) setMode(v.tab.mode === 'read' ? 'source' : 'read'); }
-  else if (code === 'Backslash') { if (v) setMode(v.tab.mode === 'split' ? 'read' : 'split'); }
+  else if (/^Digit[1-9]$/.test(code) && !shift && !e.altKey) mgr.nth(code === 'Digit9' ? -1 : Number(code.slice(5)) - 1);
+  else if (code === 'KeyE' && !shift && !e.altKey) { if (v) setMode(v.tab.mode === 'read' ? 'source' : 'read'); }
+  else if (code === 'Backslash' && !shift && !e.altKey) { if (v) setMode(v.tab.mode === 'split' ? 'read' : 'split'); }
   else if (code === 'Equal' || code === 'NumpadAdd') zoomBy(0.1);
   else if (code === 'Minus' || code === 'NumpadSubtract') zoomBy(-0.1);
   else if (code === 'Digit0' || code === 'Numpad0') zoomBy(0);
+  else if (code === 'Comma' && !shift && !e.altKey) runCommand('openSettings');
   else handled = false;
   if (handled) stop();
 }, true);
@@ -1071,6 +1200,9 @@ window.__postil = {
   appearance: () => ({ ...appearance }),
   /** 测试用：当前标签的阅读视图，按当前主题和明暗把全部 Mermaid 图画完 */
   drawAllDiagrams: () => { const v = activeView(); return v && v.data ? v.drawAllDiagrams() : null; },
+  /** F13 路径与设置重载诊断 */
+  paths: () => ({ welcome: init?.welcomePath || '', settings: init?.settingsPath || '', dataDir: init?.dataDir || '', portable: !!(init && init.portable) }),
+  reloadSettings: () => invoke('reload_settings'),
 };
 
 boot().catch((e) => {

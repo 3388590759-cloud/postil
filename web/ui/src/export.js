@@ -568,7 +568,7 @@ export async function copyRich(v, hooks = {}) {
     }
 
     // 去掉交互按钮、代码头部、源码备份、行号、MathML、front matter 和批注占位
-    box.querySelectorAll('.mermaid-src, .code-head, .code-copy, .ln, .katex-mathml, .footnote-backref, details.front-matter, .cmt-ins, .doc-gate').forEach((n) => n.remove());
+    box.querySelectorAll('.mermaid-src, .code-head, .code-copy, .ln, .katex-mathml, .footnote-backref, details.front-matter, .cmt-ins, .doc-gate, .welcome-actions').forEach((n) => n.remove());
     for (const n of Array.from(box.querySelectorAll('.ct-zh, .ct-en'))) {
       const l = L(n);
       if (!l || getComputedStyle(l).display === 'none') n.remove();
@@ -733,7 +733,7 @@ export async function buildExportHtml(v, hooks = {}) {
         throw new Error('第 ' + (Number(block.dataset.line || 0) + 1) + ' 行图表尚未绘制完成');
       }
     }
-    clone.querySelectorAll('.code-copy, .mermaid-src, .cmt-ins, .doc-gate').forEach((n) => n.remove());
+    clone.querySelectorAll('.code-copy, .mermaid-src, .cmt-ins, .doc-gate, .welcome-actions').forEach((n) => n.remove());
     clone.querySelectorAll('.cursor-block, .postil-flash, .cmt-block, .cmt-cell, .cmt-el, .cmt-on, .cmt-done, .sh-l, .sh-r, .mm-tall').forEach((n) => {
       n.classList.remove('cursor-block', 'postil-flash', 'cmt-block', 'cmt-cell', 'cmt-el', 'cmt-on', 'cmt-done', 'sh-l', 'sh-r', 'mm-tall');
     });

@@ -46,11 +46,11 @@ const DEFER_HIDDEN_RENDER = 512 * 1024;
 const CJK_RE = /[㐀-鿿豈-﫿\u{20000}-\u{2fa1f}]/gu;
 const WORD_RE = /[A-Za-z0-9À-ɏ]+(?:['’.\-][A-Za-z0-9À-ɏ]+)*/g;
 // 提示卡片的英文标题只在卡片标题里隐藏（主题 .callout-title .ct-en），正文里同名的元素照常统计
-const STATS_SKIP = '.katex-mathml, .mermaid-src, .ln, .code-head, .front-matter, .callout-title .ct-en';
+const STATS_SKIP = '.katex-mathml, .mermaid-src, .ln, .code-head, .front-matter, .callout-title .ct-en, .welcome-actions';
 /** 锚点跳转后闪一下的块：标题、段落、列表项（脚注）、表格行等 */
 const FLASH_BLOCK = 'h1, h2, h3, h4, h5, h6, p, li, tr, dt, dd, blockquote, pre, .code-block, .mermaid-block, .math-block, figure';
 /** 分屏时点击这些元素不跳源码（它们有自己的点击行为） */
-const NO_CLICK_JUMP = 'a, button, input, summary, label, img, .mermaid-block, .doc-gate, .code-copy';
+const NO_CLICK_JUMP = 'a, button, input, summary, label, img, .mermaid-block, .doc-gate, .code-copy, .welcome-actions';
 const ABS_LOCAL = /^([a-zA-Z]:[\\/]|\\\\|\/\/)/;
 const URI_SCHEME = /^([a-zA-Z][a-zA-Z0-9+.-]+):/;
 
@@ -181,6 +181,7 @@ export class DocView {
     this.lbTimer = 0;
     this.applyMode();
     this.applyZoom();
+    this.updateWelcomeClass();
 
     // 图表懒渲染：进入视口上下一屏范围内才画（F2-14）
     this.near = new Set();
@@ -230,6 +231,11 @@ export class DocView {
   }
 
   visible() { return this.el.classList.contains('active'); }
+
+  /** 是否是内置欢迎文档（F13-01）：只有它允许激活文末动作按钮 */
+  isWelcome() { return !!(this.tab.path && this.hooks.isWelcome && this.hooks.isWelcome(this.tab.path)); }
+
+  updateWelcomeClass() { this.el.classList.toggle('is-welcome', this.isWelcome()); }
 
   /** 程序发起的跳转（目录、查找、锚点）：之后图表绘制完成时不再按旧行号重新定位 */
   touch() { this.userTouched = true; this.reloadAnchor = null; }
@@ -867,6 +873,7 @@ export class DocView {
     if (renamed) {
       this.tab.path = path;
       d.path = path;
+      this.updateWelcomeClass();
       // 换了扩展名：类型、高亮语言、只读按新文件重新确定，和重新打开这个文件一致
       Object.assign(d, kindOfPath(path));
       this.el.dataset.kind = d.kind;
@@ -1303,6 +1310,11 @@ export class DocView {
 
   // ---------- 链接、按钮、图片和图表 ----------
   onClick(e) {
+    const wact = e.target.closest('[data-welcome-act]');
+    if (wact && this.content.contains(wact)) {
+      if (this.isWelcome()) this.hooks.welcomeAction && this.hooks.welcomeAction(wact.dataset.welcomeAct, wact);
+      return;
+    }
     const act = e.target.closest('[data-act]');
     if (act && this.content.contains(act)) {
       if (act.dataset.act === 'source') this.setMode('source');

@@ -7,7 +7,7 @@
 import { textWalker, hash } from './util.js';
 
 /** 不参与批注定位的元素：和页内查找一致，另外整张图表都跳过（图表懒渲染，画没画出来文字不同） */
-export const SKIP = '.mermaid-block, .katex-mathml, .ln, .code-head, .doc-gate, .callout-title .ct-en, .cmt-ins, script, style';
+export const SKIP = '.mermaid-block, .katex-mathml, .ln, .code-head, .doc-gate, .callout-title .ct-en, .cmt-ins, .welcome-actions, script, style';
 const BLOCKISH = 'p, li, h1, h2, h3, h4, h5, h6, td, th, pre, dt, dd, blockquote, figcaption, summary, div, table, tr, ul, ol, details, section, article';
 const HEADING = 'h1, h2, h3, h4, h5, h6';
 /** 前后文的长度 */

@@ -1,0 +1,82 @@
+{
+  "schema": "https://postil.dev/schema/comments-v1.json",
+  "version": 1,
+  "file": "欢迎使用 Postil.md",
+  "comments": [
+    {
+      "id": "c_welcome_01",
+      "kind": "comment",
+      "priority": "must",
+      "status": "open",
+      "scope": "range",
+      "anchor": {
+        "quote": "往往要花 30 分钟整理反馈",
+        "prefix": "在窗口间反复切换，单篇方案审阅",
+        "suffix": "。点右侧第一张卡片，正文会跳到对应位置",
+        "line": 37,
+        "endLine": 37,
+        "heading": "2. 动手试试：页边批注与 AI 协作",
+        "blockHash": "2e82b38a",
+        "element": null
+      },
+      "suggestion": null,
+      "resolution": null,
+      "thread": [
+        {
+          "id": "m_welcome_01a",
+          "author": {
+            "name": "Postil 引导",
+            "kind": "human"
+          },
+          "at": "2026-11-28T10:00:00+08:00",
+          "body": "这是一条示例批注（类型：评论，优先级：必改）。点击卡片可以定位到正文原文；你也可以按 Ctrl+Shift+C 把这里的两条批注复制为提示词，看看交给 AI 的格式。"
+        },
+        {
+          "id": "m_welcome_01b",
+          "author": {
+            "name": "Claude Code",
+            "kind": "agent"
+          },
+          "at": "2026-11-28T10:02:00+08:00",
+          "body": "AI 通过审阅文件（.review.md）或 0.6 的 MCP 处理完批注后，处理说明会像这样显示在线程里，并自动把批注标为已解决。"
+        }
+      ],
+      "createdAt": "2026-11-28T10:00:00+08:00",
+      "updatedAt": "2026-11-28T10:02:00+08:00"
+    },
+    {
+      "id": "c_welcome_02",
+      "kind": "suggestion",
+      "priority": "should",
+      "status": "open",
+      "scope": "range",
+      "anchor": {
+        "quote": "传统人工拷贝",
+        "prefix": "在 Postil 里审阅 AI 文档不再需要",
+        "suffix": "，直接点击右侧第二张卡片里的「应用」按钮",
+        "line": 38,
+        "endLine": 38,
+        "heading": "2. 动手试试：页边批注与 AI 协作",
+        "blockHash": "2e82b38a",
+        "element": null
+      },
+      "suggestion": {
+        "replace": "页边划选批注并一键交给 AI"
+      },
+      "resolution": null,
+      "thread": [
+        {
+          "id": "m_welcome_02a",
+          "author": {
+            "name": "Postil 引导",
+            "kind": "human"
+          },
+          "at": "2026-11-28T10:01:00+08:00",
+          "body": "这是一条示例「修改建议」：正文里已显示删除线和绿色新文字。点击下方「应用」可直接改写源码并解决本条批注，之后按 Ctrl+Z 可以撤销。"
+        }
+      ],
+      "createdAt": "2026-11-28T10:01:00+08:00",
+      "updatedAt": "2026-11-28T10:01:00+08:00"
+    }
+  ]
+}

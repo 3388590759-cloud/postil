@@ -276,9 +276,10 @@ pub fn show<R: Runtime>(app: &AppHandle<R>, label: &str) {
     }
 }
 
-/// 启动：恢复上次的窗口和标签，再处理命令行里的打开请求
+/// 启动：恢复上次的窗口和标签，再处理命令行里的打开请求；首次启动无打开参数时打开内置欢迎文档（F13-01）
 pub fn startup<R: Runtime>(app: &AppHandle<R>, req: OpenRequest) -> Result<(), String> {
     let core = core(app);
+    let fresh = core.take_fresh_install();
     let session = core.lock().loaded.take();
     let monitors: Vec<(i32, i32, u32, u32)> = app
         .available_monitors()
@@ -318,7 +319,23 @@ pub fn startup<R: Runtime>(app: &AppHandle<R>, req: OpenRequest) -> Result<(), S
     if has_items || req.new_window {
         open(app, req, None)?;
     } else if restored == 0 {
-        create_window(app, WinInit::empty(true))?;
+        if fresh {
+            match crate::welcome::ensure(&core.paths, false) {
+                Ok(res) => {
+                    let _ = app.asset_protocol_scope().allow_directory(crate::welcome::welcome_dir(&core.paths), true);
+                    let tab = make_tab(&core, &res.path, None);
+                    create_window(app, WinInit { tabs: vec![tab], active: Some(0), ..WinInit::empty(true) })?;
+                    // 立即写盘，避免首次启动后很快退出导致下次仍判定为首次安装
+                    core.save_now();
+                }
+                Err(e) => {
+                    crate::log_err!("准备欢迎文档失败：{e}");
+                    create_window(app, WinInit::empty(true))?;
+                }
+            }
+        } else {
+            create_window(app, WinInit::empty(true))?;
+        }
     }
     Ok(())
 }

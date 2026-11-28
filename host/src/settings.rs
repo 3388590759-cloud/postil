@@ -1,10 +1,14 @@
-//! 设置：数据目录里的 `settings.json`（F13 设置界面的 JSON 通道；0.5 只有编辑器、批注、跟随和外观的几项，从菜单修改）
+//! 设置：数据目录里的 `settings.json`（F13 设置界面的 JSON 通道；0.5 支持菜单修改与编辑 settings.json 热生效）
 //!
 //! 按“默认值 + 文件里的值”合并；认识的字段校验类型和取值，不认识的字段原样保留（后续版本加的设置项不会被旧版本删掉）。
 use serde_json::{json, Map, Value};
 
 pub fn defaults() -> Value {
     json!({
+        "general": {
+            // 界面语言（F13-04，0.8 启用中英切换；0.5 预留配置项）：system 跟随系统 · zh-CN 简体中文 · en English
+            "language": "system"
+        },
         "editor": {
             // 自动换行（F3-02）
             "wordWrap": true,
@@ -90,6 +94,16 @@ pub fn sanitize(v: &mut Value) {
     let def = defaults();
     let mut out = def.clone();
     merge(&mut out, v);
+    if !out["general"].is_object() {
+        out["general"] = def["general"].clone();
+    }
+    let gen = out["general"].as_object_mut().expect("general 是对象");
+    if !gen.get("language").and_then(Value::as_str).is_some_and(|s| ["system", "zh-CN", "en"].contains(&s)) {
+        gen.insert("language".into(), def["general"]["language"].clone());
+    }
+    if !out["editor"].is_object() {
+        out["editor"] = def["editor"].clone();
+    }
     let ed = out["editor"].as_object_mut().expect("editor 是对象");
     if !ed.get("wordWrap").is_some_and(Value::is_boolean) {
         ed.insert("wordWrap".into(), def["editor"]["wordWrap"].clone());
@@ -138,9 +152,44 @@ pub fn prompt_template(v: &Value) -> String {
 }
 
 pub fn load(path: &std::path::Path) -> Value {
-    let mut v = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
+    let mut v = std::fs::read(path).ok().and_then(|b| {
+        let body = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b);
+        serde_json::from_slice::<Value>(body).ok()
+    }).unwrap_or(Value::Null);
     sanitize(&mut v);
     v
+}
+
+/// 严格读取磁盘上的 `settings.json`（JSON 通道热重载用）：
+/// - 语法错误或顶层不是 JSON 对象时报错，保留内存里的旧设置、绝不覆盖用户文件
+/// - 返回 `(清洗后的设置, 是否有无效项被回退或夹到边界)`
+pub fn load_strict(path: &std::path::Path) -> Result<(Value, bool), String> {
+    let bytes = match crate::docs::read_retry(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((defaults(), false)),
+        Err(e) => return Err(format!("读取设置文件失败：{e}")),
+    };
+    let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let parsed: Value = serde_json::from_slice(body).map_err(|e| format!("settings.json 第 {} 行格式有误：{e}", e.line()))?;
+    if !parsed.is_object() {
+        return Err("settings.json 顶层必须是 JSON 对象".into());
+    }
+    let mut merged = defaults();
+    merge(&mut merged, &parsed);
+    let mut clean = merged.clone();
+    sanitize(&mut clean);
+    let adjusted = clean != merged;
+    Ok((clean, adjusted))
+}
+
+/// 确保 `settings.json` 已经在磁盘上存在（从菜单打开设置文件时调用）；已存在时原样保留
+pub fn ensure_file(path: &std::path::Path, current: &Value) -> Result<(), String> {
+    if path.is_file() {
+        return Ok(());
+    }
+    let mut bytes = serde_json::to_vec_pretty(current).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    crate::util::write_atomic(path, &bytes).map_err(|e| format!("创建设置文件失败：{e}"))
 }
 
 #[cfg(test)]
@@ -241,5 +290,49 @@ mod tests {
         merge(&mut v, &json!({ "appearance": { "scheme": "light" } }));
         sanitize(&mut v);
         assert_eq!(v["appearance"], json!({ "theme": "report", "scheme": "light", "contentWidth": 720, "freezeFirstColumn": false }));
+    }
+
+    #[test]
+    fn general_language_and_strict_load() {
+        let mut v = json!({ "general": { "language": "en" } });
+        sanitize(&mut v);
+        assert_eq!(v["general"]["language"], json!("en"));
+        let mut bad = json!({ "general": { "language": "fr-FR" } });
+        sanitize(&mut bad);
+        assert_eq!(bad["general"]["language"], json!("system"));
+
+        let d = std::env::temp_dir().join(format!("postil-settings-strict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("settings.json");
+
+        // 不存在时返回默认值
+        let (v0, adj0) = load_strict(&f).unwrap();
+        assert_eq!(v0, defaults());
+        assert!(!adj0);
+
+        // ensure_file 写出默认设置，已存在时不覆盖
+        ensure_file(&f, &v0).unwrap();
+        assert!(f.is_file());
+        std::fs::write(&f, "{\n  \"appearance\": { \"scheme\": \"dark\", \"contentWidth\": 960 }\n}\n").unwrap();
+        ensure_file(&f, &v0).unwrap();
+        let (v1, adj1) = load_strict(&f).unwrap();
+        assert!(!adj1);
+        assert_eq!(v1["appearance"]["scheme"], json!("dark"));
+        assert_eq!(v1["appearance"]["contentWidth"], json!(960));
+
+        // 带 BOM 且有越界项：成功解析并标记 adjusted = true
+        std::fs::write(&f, "\u{FEFF}{\"appearance\":{\"contentWidth\":99999}}").unwrap();
+        let (v2, adj2) = load_strict(&f).unwrap();
+        assert!(adj2);
+        assert_eq!(v2["appearance"]["contentWidth"], json!(WIDTH_MAX));
+
+        // 语法错误或顶层非对象：报错
+        std::fs::write(&f, "{ bad json").unwrap();
+        assert!(load_strict(&f).unwrap_err().contains("格式有误"));
+        std::fs::write(&f, "[1, 2, 3]").unwrap();
+        assert!(load_strict(&f).unwrap_err().contains("JSON 对象"));
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

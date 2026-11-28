@@ -35,6 +35,7 @@ export class StartPage {
       this.button('打开文件…', 'Ctrl+O', () => this.mgr.cmd('open')),
       this.button('打开文件夹…', 'Ctrl+Shift+O', () => this.mgr.cmd('openFolder')),
       this.button('新建窗口', 'Ctrl+Shift+N', () => this.mgr.cmd('newWindow')),
+      this.button('欢迎文档', '演示', () => this.mgr.cmd('welcome')),
     );
     box.append(acts);
 

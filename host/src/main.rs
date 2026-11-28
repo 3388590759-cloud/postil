@@ -18,6 +18,7 @@ mod store;
 mod tree;
 mod util;
 mod watch;
+mod welcome;
 mod wm;
 
 use std::sync::Arc;
@@ -164,6 +165,10 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::backup_find,
             commands::get_settings,
             commands::set_settings,
+            commands::reload_settings,
+            commands::open_welcome,
+            commands::open_settings_file,
+            commands::open_data_dir,
             commands::set_title,
             commands::recent_files,
             commands::open_external,

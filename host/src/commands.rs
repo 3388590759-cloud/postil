@@ -33,6 +33,10 @@ pub struct InitData {
     user: String,
     /// 各已打开文档当前的监视方式（path_key → native | poll | off）
     watch_status: HashMap<String, crate::watch::WatchMode>,
+    /// 内置欢迎文档的绝对路径（F13-01）：前端据此安全识别欢迎文档并启用文末动作按钮
+    welcome_path: String,
+    /// 设置文件 settings.json 的绝对路径（F13-03 JSON 通道）
+    settings_path: String,
 }
 
 /// 系统用户名（Windows 的 USERNAME，其他平台的 USER）
@@ -70,6 +74,8 @@ pub fn init_window<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>) -> R
         settings: c.settings.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         user: system_user(),
         watch_status: app.state::<Arc<Watch>>().watch_modes(),
+        welcome_path: crate::welcome::welcome_doc_string(&c.paths),
+        settings_path: path_string(&c.paths.settings_file()),
     };
     drop(st);
     // 就绪前到达的提示：页面先注册监听再调用 init_window，这时发出去一定能收到
@@ -292,13 +298,25 @@ pub fn set_dirty<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, dirty:
 #[tauri::command]
 pub async fn save_doc<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, req: crate::docs::SaveReq) -> Result<crate::docs::SaveRes, String> {
     let path = req.path.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || crate::docs::save_doc(&req)).await.map_err(|e| e.to_string())??;
+    let mut res = tauri::async_runtime::spawn_blocking(move || crate::docs::save_doc(&req)).await.map_err(|e| e.to_string())??;
     if res.status == "saved" {
         if let Some(dir) = Path::new(&path).parent() {
             let _ = app.asset_protocol_scope().allow_directory(dir, true);
         }
         crate::log_info!("已保存 {path}（{}，{} 字节）", res.encoding, res.size);
         wm::broadcast(&app, wm::EV_DOC_SAVED, json!({ "path": path, "hash": res.hash }), Some(window.label()));
+        // JSON 通道热生效（F13-03）：保存 settings.json 后立即重新读取并同步到所有窗口
+        let settings_path = path_string(&core(&app).paths.settings_file());
+        if crate::util::path_key(&path) == crate::util::path_key(&settings_path) {
+            match apply_settings_from_disk(&app) {
+                Ok((_, false, _)) => res.notice = Some("已保存，设置已生效".into()),
+                Ok((_, true, _)) => res.notice = Some("已保存，设置已生效（部分无效项已回退默认值）".into()),
+                Err(e) => {
+                    res.notice = Some(format!("文件已保存，但 {e}，仍使用之前的设置"));
+                    res.notice_error = true;
+                }
+            }
+        }
     }
     Ok(res)
 }
@@ -367,6 +385,99 @@ pub fn set_settings<R: Runtime>(app: AppHandle<R>, patch: Value) -> Result<Value
     }
     wm::broadcast(&app, wm::EV_SETTINGS, v.clone(), None);
     Ok(v)
+}
+
+/// 从磁盘重新读取 `settings.json` 并同步到所有窗口：返回 `(新设置, 是否有无效项被修正, 相比内存设置是否变化)`
+fn apply_settings_from_disk<R: Runtime>(app: &AppHandle<R>) -> Result<(Value, bool, bool), String> {
+    let c = core(app);
+    let (v, adjusted) = crate::settings::load_strict(&c.paths.settings_file())?;
+    let (changed, scheme_changed) = {
+        let mut s = c.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let ch = *s != v;
+        let sc = crate::settings::scheme(&s) != crate::settings::scheme(&v);
+        if ch {
+            *s = v.clone();
+        }
+        (ch, sc)
+    };
+    if scheme_changed {
+        wm::apply_theme_all(app, &crate::settings::scheme(&v));
+    }
+    if changed {
+        wm::broadcast(app, wm::EV_SETTINGS, v.clone(), None);
+    }
+    Ok((v, adjusted, changed))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReloadSettingsRes {
+    pub settings: Value,
+    pub adjusted: bool,
+    pub changed: bool,
+}
+
+/// 从磁盘重新加载 `settings.json`（外部编辑器修改设置文件后由前端调用）
+#[tauri::command]
+pub async fn reload_settings<R: Runtime>(app: AppHandle<R>) -> Result<ReloadSettingsRes, String> {
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (settings, adjusted, changed) = apply_settings_from_disk(&app2)?;
+        Ok(ReloadSettingsRes { settings, adjusted, changed })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 打开内置欢迎文档（F13-01）；reset = true 时恢复内置原文与两条示例批注
+#[tauri::command]
+pub async fn open_welcome<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, reset: Option<bool>) -> Result<crate::welcome::EnsureResult, String> {
+    let c = core(&app);
+    let paths = c.paths.clone();
+    let do_reset = reset.unwrap_or(false);
+    let res = tauri::async_runtime::spawn_blocking(move || crate::welcome::ensure(&paths, do_reset))
+        .await
+        .map_err(|e| e.to_string())??;
+    let _ = app.asset_protocol_scope().allow_directory(crate::welcome::welcome_dir(&c.paths), true);
+    if do_reset || res.wrote_doc {
+        wm::broadcast(&app, wm::EV_DOCS_CHANGED, json!({ "paths": [&res.path] }), None);
+    }
+    if do_reset || res.wrote_comments {
+        app.state::<Arc<Watch>>().resync();
+        wm::broadcast(&app, wm::EV_COMMENTS, json!({ "paths": [&res.path] }), None);
+    }
+    wm::open(
+        &app,
+        OpenRequest { items: vec![OpenItem { path: res.path.clone(), line: None }], new_window: false },
+        Some(window.label().to_string()),
+    )?;
+    Ok(res)
+}
+
+/// 在新标签打开 `settings.json`（F13-03 JSON 设置通道）；文件还不存在时先写出默认配置
+#[tauri::command]
+pub async fn open_settings_file<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>) -> Result<String, String> {
+    let c = core(&app);
+    let path = c.paths.settings_file();
+    let cur = c.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let p_write = path.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::settings::ensure_file(&p_write, &cur))
+        .await
+        .map_err(|e| e.to_string())??;
+    let s = path_string(&path);
+    wm::open(
+        &app,
+        OpenRequest { items: vec![OpenItem { path: s.clone(), line: None }], new_window: false },
+        Some(window.label().to_string()),
+    )?;
+    Ok(s)
+}
+
+/// 在系统文件管理器中打开数据目录（帮助 / 关于页用）
+#[tauri::command]
+pub fn open_data_dir<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    let dir = core(&app).paths.data_dir.clone();
+    app.opener().open_path(dir.to_string_lossy().as_ref(), None::<&str>).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

@@ -7,6 +7,7 @@ use crate::paths::Paths;
 use crate::util::{now_ms, path_key, write_atomic};
 use std::collections::HashMap;
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -202,6 +203,8 @@ pub struct Core {
     pub paths: Paths,
     /// settings.json 的内容（已合并默认值）
     pub settings: Mutex<serde_json::Value>,
+    /// 本次启动时数据目录还没有任何会话或文件记录（用于 F13-01 首次启动自动打开欢迎文档）
+    fresh_install: AtomicBool,
     state: Mutex<State>,
     saver: Mutex<Option<Sender<()>>>,
     write_lock: Mutex<()>,
@@ -210,6 +213,8 @@ pub struct Core {
 impl Core {
     pub fn load(paths: Paths) -> Arc<Core> {
         paths.ensure();
+        // 在 read_json 可能改名损坏文件之前判断：损坏的 session.json 不算首次安装
+        let fresh = !paths.session_file().exists() && !paths.file_state_file().exists();
         let mut st = State::default();
         st.loaded = read_json::<Session>(&paths.session_file()).map(|mut s| {
             s.sanitize();
@@ -230,7 +235,18 @@ impl Core {
             }
         }
         let settings = crate::settings::load(&paths.settings_file());
-        Arc::new(Core { paths, settings: Mutex::new(settings), state: Mutex::new(st), saver: Mutex::new(None), write_lock: Mutex::new(()) })
+        Arc::new(Core {
+            paths,
+            settings: Mutex::new(settings),
+            fresh_install: AtomicBool::new(fresh),
+            state: Mutex::new(st),
+            saver: Mutex::new(None),
+            write_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn take_fresh_install(&self) -> bool {
+        self.fresh_install.swap(false, Ordering::AcqRel)
     }
 
     pub fn lock(&self) -> MutexGuard<'_, State> {
@@ -405,8 +421,24 @@ mod tests {
         fs::write(d.join("session.json"), "{not json").unwrap();
         let core = Core::load(Paths { data_dir: d.clone(), portable: false });
         assert!(core.lock().loaded.is_none());
+        assert!(!core.take_fresh_install(), "损坏的 session.json 不算首次安装");
         let names: Vec<String> = fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into()).collect();
         assert!(names.iter().any(|n| n.starts_with("session.json.bad-")), "{names:?}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn fresh_install_detected_only_on_empty_data_dir() {
+        let d = std::env::temp_dir().join(format!("postil-fresh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let c1 = Core::load(Paths { data_dir: d.clone(), portable: false });
+        assert!(c1.take_fresh_install());
+        assert!(!c1.take_fresh_install(), "take 一次后清除");
+        // 已有 file-state.json 时不算首次安装
+        fs::write(d.join("file-state.json"), r#"{"version":1,"files":[]}"#).unwrap();
+        let c2 = Core::load(Paths { data_dir: d.clone(), portable: false });
+        assert!(!c2.take_fresh_install());
         let _ = fs::remove_dir_all(&d);
     }
 }

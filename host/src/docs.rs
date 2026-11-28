@@ -456,11 +456,25 @@ pub struct SaveRes {
     pub size: u64,
     pub encoding: String,
     pub bom: bool,
+    /// 保存后的附加提示（如保存 settings.json 后的重载结果），由 save.js 统一显示，避免和“已保存”提示互相覆盖
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub notice_error: bool,
 }
 
 pub fn save_doc(req: &SaveReq) -> Result<SaveRes, String> {
     let p = Path::new(&req.path);
-    let refused = |status| SaveRes { status, hash: String::new(), mtime: 0, size: 0, encoding: req.encoding.clone(), bom: req.bom };
+    let refused = |status| SaveRes {
+        status,
+        hash: String::new(),
+        mtime: 0,
+        size: 0,
+        encoding: req.encoding.clone(),
+        bom: req.bom,
+        notice: None,
+        notice_error: false,
+    };
     // 用户确认覆盖时不再核对
     let expect = if req.force { None } else { req.expect.as_deref() };
     // 写之前先核对一次：已经不一致就不必写临时文件。读到的原文留给 keep_lines 保留没改的行
@@ -484,7 +498,7 @@ pub fn save_doc(req: &SaveReq) -> Result<SaveRes, String> {
         Err(Fail::Io(m)) => return Err(m),
     }
     let mtime = fs::metadata(p).map(|m| mtime_of(&m)).unwrap_or(0);
-    Ok(SaveRes { status: "saved", hash: hash_bytes(&bytes), mtime, size: bytes.len() as u64, encoding, bom })
+    Ok(SaveRes { status: "saved", hash: hash_bytes(&bytes), mtime, size: bytes.len() as u64, encoding, bom, notice: None, notice_error: false })
 }
 
 pub const READONLY_MSG: &str = "文件是只读的，不能覆盖。可以用“另存为”保存到别处";
