@@ -10,6 +10,7 @@ import { Sidebar } from './sidebar.js';
 import { FindBar } from './find.js';
 import { lightboxKey, lightboxOpen, lightboxState, closeLightbox, copyImage, useClipboard } from './lightbox.js';
 import { ask, choose, dialogOpen, dialogState, answerDialog } from './dialog.js';
+import { mergeOpen, mergeState, mergeAct, notifyMergeDiskChanged } from './merge.js';
 import { settings, refreshSettings, onSettings, setSettings } from './settings.js';
 import { loadEditor } from './editor.js';
 import { saveView, ENCODE_TARGETS } from './save.js';
@@ -247,6 +248,7 @@ function applyWatchModes(modes) {
 
 /** 磁盘上的文档发生了外部变化（Rust 200ms 防抖或轮询上报）：逐个匹配的标签检查并按需静默重载 */
 function docsChanged({ paths, welcomeReset }) {
+  for (const p of paths || []) notifyMergeDiskChanged(p);
   const keys = new Set((paths || []).map(pathKey));
   for (const t of mgr.tabs) {
     if (!t.view || !t.path || !keys.has(pathKey(t.path))) continue;
@@ -343,7 +345,7 @@ function followMenu() {
     { label: '立即重新加载', action: () => manualReload(v) },
   ];
   if (v.dirty && (v.externalState === 'modified' || v.externalState === 'deleted')) {
-    items.push({ sep: true }, { label: '保存并处理冲突…', action: () => saveView(v) });
+    items.push({ sep: true }, { label: v.externalState === 'modified' ? '对比并合并冲突…' : '保存并处理冲突…', action: () => saveView(v) });
   }
   showMenu(items, { x: r.left, y: r.top - 4 });
 }
@@ -888,8 +890,8 @@ function browserKey(e) {
 
 // 捕获阶段：应用级快捷键，焦点在哪里都生效。处理过的按键不再交给编辑器
 window.addEventListener('keydown', (e) => {
-  // 输入法正在组字、对话框开着：都不处理
-  if (e.isComposing || e.keyCode === 229 || dialogOpen()) return;
+  // 输入法正在组字、对话框或冲突合并视图开着：都不处理
+  if (e.isComposing || e.keyCode === 229 || dialogOpen() || mergeOpen()) return;
   const ctrl = e.ctrlKey || e.metaKey;
   const code = e.code;
   // 看大图时按键先给灯箱
@@ -974,7 +976,7 @@ window.addEventListener('mouseup', (e) => {
 
 // 自动保存（窗口失去焦点时）
 window.addEventListener('blur', () => {
-  if (settings.editor.autoSave !== 'onBlur' || dialogOpen()) return;
+  if (settings.editor.autoSave !== 'onBlur' || dialogOpen() || mergeOpen()) return;
   for (const t of mgr.tabs) if (t.view && t.view.dirty) saveView(t.view, { auto: true });
 });
 
@@ -1091,6 +1093,7 @@ function dropOverlay(state) {
 
 /** 别的窗口保存了同一文件：这里没有未保存修改的标签按锚点块静默重载，有未保存修改的标出外部已修改 */
 function docSaved({ path }) {
+  notifyMergeDiskChanged(path);
   const key = pathKey(path);
   for (const t of mgr.tabs) {
     if (!t.view || !t.view.data || t.view.saving) continue;
@@ -1107,7 +1110,11 @@ async function boot() {
     on('postil://adopt-tab', async (p) => { await ready; mgr.adopt(p); }),
     on('postil://drag', (p) => dropOverlay(p.state)),
     on('postil://toast', (p) => toast(p.msg, { error: !!p.error })),
-    on('postil://close-request', async () => { await ready; mgr.confirmCloseWindow(); }),
+    on('postil://close-request', async () => {
+      await ready;
+      if (mergeOpen()) { toast('请先完成或取消当前的冲突合并', { ms: 2600 }); return; }
+      mgr.confirmCloseWindow();
+    }),
     on('postil://settings', refreshSettings),
     on('postil://doc-saved', async (p) => { await ready; docSaved(p); }),
     on('postil://docs-changed', async (p) => { await ready; docsChanged(p); }),
@@ -1193,6 +1200,8 @@ window.__postil = {
   useClipboard,
   dialog: () => dialogState(),
   answer: (id, value) => answerDialog(id, value),
+  merge: () => mergeState(),
+  mergeAct: (cmd, arg) => mergeAct(cmd, arg),
   settings: () => settings,
   setSettings,
   save: (opts) => save(opts),

@@ -9,6 +9,7 @@ mod comments;
 mod docs;
 mod export;
 mod ipc;
+mod merge;
 mod model;
 mod paths;
 mod platform;
@@ -159,6 +160,7 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::close_window,
             commands::set_dirty,
             commands::save_doc,
+            commands::merge_prepare,
             commands::save_dialog,
             commands::backup_write,
             commands::backup_remove,

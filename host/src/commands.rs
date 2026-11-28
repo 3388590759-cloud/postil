@@ -329,6 +329,14 @@ pub async fn save_doc<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, r
     Ok(res)
 }
 
+/// 保存冲突三方合并准备（F3-07）：按路径读取磁盘最新版并计算相对上次保存版本的合并方案
+#[tauri::command]
+pub async fn merge_prepare(req: crate::merge::MergePrepareReq) -> Result<crate::merge::MergePrepareRes, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::merge::prepare(&req))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// 另存为：选择保存位置，返回路径；取消时返回 None
 #[tauri::command]
 pub async fn save_dialog<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, path: String) -> Option<String> {

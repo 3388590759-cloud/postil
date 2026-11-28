@@ -130,8 +130,9 @@ export class DocView {
     this.dirty = false;
     /** 用户转换了换行符、还没保存：CRLF | LF */
     this.eolOverride = null;
-    /** 编辑所基于的磁盘版本的指纹：保存时和磁盘上的文件比对（F3-04） */
+    /** 编辑所基于的磁盘版本的指纹与原文：保存时比对磁盘指纹，冲突时作为三方合并基准（F3-04、F3-07） */
     this.baseHash = null;
+    this.baseText = null;
     /** 正在进行的保存（save.js） */
     this.saving = null;
     /** 自动保存遇到冲突或错误后暂停，手动保存成功后恢复 */
@@ -260,6 +261,7 @@ export class DocView {
     if (this.disposed) return;
     if (this.data) {
       this.baseHash = this.data.hash;
+      this.baseText = this.data.text;
       this.eolOverride = null;
       this.clearExternalState();
       // 重新读取（换编码重新解码、别的窗口保存了同一文件）：编辑器内容整体换成新读到的
@@ -447,6 +449,7 @@ export class DocView {
     this.data = doc;
     this.error = null;
     this.baseHash = doc.hash;
+    this.baseText = doc.text;
     this.eolOverride = null;
     // 编辑基准已和磁盘一致：冲突时暂停的自动保存恢复
     this.autoPaused = false;
@@ -501,7 +504,7 @@ export class DocView {
       this.showBanner(
         `“${name}”已被其他程序修改，你有未保存的修改。`,
         [
-          { act: 'save', label: '保存处理冲突' },
+          { act: 'save', label: '对比并合并…' },
           { act: 'reload', label: '放弃修改并重载' },
           { act: 'dismiss', label: '忽略' },
         ],
@@ -871,6 +874,7 @@ export class DocView {
     if (this.eolOverride) d.eol = this.eolOverride;
     this.eolOverride = null;
     this.baseHash = res.hash;
+    this.baseText = text;
     this.autoPaused = false;
     this.reloadSeq++;
     this.clearExternalState();
@@ -898,6 +902,28 @@ export class DocView {
       // 原文件已保存：本轮应用过的建议已落盘，不再需要在放弃时重开
       this.cmts.applied.clear();
     }
+    this.hooks.status(this);
+  }
+
+  /** 合并完成后已写入磁盘（save.js 调用）：把合并结果同步进编辑器（保留撤销历史，以便误选时撤销）并更新基准 */
+  savedMerged(res, { text, path }) {
+    if (this.editor) {
+      this.external = true;
+      try { this.editor.replaceText(text, { history: true }); } finally { this.external = false; }
+      this.editor.markSaved();
+    }
+    this.saved(res, { text, path });
+    if (this.data) {
+      const hasCrLf = /\r\n/.test(text);
+      const hasLf = /(^|[^\r])\n/.test(text);
+      const hasCr = /\r(?!\n)/.test(text);
+      const kinds = (hasCrLf ? 1 : 0) + (hasLf ? 1 : 0) + (hasCr ? 1 : 0);
+      if (kinds > 1) this.data.eol = 'Mixed';
+      else if (hasCrLf) this.data.eol = 'CRLF';
+      else if (hasLf) this.data.eol = 'LF';
+      else if (hasCr) this.data.eol = 'CR';
+    }
+    this.update();
     this.hooks.status(this);
   }
 
@@ -965,10 +991,11 @@ export class DocView {
     const d = this.data;
     const text = this.editor.text();
     const raw = this.outputText(true);
+    const baseRaw = this.baseText != null && this.baseText.length <= 2 * 1024 * 1024 ? this.baseText : undefined;
     return {
       id: this.tab.id, path: this.tab.path, text, eol: this.eolOverride, base: this.baseHash,
       changes: this.editor.changes ? this.editor.changes.toJSON() : null,
-      file: { encoding: d.encoding, bom: d.bom, eol: d.eol, raw: raw === text ? undefined : raw },
+      file: { encoding: d.encoding, bom: d.bom, eol: d.eol, raw: raw === text ? undefined : raw, baseRaw },
     };
   }
 
@@ -1029,6 +1056,7 @@ export class DocView {
       };
       this.error = null;
       this.baseHash = b.base || 'missing';
+      this.baseText = f && typeof f.baseRaw === 'string' ? f.baseRaw : null;
       this.content.replaceChildren();
     }
     const ed = await this.ensureEditor();
@@ -1036,8 +1064,11 @@ export class DocView {
     // 磁盘上还是备份所基于的版本：重放记下的改动，没改过的地方连同换行符原样保留；否则整段换成备份的内容
     if (!(b.changes && b.base === this.data.hash && ed.restoreChanges(b.changes, b.text))) ed.replaceText(b.text);
     if (b.eol && b.eol !== this.data.eol) this.eolOverride = b.eol;
-    // 磁盘上的文件在那之后又被改过：保存时按冲突处理，不会悄悄覆盖
-    if (b.base && b.base !== this.data.hash) this.baseHash = b.base;
+    // 磁盘上的文件在那之后又被改过：保存时按冲突合并处理，不会悄悄覆盖；备份里有原基准就保留供三方合并
+    if (b.base && b.base !== this.data.hash) {
+      this.baseHash = b.base;
+      this.baseText = b.file && typeof b.file.baseRaw === 'string' ? b.file.baseRaw : null;
+    }
     this.updateDirty();
     this.update();
     if (b.id !== this.tab.id) invoke('backup_remove', { id: b.id }).catch(() => {});
@@ -1065,7 +1096,8 @@ export class DocView {
       }
       if (act === 'save') {
         this.hideExternalBanner();
-        await saveView(this);
+        const ok = await saveView(this);
+        if (!ok && !this.disposed && (this.externalState === 'modified' || this.externalState === 'deleted')) this.showExternalBanner();
         return;
       }
       if (act === 'saveas') {

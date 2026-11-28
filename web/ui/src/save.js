@@ -1,9 +1,12 @@
-// 保存（F3-04）、编码转换（F3-06）、关闭前询问保存。
-// 任何保存之前都先检查磁盘上的文件是否已被外部修改（例如 AI 工具改了文件）：被改过就不写，让用户选择覆盖、另存为或取消，
-// 用户的修改不会丢，别人的修改也不会被悄悄覆盖。三方自动合并（F3-07）在 0.7 提供
+// 保存（F3-04）、编码转换（F3-06）、冲突合并（F3-07）、关闭前询问保存。
+// 任何保存之前都先检查磁盘上的文件是否已被外部修改（例如 AI 工具改了文件）：
+// - 被外部修改时进入三方合并对话框（以上次保存的版本为基准，自动合并无冲突改动，冲突块逐处选择）；
+// - 被外部删除时询问重新创建并保存 / 另存为 / 取消；
+// - 用户的修改不会丢，别人的修改也不会被悄悄覆盖。
 import { invoke } from './ipc.js';
 import { basename, toast } from './util.js';
 import { choose } from './dialog.js';
+import { openMergeDialog } from './merge.js';
 
 /** 转换编码时默认是否带 BOM：UTF-16 带，其他不带（“UTF-8 BOM”单独列出） */
 export const ENCODE_TARGETS = [
@@ -32,6 +35,17 @@ export function saveView(view, opts = {}) {
   return view.saving;
 }
 
+function finishSaved(v, res, { text, path, as, auto, encoding, converting, merged = false }) {
+  if (merged) v.savedMerged(res, { text, path });
+  else v.saved(res, { text, path });
+  // 文件夹树：本窗口保存的版本不算外部修改（F9-02）
+  window.dispatchEvent(new CustomEvent('postil:saved', { detail: { path, mtime: res.mtime, size: res.size } }));
+  // GBK 写不出的字符（如表情）：按兼容 GBK 的 GB18030 写出，原有的字节不变
+  if (res.notice) toast(res.notice, { error: !!res.noticeError, ms: res.noticeError ? 5500 : 2400 });
+  else if (res.encoding !== encoding) toast(`有 ${encoding} 以外的字符，已按 ${res.encoding} 保存（原有内容的字节不变）`, { ms: 4000 });
+  else if (!auto) toast(as ? `已另存为 ${basename(path)}` : merged ? '已合并并保存' : converting ? `已按 ${res.encoding}${res.bom ? ' BOM' : ''} 保存` : '已保存', { ms: 1600 });
+}
+
 async function doSave(v, opts) {
   const { as = false, auto = false, force = false } = opts;
   const d = v.data;
@@ -52,7 +66,7 @@ async function doSave(v, opts) {
   if (d.lossy && !force) {
     const r = await choose({
       title: '保存会改掉无法解码的字节',
-      message: `这个文件里有按 ${d.encoding} 无法解码的字节（显示为 �）。保存后这些字节会变成 �，原来的内容无法恢复。`,
+      message: `这个文件里有按 ${d.encoding} 无法解码的字节（显示为 \uFFFD）。保存后这些字节会变成 \uFFFD，原来的内容无法恢复。`,
       detail: '如果是编码识别错了，先点状态栏的编码，选对编码重新打开。',
       buttons: [{ id: 'save', label: '仍然保存', danger: true }, { id: 'cancel', label: '取消', primary: true }],
       cancel: 'cancel',
@@ -78,39 +92,160 @@ async function doSave(v, opts) {
     v.endSave(false);
     if (auto) {
       v.autoPaused = true;
-      toast(`“${basename(path)}”已被其他程序${res.status === 'deleted' ? '删除或移走' : '修改'}，自动保存已暂停。按 Ctrl+S 处理`, { error: true, ms: 6000 });
+      if (res.status === 'modified' && v.externalState !== 'modified') {
+        v.externalState = 'modified';
+        v.showExternalBanner();
+        v.hooks.status(v);
+      }
+      toast(`“${basename(path)}”已被其他程序${res.status === 'deleted' ? '删除或移走' : '修改'}，自动保存已暂停。按 Ctrl+S ${res.status === 'deleted' ? '处理' : '对比并合并'}`, { error: true, ms: 6000 });
       return false;
     }
-    const c = await askConflict(path, res.status);
-    if (c === 'overwrite') return doSave(v, { ...opts, force: true });
-    if (c === 'saveas') return doSave(v, { ...opts, as: true, force: false });
-    return false;
+    if (res.status === 'deleted') {
+      const c = await askDeleted(path);
+      if (c === 'overwrite') return doSave(v, { ...opts, force: true });
+      if (c === 'saveas') return doSave(v, { ...opts, as: true, force: false });
+      return false;
+    }
+    // F3-07：磁盘文件已被外部修改 → 进入三方冲突合并对话框
+    return resolveConflict(v, opts);
   }
-  v.saved(res, { text, path });
-  // 文件夹树：本窗口保存的版本不算外部修改（F9-02）
-  window.dispatchEvent(new CustomEvent('postil:saved', { detail: { path, mtime: res.mtime, size: res.size } }));
-  // GBK 写不出的字符（如表情）：按兼容 GBK 的 GB18030 写出，原有的字节不变
-  if (res.notice) toast(res.notice, { error: !!res.noticeError, ms: res.noticeError ? 5500 : 2400 });
-  else if (res.encoding !== encoding) toast(`有 ${encoding} 以外的字符，已按 ${res.encoding} 保存（原有内容的字节不变）`, { ms: 4000 });
-  else if (!auto) toast(as ? `已另存为 ${basename(path)}` : converting ? `已按 ${res.encoding}${res.bom ? ' BOM' : ''} 保存` : '已保存', { ms: 1400 });
+  finishSaved(v, res, { text, path, as, auto, encoding, converting });
   return true;
 }
 
-function askConflict(path, status) {
-  const name = basename(path);
-  if (status === 'deleted') {
-    return choose({
-      title: '文件已被删除或移走',
-      message: `磁盘上已经找不到“${name}”。你的修改还没有保存。`,
-      buttons: [{ id: 'overwrite', label: '重新创建并保存', primary: true }, { id: 'saveas', label: '另存为…' }, { id: 'cancel', label: '取消' }],
-      cancel: 'cancel',
-    });
+/**
+ * 冲突合并流程（F3-07）：
+ * 1. 调用 Rust merge_prepare 读取磁盘最新版并计算相对上次保存版本（baseText）的三方合并方案；
+ * 2. 打开三栏对比视图，用户确认自动合并结果并逐处解决冲突；
+ * 3. 保存时以本次比对的 diskHash 为 expect 原子写出；若期间磁盘再次被改写，提示并重新比对最新版。
+ */
+async function resolveConflict(v, opts) {
+  const d = v.data;
+  const path = v.tab.path;
+  const wasClosing = v.closing;
+  v.holdAutoSave(true);
+  try {
+    while (!v.disposed) {
+      const oursRaw = v.outputText(true);
+      let plan;
+      try {
+        plan = await invoke('merge_prepare', {
+          req: { path, base: v.baseText, ours: oursRaw, encoding: v.tab.encoding || null },
+        });
+      } catch (e) {
+        toast(`无法读取磁盘上的版本：${e}`, { error: true, ms: 5000 });
+        return false;
+      }
+      if (v.disposed) return false;
+      if (plan.status === 'deleted') {
+        const c = await askDeleted(path);
+        if (c === 'overwrite') return doSave(v, { ...opts, force: true });
+        if (c === 'saveas') return doSave(v, { ...opts, as: true, force: false });
+        return false;
+      }
+      v.externalState = 'modified';
+      v.externalHash = plan.diskHash;
+      v.externalErr = null;
+      v.hooks.status(v);
+      const targetEncoding = opts.encoding || plan.diskEncoding || d.encoding;
+      const targetBom = opts.bom ?? (opts.encoding ? opts.encoding.startsWith('UTF-16') : !!plan.diskBom);
+      const r = await openMergeDialog({
+        path,
+        plan,
+        localEncoding: d.encoding,
+        localBom: !!d.bom,
+        localEol: d.eol,
+        targetEncoding,
+        targetBom,
+        eolOverride: v.eolOverride,
+      });
+      if (v.disposed) return false;
+      if (r.action === 'cancel') {
+        if (v.externalDismissed !== v.externalHash) v.showExternalBanner();
+        return false;
+      }
+      if (r.action === 'refresh') continue;
+      if (r.action === 'saveas') {
+        const ok = await doSave(v, { ...opts, as: true, force: false });
+        if (!ok && !v.disposed && v.externalState === 'modified' && v.externalDismissed !== v.externalHash) v.showExternalBanner();
+        return ok;
+      }
+      if (r.action === 'apply') {
+        const res = await writeMerged(v, {
+          path,
+          text: r.text,
+          encoding: r.encoding,
+          bom: r.bom,
+          expect: r.diskHash,
+          force: false,
+          as: false,
+          converting: r.encoding !== d.encoding || r.bom !== d.bom,
+        });
+        if (res === 'retry-merge') {
+          toast('合并期间磁盘上的文件又被外部修改了，已重新比对最新版本', { ms: 4000 });
+          continue;
+        }
+        return res === true;
+      }
+      return false;
+    }
+    return false;
+  } finally {
+    if (!v.disposed && !wasClosing) v.holdAutoSave(false);
   }
+}
+
+async function writeMerged(v, req) {
+  let res;
+  try {
+    res = await invoke('save_doc', {
+      req: { path: req.path, text: req.text, encoding: req.encoding, bom: req.bom, expect: req.as ? null : req.expect, force: req.force },
+    });
+  } catch (e) {
+    const msg = String(e);
+    if (msg.includes('转换为 UTF-8')) {
+      const r = await choose({
+        title: '无法按原编码保存', message: msg,
+        buttons: [{ id: 'utf8', label: '改用 UTF-8 保存', primary: true }, { id: 'cancel', label: '取消' }], cancel: 'cancel',
+      });
+      return r === 'utf8' ? writeMerged(v, { ...req, encoding: 'UTF-8', bom: false, converting: true }) : false;
+    }
+    if (msg.includes('另存为') && !req.as) {
+      const r = await choose({
+        title: '无法保存', message: msg,
+        buttons: [{ id: 'saveas', label: '另存为…', primary: true }, { id: 'cancel', label: '取消' }], cancel: 'cancel',
+      });
+      if (r === 'saveas') {
+        const dst = await invoke('save_dialog', { path: req.path });
+        if (!dst) return false;
+        return writeMerged(v, { ...req, path: dst, as: true, expect: null, force: false });
+      }
+      return false;
+    }
+    await choose({ title: '保存失败', message: msg, buttons: [{ id: 'ok', label: '确定', primary: true }], cancel: 'ok' });
+    return false;
+  }
+  if (res.status === 'modified') return 'retry-merge';
+  if (res.status === 'deleted') {
+    const c = await askDeleted(req.path);
+    if (c === 'overwrite') return writeMerged(v, { ...req, force: true });
+    if (c === 'saveas') {
+      const dst = await invoke('save_dialog', { path: req.path });
+      if (!dst) return false;
+      return writeMerged(v, { ...req, path: dst, as: true, expect: null, force: false });
+    }
+    return false;
+  }
+  finishSaved(v, res, { text: req.text, path: req.path, as: req.as, auto: false, encoding: req.encoding, converting: req.converting, merged: true });
+  return true;
+}
+
+function askDeleted(path) {
+  const name = basename(path);
   return choose({
-    title: '文件已被其他程序修改',
-    message: `“${name}”在你打开之后被其他程序（例如 AI 工具）修改过，你的修改还没有保存。`,
-    detail: '覆盖：用你的版本替换磁盘上的版本，对方的修改会丢失。另存为：把你的版本存成另一个文件，两份都保留。',
-    buttons: [{ id: 'overwrite', label: '覆盖', danger: true }, { id: 'saveas', label: '另存为…' }, { id: 'cancel', label: '取消', primary: true }],
+    title: '文件已被删除或移走',
+    message: `磁盘上已经找不到“${name}”。你的修改还没有保存。`,
+    buttons: [{ id: 'overwrite', label: '重新创建并保存', primary: true }, { id: 'saveas', label: '另存为…' }, { id: 'cancel', label: '取消' }],
     cancel: 'cancel',
   });
 }
