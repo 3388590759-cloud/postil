@@ -4,6 +4,10 @@ import MarkdownIt from 'markdown-it';
 import anchor from 'markdown-it-anchor';
 import taskLists from 'markdown-it-task-lists';
 import footnote from 'markdown-it-footnote';
+import mark from 'markdown-it-mark';
+import sub from 'markdown-it-sub';
+import sup from 'markdown-it-sup';
+import container from 'markdown-it-container';
 import frontMatter from 'markdown-it-front-matter';
 import cjkFriendly from 'markdown-it-cjk-friendly';
 import katexPluginMod from '@vscode/markdown-it-katex';
@@ -20,6 +24,7 @@ window.PostilV = {
   anchor,
   taskLists,
   footnote,
+  mark, sub, sup, container,
   frontMatter,
   cjkFriendly,
   katexPlugin,

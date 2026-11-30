@@ -1,6 +1,7 @@
 // Markdown → 安全 HTML：markdown-it 插件链 + 源码行号 + 提示卡片 + 中文换行 + DOMPurify
 // 从 MdReader 0.2 迁移；本地资源改走 Tauri 的 asset 协议，链接点击由 docview.js 统一处理
 import { esc, hash } from './util.js';
+import { useExtensions } from './markdown_extensions.js';
 import { fileSrc } from './ipc.js';
 
 const { MarkdownIt, anchor, taskLists, footnote, frontMatter, cjkFriendly, katexPlugin, katex, hljs, DOMPurify } = window.PostilV;
@@ -22,7 +23,7 @@ export function joinPath(base, rel) {
   const parts = String(base || '').split(/[\\/]/).filter((p, i) => p !== '' || i === 0);
   for (const seg of String(rel).split(/[\\/]/)) {
     if (!seg || seg === '.') continue;
-    if (seg === '..') { if (parts.length > (isUnc ? 4 : 1)) parts.pop(); continue; }
+    if (seg === '..') { if (parts.length > (isUnc ? 3 : 1)) parts.pop(); continue; }
     parts.push(seg);
   }
   let out = parts.join(sep);
@@ -70,6 +71,24 @@ export function slugify(s) {
     .replace(/ /g, '-');
 }
 
+/** 普通锚点、Obsidian 块和层级标题。嵌入片段和点击跳转使用同一目标。 */
+export function documentAnchor(root, raw) {
+  const byId = id => root.querySelector('[id="' + CSS.escape(id) + '"], [name="' + CSS.escape(id) + '"]');
+  let hit = byId(raw);
+  if (raw.startsWith('^')) return hit?.hasAttribute('data-previous-block') ? hit.previousElementSibling || hit : hit;
+  if (hit) return hit;
+  if (!raw.includes('#')) return byId(slugify(raw));
+  const levels = raw.split('#').map(slugify);
+  const ancestry = [];
+  for (const h of root.querySelectorAll('h1,h2,h3,h4,h5,h6')) {
+    while (ancestry.length && ancestry.at(-1).tagName >= h.tagName) ancestry.pop();
+    ancestry.push(h);
+    const chain = ancestry.slice(-levels.length);
+    if (chain.length === levels.length && chain.every((el, i) => el.id === levels[i] || slugify(el.textContent) === levels[i])) return h;
+  }
+  return null;
+}
+
 // ---------- 自定义规则 ----------
 const CJK = /[⺀-⿿　-〿぀-ヿ㄀-ㄯ㈀-鿿가-힯豈-﫿︰-﹏＀-￯]/;
 
@@ -90,11 +109,6 @@ function cjkSoftBreak(state) {
   }
 }
 
-const GH_ALERTS = {
-  NOTE: ['note', '说明'], TIP: ['tip', '提示'], IMPORTANT: ['important', '重要'],
-  WARNING: ['warn', '警告'], CAUTION: ['danger', '注意'],
-};
-
 const EMOJI_CALLOUTS = [
   [/^(⚠️|⚠)/u, 'warn'],
   [/^💡/u, 'tip'],
@@ -110,23 +124,6 @@ function calloutRule(state) {
     if (toks[i].type !== 'blockquote_open') continue;
     const p = toks[i + 1], inl = toks[i + 2];
     if (!p || p.type !== 'paragraph_open' || !inl || inl.type !== 'inline') continue;
-    const m = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*/i.exec(inl.content);
-    if (m) {
-      const key = m[1].toUpperCase();
-      const [kind, label] = GH_ALERTS[key];
-      let need = m[0].length;
-      const ch = inl.children || [];
-      while (need > 0 && ch.length && ch[0].type === 'text') {
-        if (ch[0].content.length <= need) { need -= ch[0].content.length; ch.shift(); }
-        else { ch[0].content = ch[0].content.slice(need); need = 0; }
-      }
-      if (ch.length && (ch[0].type === 'softbreak' || ch[0].type === 'hardbreak')) ch.shift();
-      inl.content = inl.content.slice(m[0].length).replace(/^\r?\n/, '');
-      toks[i].attrJoin('class', `callout callout-${kind}`);
-      toks[i].meta = { calloutTitle: label, calloutTitleEn: key };
-      if (!ch.length) { p.hidden = true; toks[i + 3] && (toks[i + 3].hidden = true); }
-      continue;
-    }
     const txt = inl.content.replace(/^(\*\*|__)/, '').trimStart();
     for (const [re, kind] of EMOJI_CALLOUTS) {
       if (re.test(txt)) { toks[i].attrJoin('class', `callout callout-${kind}`); break; }
@@ -172,7 +169,7 @@ function imgLines(state) {
         c.meta = { ...c.meta, sourceLine: ln };
         ln += (c.content.match(/\n/g) || []).length;
       }
-      else if (c.type === 'image') c.attrSet('data-src-line', String(ln));
+      else if (c.type === 'image' || c.type === 'wiki_embed_open') c.attrSet('data-src-line', String(ln));
       else if (c.type === 'html_inline') {
         c.content = markHtmlImgs(c.content, ln);
         ln += (c.content.match(/\n/g) || []).length;
@@ -340,6 +337,7 @@ function createMd() {
   md.use(cjkFriendly);
   md.use(frontMatter, () => {});
   md.use(katexPlugin, { katex, throwOnError: false, strict: 'ignore', output: 'htmlAndMathml' });
+  md.use(useExtensions);
   md.use(anchor, { slugify, tabIndex: false });
   md.use(taskLists, { label: true });
   md.use(footnote);
@@ -364,14 +362,6 @@ function createMd() {
   };
   r.table_open = (tokens, idx, o, env, self) => '<div class="table-wrap">' + self.renderToken(tokens, idx, o);
   r.table_close = (tokens, idx, o, env, self) => self.renderToken(tokens, idx, o) + '</div>\n';
-  r.blockquote_open = (tokens, idx, o, env, self) => {
-    const t = tokens[idx];
-    let s = self.renderToken(tokens, idx, o);
-    if (t.meta && t.meta.calloutTitle) {
-      s += `<div class="callout-title"><span class="ct-zh">${esc(t.meta.calloutTitle)}</span><span class="ct-en">${esc(t.meta.calloutTitleEn)}</span></div>\n`;
-    }
-    return s;
-  };
   r.front_matter = (tokens, idx) => {
     const t = tokens[idx];
     return `<details class="front-matter" data-line="0"><summary>文档信息</summary><pre>${esc(t.meta || '')}</pre></details>\n`;

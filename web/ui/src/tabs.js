@@ -40,6 +40,7 @@ export class TabManager {
         if (view.tab.id === this.activeId) this.onActive(this.active());
       },
       openDoc: (path, anchor) => this.openDoc(path, anchor),
+      workspace: () => this.workspace,
       rendered: (view) => { if (view.tab.id === this.activeId) this.onRendered(view); },
       dirty: (view) => this.onDirty(view),
       renamed: (view) => this.onRenamed(view),
@@ -73,7 +74,8 @@ export class TabManager {
 
   snapshot() {
     const i = this.tabs.findIndex((t) => t.id === this.activeId);
-    return { tabs: this.tabs.map((t) => this.serialize(t)), active: i < 0 ? null : i, workspace: this.workspace, ...this.extraState() };
+    const embeds = [...new Set(this.tabs.flatMap(t => [...(t.view?.wikiPaths || [])]))];
+    return { tabs: this.tabs.map((t) => this.serialize(t)), active: i < 0 ? null : i, workspace: this.workspace, embeds, ...this.extraState() };
   }
 
   /** structural：标签增删、切换、模式变化，马上上报；滚动只做延迟上报 */
@@ -371,7 +373,11 @@ export class TabManager {
   }
 
   setWorkspace(ws, how = 'set') {
+    const previous = this.workspace;
     this.workspace = ws || null;
+    if (previous !== this.workspace) {
+      for (const t of this.tabs) if (t.view?.wikiReady) t.view.update();
+    }
     this.start.dir = this.workspace;
     this.changed(true);
     this.onWorkspace(this.workspace, how);

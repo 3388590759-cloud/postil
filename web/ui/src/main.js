@@ -266,6 +266,7 @@ function docsChanged({ paths, welcomeReset }) {
   for (const p of paths || []) notifyMergeDiskChanged(p);
   const keys = new Set((paths || []).map(pathKey));
   for (const t of mgr.tabs) {
+    if (t.view?.wikiPaths?.size && !keys.has(pathKey(t.path)) && [...t.view.wikiPaths].some(p => keys.has(pathKey(p)))) t.view.update();
     if (!t.view || !t.path || !keys.has(pathKey(t.path))) continue;
     if (welcomeReset && t.view.isWelcome()) t.view.cmts.clearHistory();
     if (!t.view.data && !t.view.visible()) t.el.classList.add('follow-unread');

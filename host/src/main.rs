@@ -29,6 +29,7 @@ mod util;
 mod validate;
 mod watch;
 mod welcome;
+mod wiki;
 mod wm;
 
 use std::sync::Arc;
@@ -204,6 +205,8 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::tree_list,
             commands::tree_watch,
             commands::set_workspace,
+            wiki::wiki_resolve,
+            wiki::wiki_read,
             commands::open_paths,
             commands::pick_and_open,
             commands::tab_drop,

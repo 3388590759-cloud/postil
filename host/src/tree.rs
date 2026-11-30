@@ -133,7 +133,7 @@ pub fn list(path: &str) -> Result<Listing, String> {
 }
 
 /// 子目录的枚举时间可能滞后。列表和轮询统一从目标读取目录元数据。
-fn entry_meta(e: &fs::DirEntry) -> Option<(fs::Metadata, bool)> {
+pub(crate) fn entry_meta(e: &fs::DirEntry) -> Option<(fs::Metadata, bool)> {
     let meta = e.metadata().ok()?;
     if hidden(&meta) {
         return None;

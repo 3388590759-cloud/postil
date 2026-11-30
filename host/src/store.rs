@@ -18,6 +18,8 @@ const SAVE_MAX: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, Default)]
 pub struct Win {
+    /// 当前窗口展示的嵌入笔记。只参与文件监听，不存入会话或最近记录。
+    pub embeds: Vec<String>,
     pub label: String,
     pub tabs: Vec<TabState>,
     pub active: Option<usize>,

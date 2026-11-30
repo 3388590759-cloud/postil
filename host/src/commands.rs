@@ -94,6 +94,8 @@ pub fn show_window<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>) {
 #[serde(rename_all = "camelCase")]
 pub struct WinReport {
     tabs: Vec<TabState>,
+    #[serde(default)]
+    embeds: Vec<String>,
     active: Option<usize>,
     workspace: Option<String>,
     #[serde(default)]
@@ -118,6 +120,7 @@ pub fn report_window<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, st
         w.active = state.active.filter(|a| *a < tabs.len());
         w.tabs = tabs;
         w.workspace = state.workspace;
+        w.embeds = state.embeds;
         if let Some(mut s) = state.side {
             s.sanitize();
             w.side = Some(s);

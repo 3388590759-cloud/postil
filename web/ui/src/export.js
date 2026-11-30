@@ -272,6 +272,11 @@ async function prepareForExport(v, hooks = {}) {
   if (v.stale || v.editTimer || (v.refreshSoon && v.refreshSoon.pending && v.refreshSoon.pending())) {
     v.update();
   }
+  while (v.wikiReady) {
+    const pending = v.wikiReady;
+    await pending;
+    if (pending === v.wikiReady) break;
+  }
 
   // 清除所有 CSS Custom Highlight（查找与批注，导出默认不带批注，PRD F8-11）
   clearCommentPaint();

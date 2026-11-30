@@ -119,15 +119,30 @@ button { font: inherit; }
 /* 嵌套在其他块里的引用不要浏览器默认的左右 40px 外边距（顶层的引用由版心居中） */
 .content * blockquote { margin-inline: 0; }
 .content blockquote p { margin-block: 0 .5em; }
-.content blockquote.callout { --cc: var(--c-note); --cb: var(--c-note-bg); border-left-color: var(--cc); background: var(--cb); }
-.content blockquote.callout-tip { --cc: var(--c-tip); --cb: var(--c-tip-bg); }
-.content blockquote.callout-important { --cc: var(--c-important); --cb: var(--c-important-bg); }
-.content blockquote.callout-warn { --cc: var(--c-warn); --cb: var(--c-warn-bg); }
-.content blockquote.callout-danger { --cc: var(--c-danger); --cb: var(--c-danger-bg); }
-.content blockquote.callout-success { --cc: var(--c-success); --cb: var(--c-success-bg); }
-.content blockquote.callout > p:first-of-type > strong:first-child { color: var(--cc); }
+.content .callout { --cc: var(--c-note); --cb: var(--c-note-bg); border-left-color: var(--cc); background: var(--cb); }
+.content .callout-tip { --cc: var(--c-tip); --cb: var(--c-tip-bg); }
+.content .callout-important { --cc: var(--c-important); --cb: var(--c-important-bg); }
+.content .callout-warn { --cc: var(--c-warn); --cb: var(--c-warn-bg); }
+.content .callout-danger { --cc: var(--c-danger); --cb: var(--c-danger-bg); }
+.content .callout-success { --cc: var(--c-success); --cb: var(--c-success-bg); }
+.content .callout > p:first-of-type > strong:first-child { color: var(--cc); }
 .callout-title { font-weight: 700; color: var(--cc); margin-bottom: .3em; letter-spacing: .02em; }
 .callout-title .ct-en { display: none; }
+
+.content .md-container, .wiki-embed.wiki-note, .content .md-toc {
+  display: block; padding: .6em 1em; margin-block: 0 var(--gap); border-left: 3px solid var(--cc, var(--quote-border));
+  background: var(--cb, var(--quote-bg)); border-radius: 0 var(--radius) var(--radius) 0;
+}
+.callout summary { cursor: pointer; }
+.callout details:not([open]) > summary { margin-bottom: 0; }
+.content .md-toc ul { margin-block: 0; }
+.content .md-tag { color: var(--link); background: var(--code-bg); border-radius: var(--radius); padding-inline: .2em; }
+.wiki-embed.wiki-error, .content .wiki-missing { color: var(--muted); text-decoration: underline dotted; }
+.wiki-note > :last-child { margin-bottom: 0; }
+.md-embed-paragraph { margin-block: 0 var(--gap); }
+.wiki-heading { font-weight: var(--fw-h); color: var(--heading); margin-block: .6em .25em; }
+.wiki-heading[aria-level="1"], .wiki-heading[aria-level="2"] { font-size: var(--fs-h2); }
+.wiki-embed .mermaid-action { display: none; }
 
 /* ---------- 表格（F12-03）：宽度不超过正文；放不下时在容器里横向滚动，两侧显示滚动阴影 ---------- */
 .table-wrap { margin-block: 0 var(--gap-block); }

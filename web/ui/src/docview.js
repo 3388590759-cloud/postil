@@ -4,7 +4,7 @@
 // 批注（F4）：每个视图一个 Comments（comments.js），批注栏放在阅读视图里
 import { invoke, log } from './ipc.js';
 import { el, esc, basename, dirname, debounce, toast, visibleText, linkTip } from './util.js';
-import { markdownHeadings, renderDocument, updatePlainTableRows, toLocalPath, splitHash, slugify } from './render.js';
+import { documentAnchor, markdownHeadings, renderDocument, updatePlainTableRows, toLocalPath, splitHash, slugify } from './render.js';
 import { renderMermaidBlocks, diagramActions } from './mermaid.js';
 import { diagramAction } from './health.js';
 import { LineMap, flash } from './linemap.js';
@@ -18,6 +18,7 @@ import { choose } from './dialog.js';
 import { captureAnchor, restoreAnchor, captureSourceAnchor, restoreSourceAnchor } from './follow.js';
 import { ChangeMarks } from './changes.js';
 import { appearance } from './appearance.js';
+import { populateWiki, wikiDestination } from './wiki.js';
 
 const { morphdom } = window.PostilV;
 
@@ -85,7 +86,8 @@ function keepNode(from, to) {
     return false;
   }
   if (cl.contains('table-wrap')) for (const c of ['scroll', 'frozen', 'sh-l', 'sh-r']) if (cl.contains(c)) to.classList.add(c);
-  if (from.tagName === 'DETAILS') to.toggleAttribute('open', from.open);
+  if (from.tagName === 'DETAILS' && from.dataset.default === to.dataset.default &&
+      from.parentElement?.dataset.callout === to.parentElement?.dataset.callout) to.toggleAttribute('open', from.open);
   return !from.isEqualNode(to);
 }
 
@@ -640,6 +642,7 @@ export class DocView {
     let anchorEl = null;
     if (this.tab.anchor) {
       anchorEl = this.findAnchor(this.tab.anchor);
+      if (!anchorEl && this.visible() && !this.gated) toast('找不到锚点：' + this.tab.anchor);
       this.tab.anchor = null;
       // 先展开折叠块，行号定位才量得到位置
       if (anchorEl && openDetails(anchorEl)) this.map.invalidate();
@@ -678,7 +681,7 @@ export class DocView {
     // 光标所在块的高亮类、批注的标记不参与比对，渲染完再加回来
     this.sync.clearCursor();
     this.cmts.beforeMorph();
-    if (d.kind !== 'markdown' || !updatePlainTableRows(this.content, previous, this.text())) {
+    if (d.kind !== 'markdown' || this.wikiReady || !updatePlainTableRows(this.content, previous, this.text())) {
       const box = document.createElement('article');
       box.append(renderDocument(this.text(), { kind: d.kind, lang: d.lang, baseDir: dirname(d.path), fragment: true }));
       morphdom(this.content, box, { childrenOnly: true, getNodeKey: nodeKey, onBeforeElUpdated: keepNode });
@@ -707,6 +710,13 @@ export class DocView {
     this.watchDiagrams();
     this.computeStats();
     this.renderSeq++;
+    if (!this.gated && !this.error && this.data?.kind === 'markdown' && this.text().includes('[[')) {
+      this.wikiReady = populateWiki(this, this.renderSeq);
+    } else {
+      this.wikiReady = null;
+      this.wikiRefs = null;
+      if (this.wikiPaths?.size) { this.wikiPaths.clear(); this.hooks.changed(this, false); }
+    }
     this.cmts.rendered();
     if (this.marks.items.length && !this.reloading) this.marks.paint();
     if (this.dirty && this.data && (this.cmts.storage === 'inline' || /@postil/i.test(this.text()))) {
@@ -1476,6 +1486,7 @@ export class DocView {
     const button = e.target.closest('.mermaid-action');
     const action = diagramActions.get(button);
     if (action && this.content.contains(button)) {
+      if (button.closest('.wiki-note')) return;
       diagramAction(this, button, action).catch(err => toast(String(err), { error: true }));
       return;
     }
@@ -1502,6 +1513,16 @@ export class DocView {
     const a = e.target.closest('a');
     if (a && this.content.contains(a)) {
       e.preventDefault();
+      if (a.hasAttribute('data-wiki-link') && this.wikiReady) {
+        this.wikiReady.then(() => wikiDestination(this, a)).then(href => {
+          if (!this.content.contains(a) || this.disposed || !this.visible()) return;
+          a.classList.remove('wiki-missing');
+          a.setAttribute('href', href);
+          a.title = a.dataset.wikiLink;
+          this.followLink(href);
+        }).catch(error => { if (this.visible()) toast(error.message || String(error)); });
+        return;
+      }
       this.followLink((a.getAttribute('href') || '').trim());
       return;
     }
@@ -1594,8 +1615,7 @@ export class DocView {
   findAnchor(id) {
     let raw = id;
     try { raw = decodeURIComponent(id); } catch { /* 保留原样 */ }
-    const q = (v) => this.content.querySelector(`[id="${CSS.escape(v)}"]`) || this.content.querySelector(`[name="${CSS.escape(v)}"]`);
-    return q(raw) || q(slugify(raw));
+    return documentAnchor(this.content, raw);
   }
 
   scrollToAnchor(id) {

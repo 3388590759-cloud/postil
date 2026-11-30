@@ -81,7 +81,7 @@ pub fn apply_theme_all<R: Runtime>(app: &AppHandle<R>, scheme: &str) {
 /// 文档、批注和审阅文件的监视跟着所有窗口里打开的文档走：标签变化（report_window）和窗口关闭时调用。
 /// 被关掉的窗口不会再上报，其他窗口不操作也不会上报，所以关窗口时要在这里重算
 pub fn sync_watch<R: Runtime>(app: &AppHandle<R>) {
-    let (docs, labels, scopes) = {
+    let (docs, embeds, labels, scopes) = {
         let c = core(app);
         let st = c.lock();
         let mut scopes = std::collections::HashMap::<_,Vec<_>>::new();
@@ -91,6 +91,7 @@ pub fn sync_watch<R: Runtime>(app: &AppHandle<R>) {
             }
         }
         (st.windows.iter().flat_map(|w| w.tabs.iter().filter_map(|t| t.path.clone())).collect::<Vec<_>>(),
+         st.windows.iter().flat_map(|w| w.embeds.iter().cloned()).collect(),
          st.windows.iter().map(|w| w.label.clone()).collect::<Vec<_>>(), scopes)
     };
     if let Some(w) = app.try_state::<crate::discovery::Discovery>() { w.set(scopes); }
@@ -98,7 +99,7 @@ pub fn sync_watch<R: Runtime>(app: &AppHandle<R>) {
     if let Some(t) = app.try_state::<Arc<crate::tree::TreeWatch>>() {
         t.retain(&labels);
     }
-    if let Some(modes) = app.state::<Arc<crate::watch::Watch>>().set_docs(docs) {
+    if let Some(modes) = app.state::<Arc<crate::watch::Watch>>().set_files(docs, embeds) {
         broadcast(app, EV_WATCH_STATUS, json!({ "modes": modes }), None);
     }
 }

@@ -28,31 +28,28 @@ def test_pipe_timeout(app):
     for byte in key.encode():
         hash_value = ((hash_value ^ byte) * 0x100000001b3) & 0xffffffffffffffff
     address = rf"\\.\pipe\postil-{session.value}-{hash_value:016x}"
-    # 小请求可全部送入缓冲区，较长的文本请求还要等待接收方继续读；
-    # 两种 I/O 停顿都必须受工具已有的截止时间约束。
+    # 阅读上下文依赖窗口回执。F5-11 起文档校验使用独立渲染器，即使窗口还没回执也应完成。
     sample = f5.DOCS / "pipe-io.txt"
     sample.write_text("本地管道交互测试\n" * 5000, encoding="utf-8")
-    for tool, args, limit in [
-        ("get_reader_context", {}, 6),
-        ("validate_document", {"path": str(sample)}, 10),
-    ]:
-        release = threading.Event()
-        with Listener(address, family="AF_PIPE") as listener:
-            def delay_reply():
-                with listener.accept():
-                    release.wait(14)
+    release = threading.Event()
+    with Listener(address, family="AF_PIPE") as listener:
+        def delay_reply():
+            with listener.accept():
+                release.wait(14)
 
-            worker = threading.Thread(target=delay_reply, daemon=True)
-            worker.start()
-            try:
-                with f5.McpClient(app.exe, app.env()) as cli:
-                    start = time.monotonic()
-                    ok, res = cli.call_tool(tool, args)
-                    assert not ok and "超时" in str(res) and time.monotonic() - start < limit, res
-            finally:
-                release.set()
-                worker.join(2)
-        assert not worker.is_alive()
+        worker = threading.Thread(target=delay_reply, daemon=True)
+        worker.start()
+        try:
+            with f5.McpClient(app.exe, app.env()) as cli:
+                start = time.monotonic()
+                ok, res = cli.call_tool("get_reader_context", {})
+                assert not ok and "超时" in str(res) and time.monotonic() - start < 6, res
+                ok, res = cli.call_tool("validate_document", {"path": str(sample)})
+                assert ok and res["rendererChecked"] and res["valid"] and not res["issues"], res
+        finally:
+            release.set()
+            worker.join(2)
+    assert not worker.is_alive()
     sample.unlink()
 
 

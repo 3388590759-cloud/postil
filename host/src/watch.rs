@@ -151,6 +151,8 @@ struct Inner {
     retry_native: HashMap<String, PathBuf>,
     /// 打开着的文档：doc_path_key → 原始路径
     docs: HashMap<String, String>,
+    /// 仅被嵌入的文件只监听原文件。批注、审阅同步只属于实际打开的标签。
+    open_tabs: HashSet<String>,
     /// 符号链接目标的 path_key → 对应的打开文档路径
     alias_to_docs: HashMap<String, Vec<String>>,
     /// 审阅文件的 path_key → 对应的打开文档路径
@@ -217,6 +219,10 @@ pub(crate) fn dir_matches_prefix(dir: &Path, prefix_key: &str) -> bool {
 
 fn mtime_nanos(meta: &fs::Metadata) -> u128 {
     meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0)
+}
+
+fn related_files(path: &Path, opened: bool) -> (Option<PathBuf>, Option<PathBuf>) {
+    if opened { (comments::sidecar_path(path), review::review_path(path)) } else { (None, None) }
 }
 
 /// 目录身份（见 DirId）；打不开时为 None。只读属性、读写删全共享打开，不妨碍别人改名或删除目录
@@ -521,10 +527,17 @@ impl Watch {
     }
 
     /// 打开着的文档变了（标签增删、另存为）；返回监视方式变化后的全量映射（没变时为 None）
+    #[cfg(test)]
     pub fn set_docs(&self, paths: impl IntoIterator<Item = String>) -> Option<HashMap<String, WatchMode>> {
+        self.set_files(paths, Vec::new())
+    }
+
+    pub fn set_files(&self, paths: impl IntoIterator<Item = String>, embeds: Vec<String>) -> Option<HashMap<String, WatchMode>> {
         {
             let mut g = self.lock();
             g.docs = paths.into_iter().map(|p| (path_key(&p), p)).collect();
+            g.open_tabs = g.docs.keys().cloned().collect();
+            g.docs.extend(embeds.into_iter().map(|p| (path_key(&p), p)));
         }
         self.resync()
     }
@@ -550,6 +563,7 @@ impl Watch {
         let docs_list: Vec<(String, String)> = g.docs.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         for (dk, doc) in &docs_list {
             filter_keys.insert(dk.clone());
+            let opened = g.open_tabs.contains(dk);
             let p = Path::new(doc);
             let mut deps: Vec<String> = Vec::new();
             if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -561,7 +575,7 @@ impl Watch {
                 } else if dp.is_dir() {
                     want_native.entry(dir_key).or_insert_with(|| dp.clone());
                     let side = dp.join(comments::DIR);
-                    if side.is_dir() {
+                    if opened && side.is_dir() {
                         want_native.entry(path_key(&side.to_string_lossy())).or_insert(side);
                     }
                 } else {
@@ -569,12 +583,13 @@ impl Watch {
                     want_retry.entry(dir_key).or_insert(dp);
                 }
             }
-            if let Some(side) = comments::sidecar_path(p) {
+            let (sidecar, review) = related_files(p, opened);
+            if let Some(side) = sidecar {
                 let sk = path_key(&side.to_string_lossy());
                 filter_keys.insert(sk.clone());
                 add_unique(g.sidecar_to_docs.entry(sk).or_default(), doc);
             }
-            if let Some(rev) = review::review_path(p) {
+            if let Some(rev) = review {
                 let rk = path_key(&rev.to_string_lossy());
                 filter_keys.insert(rk.clone());
                 add_unique(g.review_to_docs.entry(rk).or_default(), doc);
@@ -668,12 +683,9 @@ impl Watch {
         for doc in polled_docs {
             let p = Path::new(&doc);
             let mut files = vec![p.to_path_buf()];
-            if let Some(s) = comments::sidecar_path(p) {
-                files.push(s);
-            }
-            if let Some(r) = review::review_path(p) {
-                files.push(r);
-            }
+            let (sidecar, review) = related_files(p, g.open_tabs.contains(&path_key(&doc)));
+            files.extend(sidecar);
+            files.extend(review);
             for f in files {
                 let k = path_key(&f.to_string_lossy());
                 keep_snaps.insert(k.clone());
@@ -705,7 +717,7 @@ impl Watch {
                 need_resync = true;
                 let key = |x: &Path| path_key(&x.to_string_lossy());
                 let dir = p.parent().map(key).unwrap_or_default();
-                for doc in g.docs.values() {
+                for doc in g.open_tabs.iter().filter_map(|k| g.docs.get(k)) {
                     if Path::new(doc).parent().map(key).as_deref() == Some(dir.as_str()) {
                         add_unique(&mut out.comments, doc);
                     }
@@ -742,7 +754,8 @@ impl Watch {
     fn all_open(&self) -> Changed {
         let g = self.lock();
         let all: Vec<String> = g.docs.values().cloned().collect();
-        Changed { docs: all.clone(), comments: all.clone(), reviews: all, modes: None }
+        let open: Vec<_> = g.open_tabs.iter().filter_map(|k| g.docs.get(k)).cloned().collect();
+        Changed { docs: all, comments: open.clone(), reviews: open, modes: None }
     }
 
     /// 系统监视的目录被换掉（父目录改名后在原路径重建）或已不在：注销旧注册，按现状重新监视
@@ -780,22 +793,23 @@ impl Watch {
             let mut g = self.lock();
             g.poll_round += 1;
             let full = g.poll_round % FULL_HASH_EVERY == 0;
-            let t: Vec<String> = g
+            let t: Vec<_> = g
                 .docs
                 .iter()
                 .filter(|(k, _)| g.doc_modes.get(*k) == Some(&WatchMode::Poll))
-                .map(|(_, v)| v.clone())
+                .map(|(k, v)| (v.clone(), g.open_tabs.contains(k)))
                 .collect();
             let retry = g.watcher.is_some() && g.retry_native.values().any(|d| d.is_dir());
             (t, retry, full)
         };
         let mut probed: Vec<(String, String, PollSnap, Option<(String, PollSnap)>, Option<(String, PollSnap)>)> = Vec::with_capacity(targets.len());
-        for doc in &targets {
+        for (doc, opened) in &targets {
             let p = Path::new(doc);
             let dk = path_key(doc);
             let ds = snap_file(p, full);
-            let ss = comments::sidecar_path(p).map(|s| (path_key(&s.to_string_lossy()), snap_file(&s, full)));
-            let rs = review::review_path(p).map(|r| (path_key(&r.to_string_lossy()), snap_file(&r, full)));
+            let (sidecar, review) = related_files(p, *opened);
+            let ss = sidecar.map(|s| (path_key(&s.to_string_lossy()), snap_file(&s, full)));
+            let rs = review.map(|r| (path_key(&r.to_string_lossy()), snap_file(&r, full)));
             probed.push((doc.clone(), dk, ds, ss, rs));
         }
         let mut out = Changed::default();
@@ -830,7 +844,7 @@ impl Watch {
         if can_retry {
             if let Some(m) = self.resync() {
                 // 切回系统监视的文档补查一次：目录回来到注册成功之间写入的内容收不到事件
-                for doc in &targets {
+                for (doc, _) in &targets {
                     if m.get(&path_key(doc)) == Some(&WatchMode::Native) {
                         add_unique(&mut out.docs, doc);
                     }
@@ -867,6 +881,29 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn embed_watches_only_the_file_until_opened_as_a_tab() {
+        let d = tmp_dir("embed");
+        let doc = d.join("嵌入.md");
+        fs::write(&doc, "内容").unwrap();
+        let path = doc.to_string_lossy().into_owned();
+        let review = review::review_path(&doc).unwrap();
+        let w = Watch::start_with(WatchOpts::default(), |_| {});
+        w.set_files([], vec![path.clone()]);
+        assert_eq!(w.classify(&doc).docs, [path.clone()]);
+        assert!(w.classify(&review).reviews.is_empty());
+        assert!(w.all_open().comments.is_empty());
+        assert!(w.all_open().reviews.is_empty());
+        w.set_files([path.clone()], vec![path.clone()]);
+        assert_eq!(w.classify(&review).reviews, [path.clone()]);
+        w.set_files([], vec![path]);
+        assert!(w.classify(&review).reviews.is_empty());
+        w.set_files([], vec![]);
+        assert!(w.classify(&doc).docs.is_empty());
+        drop(w);
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

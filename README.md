@@ -27,6 +27,12 @@ Postil 是一个跨平台的 Markdown 阅读器，带源码编辑、分屏预览
 3. **运行**：`postil.exe 报告.md`，`postil.exe 项目文件夹` 把文件夹作为工作区打开（侧栏的文件面板显示其中的文档）。应用已运行时再打开文件会交给已有窗口；`postil review 报告.md` 输出交给 AI 的提示词（`--format review-md` 生成审阅文件）；`postil mcp` 启动 stdio MCP 服务（也可在「帮助… → 配置 AI 工具」或主菜单「交给 AI → 配置 AI 工具（MCP）…」中一键写入 Claude Code / Codex / Cursor / Windsurf / Gemini CLI 配置）；`postil --help` 查看全部命令行参数。
 4. **验证**：`cd host && cargo test`（单元测试）；`python -X utf8 tests/e2e/test_f1.py`、`test_f2.py`、`test_f3.py`、`test_f4.py`、`test_f4_inline.py`、`test_f5_mcp.py`、`test_f5_cli.py`、`test_f6.py`、`test_f8.py`、`test_f9.py`、`test_f12.py`、`test_f13.py`（端到端测试，需要 `pip install playwright pillow`；`test_f12.py` 含视觉回归，基线在工程外按机器生成）。
 
+### 阅读 Obsidian 和 Typora 文档
+
+从「打开文件夹」进入笔记工作区，点击 `[[巡检记录#结果|查看结果]]` 可打开目标章节。`![[巡检记录#结果]]` 直接显示这一节及其子节。在目标段落末尾加上 ` ^result-1`，即可用 `![[巡检记录#^result-1]]` 单独引用该段。图片可以写成 `![[示意图.png|480]]`。直接双击单个 Markdown 文件时，双链从该文件所在目录按相对路径解析。
+
+阅读视图支持 `> [!note]- 自定义标题`、`==高亮==`、`#项目/标签`、`H~2~O` 和 `x^2^`。单独一行的 `[TOC]` 会生成可点击的章节目录，用 `::: warning` 和单独一行的 `:::` 可以包住多段提示内容。
+
 ### 校验文档与修复 Mermaid
 
 在主菜单选择 **文档体检**，点击问题的行号可定位到源码。有未保存的编辑时，体检以当前草稿为准。命令行可用 `postil validate "报告.md" --json` 检查磁盘上的文档，MCP 工具 `validate_document` 返回相同格式。退出码 0 表示通过或仅有警告，1 表示发现错误，2 表示参数、文件读取或渲染器执行失败。

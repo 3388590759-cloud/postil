@@ -15,7 +15,7 @@ export function documentAnchors(tokens) {
     }
   }
   for (const t of tokens) {
-    if (t.type === 'heading_open' && t.attrGet('id')) ids.add(t.attrGet('id'));
+    if (t.attrGet('id')) ids.add(t.attrGet('id'));
     if (t.type === 'html_block') collectHtml(t.content);
     if (t.type === 'inline') {
       for (const child of t.children) if (child.type === 'html_inline') collectHtml(child.content);
