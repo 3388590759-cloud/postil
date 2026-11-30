@@ -14,6 +14,7 @@ use crate::comments::{self, Op, Snapshot, NO_FILE};
 use crate::docs::{self, DocData, SaveReq};
 use crate::paths::Paths;
 use crate::util::{days_from_civil, fnv64, now_iso, now_ms, path_key, write_atomic};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -73,6 +74,8 @@ pub struct FilePref {
     pub mode: Option<StorageMode>,
     #[serde(default)]
     pub confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
     #[serde(default)]
     pub updated_at: u64,
 }
@@ -124,6 +127,30 @@ pub fn get_file_pref(paths: &Paths, doc: &Path) -> Option<FilePref> {
 }
 
 pub fn set_file_pref(paths: &Paths, doc: &Path, mode: Option<StorageMode>, confirmed: Option<bool>) -> Result<FilePref, String> {
+    update_file_pref(paths, doc, |entry| {
+        if let Some(m) = mode { entry.mode = Some(m); }
+        if let Some(c) = confirmed { entry.confirmed = c; }
+    })
+}
+
+pub fn remember_encoding(paths: &Paths, doc: &Path, encoding: Option<&str>) -> Result<(), String> {
+    if can_use_inline(doc) && get_file_pref(paths, doc).and_then(|p| p.encoding).as_deref() != encoding {
+        update_file_pref(paths, doc, |entry| entry.encoding = encoding.map(str::to_owned))?;
+    }
+    Ok(())
+}
+
+fn read_inline_doc(paths: &Paths, doc: &Path, encoding: Option<&str>) -> Result<DocData, String> {
+    let pref = get_file_pref(paths, doc);
+    let encoding = encoding.or_else(|| pref.as_ref().and_then(|p| p.encoding.as_deref()));
+    let d = docs::read_merge_doc(&doc.to_string_lossy(), encoding)?.ok_or("文件已删除或移走")?;
+    if d.bom && encoding.is_some_and(|enc| !enc.eq_ignore_ascii_case(&d.encoding)) {
+        return Err(format!("文件 BOM 已变为 {}，请重新选择编码后再写入原文批注", d.encoding));
+    }
+    Ok(d)
+}
+
+fn update_file_pref(paths: &Paths, doc: &Path, edit: impl FnOnce(&mut FilePref)) -> Result<FilePref, String> {
     let _lock = acquire_meta_lock(paths, "prefs")?;
     let mut prefs = load_prefs(paths);
     let key = path_key(&doc.to_string_lossy());
@@ -131,15 +158,11 @@ pub fn set_file_pref(paths: &Paths, doc: &Path, mode: Option<StorageMode>, confi
         path: crate::cli::path_string(doc),
         mode: None,
         confirmed: false,
+        encoding: None,
         updated_at: 0,
     });
     entry.path = crate::cli::path_string(doc);
-    if let Some(m) = mode {
-        entry.mode = Some(m);
-    }
-    if let Some(c) = confirmed {
-        entry.confirmed = c;
-    }
+    edit(entry);
     entry.updated_at = now_ms();
     let out = entry.clone();
     save_prefs(paths, &prefs)?;
@@ -172,6 +195,11 @@ pub fn resolve_storage(paths: &Paths, doc: &Path, global_default: StorageMode) -
     let mode = if has_sidecar {
         StorageMode::Sidecar
     } else if doc.is_file() && docs::read_doc(&doc.to_string_lossy(), None).ok().is_some_and(|d| has_inline_comments(&d.text)) {
+        StorageMode::Inline
+    } else if history_file_path(paths, doc).is_file() && {
+        let prior = load_history_file(paths, doc);
+        !prior.known.is_empty() || !prior.history.is_empty()
+    } {
         StorageMode::Inline
     } else {
         global_default
@@ -350,23 +378,55 @@ pub fn dismiss_history(paths: &Paths, doc: &Path, id: Option<&str>) -> Result<Ve
     Ok(hf.history)
 }
 
-/// 本窗口主动 save_doc 成功后同步原文批注已知基线（在 save_doc 返回前落盘，避免与紧随其后的外部 AI 写入竞态）
-pub fn sync_after_own_save(paths: &Paths, doc: &Path, text: &str) {
-    if !can_use_inline(doc) {
-        return;
+/// 将草稿的批注状态与审阅文件作为同一次保存处理；文档锁也用于后台审阅同步。
+pub fn save_with_history(paths: &Paths, req: &SaveReq) -> Result<docs::SaveRes, String> {
+    let doc = Path::new(&req.path);
+    if !can_use_inline(doc) || (!has_inline_comments(&req.text) && !history_file_path(paths, doc).is_file()) {
+        return docs::save_doc(req);
     }
-    let has_inline = has_inline_comments(text);
-    if !has_inline && !history_file_path(paths, doc).is_file() {
-        return;
+    let _lock = acquire_doc_lock(paths, doc)?;
+    let list = parse(&req.text).into_iter().map(|p| p.comment).collect::<Vec<_>>();
+    let mut rollback = None;
+    let _side_lock = comments::try_lock_if_review_exists(doc)?;
+    if let Some(rp) = crate::review::review_path(doc).filter(|p| p.is_file()) {
+        if resolve_storage(paths, doc, StorageMode::Sidecar).mode == StorageMode::Inline {
+            if let Some(old) = docs::read_merge_doc(&req.path, Some(&req.encoding))? {
+                if req.force || req.expect.as_deref() == Some(&old.hash) {
+                    let prior = parse(&old.text).into_iter().map(|p| p.comment).collect::<Vec<_>>();
+                    let before = comments::status_map(&prior);
+                    let removed = prior.into_iter().map(Value::Object).collect::<Vec<_>>();
+                    let changes = comments::changes_between(&before, &list, &removed);
+                    if !changes.is_empty() {
+                        let previous = fs::read(&rp).map_err(|e| e.to_string())?;
+                        if crate::review::mirror(doc, &changes)? {
+                            let written = fs::read(&rp).map_err(|e| e.to_string())?;
+                            rollback = Some((rp, previous, written));
+                        }
+                    }
+                }
+            }
+        }
     }
-    let list: Vec<Value> = if has_inline {
-        parse(text).into_iter().map(|p| Value::Object(p.comment)).collect()
-    } else {
-        Vec::new()
-    };
-    if let Ok(_lock) = acquire_doc_lock(paths, doc) {
-        sync_known_locked(paths, doc, &list, false);
+    let result = docs::save_doc(req);
+    if result.as_ref().is_ok_and(|r| r.status == "saved") {
+        let current = list.into_iter().map(Value::Object).collect::<Vec<_>>();
+        sync_known_locked(paths, doc, &current, false);
+    } else if let Some((rp, previous, written)) = rollback {
+        restore_bytes(&rp, Some(&previous), &docs::hash_bytes(&written))?;
     }
+    result
+}
+
+// 仅回滚本次操作写出的版本，保留随后到达的外部变更。
+fn restore_bytes(path: &Path, previous: Option<&[u8]>, written_hash: &str) -> Result<(), String> {
+    let restored = if let Some(bytes) = previous {
+        docs::write_version(path, bytes, Some(written_hash))?
+    } else if docs::hash_bytes(&fs::read(path).map_err(|e| e.to_string())?) == written_hash {
+        fs::remove_file(path).map_err(|e| e.to_string())?;
+        true
+    } else { false };
+    if !restored { return Err("回滚期间文件又有修改，已保留最新内容，请核对后重试".into()); }
+    Ok(())
 }
 
 /// 记录审阅文件在原文模式下同步过的处理说明正文（供下次修改同一说明时找到对应的消息）
@@ -1035,10 +1095,10 @@ pub fn has_inline_comments(text: &str) -> bool {
 pub struct ParsedBlock {
     pub byte_start: usize,
     pub byte_end: usize,
-    pub line_start: usize,
     pub line_end: usize,
     /// 所属顶层块的 1 基首行（`scope=document` 或文件末尾无后续块时为 None）
     pub attached_line: Option<u32>,
+    #[cfg(test)]
     pub had_id: bool,
     pub extra_attrs: Vec<(String, String)>,
     pub comment: Map<String, Value>,
@@ -1187,7 +1247,7 @@ pub fn parse(text: &str) -> Vec<ParsedBlock> {
     let blocks = scan_blocks(&lines);
     let mut out = Vec::new();
     let mut used_ids: HashSet<String> = HashSet::new();
-    let mut synth_seq = 0usize;
+
 
     // 计算每个 PostilComment 块后面紧跟的正文块
     for (bi, blk) in blocks.iter().enumerate() {
@@ -1195,13 +1255,19 @@ pub fn parse(text: &str) -> Vec<ParsedBlock> {
             continue;
         }
         let byte_start = lines[blk.start_line].start;
-        let byte_end = lines[blk.end_line - 1].end;
-        let raw = &text[byte_start..byte_end];
+        let line_end = lines[blk.end_line - 1].end;
+        let raw = &text[byte_start..line_end];
         let Some(open_pos) = raw.find("<!--") else { continue };
         let Some(close_pos) = raw[open_pos + 4..].find("-->") else { continue };
+        let close_end = open_pos + 4 + close_pos + 3;
+        let byte_end = if raw[close_end..].trim_end_matches(['\r', '\n']).is_empty() {
+            line_end
+        } else {
+            byte_start + close_end
+        };
         let inner = &raw[open_pos + 4..open_pos + 4 + close_pos];
 
-        let mut inner_lines: Vec<&str> = inner.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+        let mut inner_lines: Vec<&str> = split_lines_info(inner).iter().map(|l| l.text).collect();
         if inner_lines.is_empty() {
             continue;
         }
@@ -1220,6 +1286,7 @@ pub fn parse(text: &str) -> Vec<ParsedBlock> {
         let mut status: Option<String> = None;
         let mut scope: Option<String> = None;
         let mut extra_attrs: Vec<(String, String)> = Vec::new();
+        let mut metadata = None;
 
         for (k, v) in attrs {
             match k.to_ascii_lowercase().as_str() {
@@ -1252,6 +1319,9 @@ pub fn parse(text: &str) -> Vec<ParsedBlock> {
                     if matches!(low.as_str(), "range" | "block" | "document" | "element") {
                         scope = Some(low);
                     }
+                }
+                "meta-b64" => {
+                    metadata = STANDARD.decode(&v).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
                 }
                 _ => extra_attrs.push((k, v)),
             }
@@ -1425,6 +1495,7 @@ pub fn parse(text: &str) -> Vec<ParsedBlock> {
         let final_kind = kind.unwrap_or_else(|| if replace.is_some() { "suggestion".into() } else { "comment".into() });
         let final_status = status.unwrap_or_else(|| if res_by.is_some() || !res_note.is_empty() { "resolved".into() } else { "open".into() });
 
+        #[cfg(test)]
         let had_id = id.is_some();
         let final_id = match id {
             Some(mut x) => {
@@ -1439,16 +1510,16 @@ pub fn parse(text: &str) -> Vec<ParsedBlock> {
                 x
             }
             None => {
-                synth_seq += 1;
+                let mut instance = 1;
                 let seed = format!(
-                    "{synth_seq}\n{final_scope}\n{final_kind}\n{}\n{}",
+                    "1\n{final_scope}\n{final_kind}\n{}\n{}",
                     quote.as_deref().unwrap_or(""),
                     messages.first().map(|m| m.3.join("\n")).unwrap_or_default()
                 );
                 let mut cand = synthetic_id(&seed);
                 while used_ids.contains(&cand) {
-                    synth_seq += 1;
-                    cand = synthetic_id(&format!("{seed}\n{synth_seq}"));
+                    instance += 1;
+                    cand = synthetic_id(&format!("{seed}\n{instance}"));
                 }
                 cand
             }
@@ -1456,6 +1527,7 @@ pub fn parse(text: &str) -> Vec<ParsedBlock> {
         used_ids.insert(final_id.clone());
 
         // 若缺少消息但有正文：至少补一条空消息以符合数据模型
+        let authored_times: Vec<_> = messages.iter().map(|m| m.2.is_some()).collect();
         if messages.is_empty() {
             messages.push(("外部".into(), "human", None, vec![String::new()]));
         }
@@ -1478,7 +1550,7 @@ pub fn parse(text: &str) -> Vec<ParsedBlock> {
             if comments::parse_time(&at) >= comments::parse_time(&latest_at) {
                 latest_at = at.clone();
             }
-            let mid = format!("m_{}_{mi}", &final_id[..final_id.len().min(64)]);
+            let mid = format!("m_{}_{mi}", &final_id[..final_id.floor_char_boundary(final_id.len().min(64))]);
             thread_vals.push(json!({
                 "id": mid,
                 "author": { "name": name, "kind": a_kind },
@@ -1530,6 +1602,10 @@ pub fn parse(text: &str) -> Vec<ParsedBlock> {
                 an.insert("endLine".into(), json!(end_ln.unwrap_or(l).max(l)));
             }
             an.insert("heading".into(), heading.map(Value::String).unwrap_or(Value::Null));
+            if let Some(b) = attached {
+                an.insert("inlineBlock".into(), json!(block_key(&lines, b)));
+                an.insert("inlineFirstLine".into(), json!(lines[b.start_line].text.trim().chars().take(160).collect::<String>()));
+            }
             an.insert("blockHash".into(), Value::Null);
             an.insert("element".into(), element.unwrap_or(Value::Null));
             (ln, Value::Object(an))
@@ -1554,12 +1630,13 @@ pub fn parse(text: &str) -> Vec<ParsedBlock> {
         c.insert("createdAt".into(), json!(created_at));
         c.insert("updatedAt".into(), json!(latest_at));
 
+        if let Some(meta) = &metadata { restore_metadata(&mut c, meta, &authored_times); }
         out.push(ParsedBlock {
             byte_start,
             byte_end,
-            line_start: blk.start_line,
             line_end: blk.end_line,
             attached_line,
+            #[cfg(test)]
             had_id,
             extra_attrs,
             comment: comments::normalize(c),
@@ -1591,6 +1668,103 @@ fn push_multiline(out: &mut Vec<String>, prefix: &str, value: &str) {
     for l in lines {
         out.push(format!("  {l}"));
     }
+}
+
+fn extras(value: &Value, visible: &[&str]) -> Map<String, Value> {
+    value.as_object().into_iter().flatten().filter(|(key, _)| !visible.contains(&key.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+fn inline_metadata(c: &Map<String, Value>) -> Value {
+    let mut meta = extras(&Value::Object(c.clone()), &["id", "kind", "status", "priority", "scope", "anchor", "suggestion", "resolution", "thread"]);
+    if c.get("anchor").is_some_and(Value::is_object) {
+        let mut anchor = extras(&c["anchor"], &["quote", "element", "line", "endLine", "heading", "inlineBlock", "inlineFirstLine"]);
+        let elem = extras(&c["anchor"]["element"], &["type", "text", "row", "col", "id"]);
+        if !elem.is_empty() { anchor.insert("element".into(), Value::Object(elem)); }
+        meta.insert("anchor".into(), Value::Object(anchor));
+    }
+    if c.get("suggestion").is_some_and(Value::is_object) {
+        meta.insert("suggestion".into(), Value::Object(extras(&c["suggestion"], &["replace"])));
+    }
+    if c.get("resolution").is_some_and(Value::is_object) {
+        meta.insert("resolution".into(), Value::Object(extras(&c["resolution"], &["note"])));
+    }
+    if let Some(thread) = c.get("thread").and_then(Value::as_array) {
+        let messages = thread.iter().map(|m| {
+            json!({
+                "fields": extras(m, &["body"]),
+                "bodyHash": fnv64(m["body"].as_str().unwrap_or("").as_bytes()).to_string(),
+            })
+        }).collect();
+        meta.insert("thread".into(), Value::Array(messages));
+    }
+    Value::Object(meta)
+}
+
+fn merge_extras(target: &mut Value, fields: Map<String, Value>) {
+    if let Some(obj) = target.as_object_mut() { obj.extend(fields); }
+}
+
+fn restore_metadata(c: &mut Map<String, Value>, meta: &Value, authored_times: &[bool]) {
+    let mut top = extras(meta, &["id", "kind", "status", "priority", "scope", "anchor", "resolution", "suggestion", "thread"]);
+    // AI 可以直接追加回复或改解决时间，取可读线程与原始时间中较新者。
+    if let Some(at) = top.get("updatedAt").and_then(Value::as_str) {
+        if comments::parse_time(at) < comments::parse_time(c["updatedAt"].as_str().unwrap_or("")) {
+            top.remove("updatedAt");
+        }
+    }
+    c.extend(top);
+    if let Some(anchor) = c.get_mut("anchor").filter(|a| a.is_object()) {
+        merge_extras(anchor, extras(&meta["anchor"], &["quote", "element", "line", "endLine", "heading", "inlineBlock", "inlineFirstLine"]));
+        merge_extras(&mut anchor["element"], extras(&meta["anchor"]["element"], &["type", "text", "row", "col", "id"]));
+    }
+    if let Some(s) = c.get_mut("suggestion") { merge_extras(s, extras(&meta["suggestion"], &["replace"])); }
+    if let Some(r) = c.get_mut("resolution").filter(|r| r.is_object()) {
+        let old = &meta["resolution"];
+        merge_extras(r, extras(old, &["note", "at", "by"]));
+        if same_stamp(&r["at"], &old["at"]) && old["at"].is_string() { r["at"] = old["at"].clone(); }
+        if old["by"].is_object() && format_author_label(Some(&r["by"])) == format_author_label(Some(&old["by"])) { r["by"] = old["by"].clone(); }
+    }
+    if let (Some(thread), Some(saved)) = (c.get_mut("thread").and_then(Value::as_array_mut), meta["thread"].as_array()) {
+        if saved.is_empty() && authored_times.is_empty() {
+            thread.clear();
+            return;
+        }
+        let mut used = HashSet::new();
+        for (i, m) in thread.iter_mut().enumerate() {
+            let has_time = authored_times.get(i) == Some(&true);
+            let compatible = |record: &Value| {
+                let old = &record["fields"];
+                format_author_label(Some(&old["author"])) == format_author_label(Some(&m["author"]))
+                    && ((!has_time && old["at"].is_null()) || same_stamp(&old["at"], &m["at"]))
+            };
+            let hash = fnv64(m["body"].as_str().unwrap_or("").as_bytes()).to_string();
+            let mut same_body = saved.iter().enumerate().filter(|(j, record)| {
+                !used.contains(j) && record["bodyHash"] == hash
+                    && format_author_label(Some(&record["fields"]["author"])) == format_author_label(Some(&m["author"]))
+            });
+            let first = same_body.next();
+            let unique = first.filter(|_| same_body.next().is_none());
+            let matched = unique.or_else(|| saved.iter().enumerate().find(|(j, record)| {
+                !used.contains(j) && compatible(record) && record["bodyHash"] == hash
+            })).or_else(|| saved.get(i).filter(|record| !used.contains(&i) && compatible(record)).map(|record| (i, record)));
+            if let Some((j, record)) = matched {
+                used.insert(j);
+                let old = &record["fields"];
+                let time_unchanged = same_stamp(&old["at"], &m["at"]);
+                merge_extras(m, extras(old, &["body", "at"]));
+                if !has_time && old.get("at").is_none() {
+                    if let Some(obj) = m.as_object_mut() { obj.remove("at"); }
+                } else if time_unchanged && old["at"].is_string() {
+                    m["at"] = old["at"].clone();
+                }
+            }
+        }
+    }
+}
+
+fn same_stamp(a: &Value, b: &Value) -> bool {
+    a.as_str().map(format_short_time) == b.as_str().map(format_short_time)
 }
 
 /// 把一条批注序列化为 `<!-- @postil ... -->` 注释块（不含末尾换行，行间用 `eol` 拼接）
@@ -1625,6 +1799,9 @@ pub fn format_comment(c: &Map<String, Value>, extra_attrs: &[(String, String)], 
         head.push_str(&format!(" {k}={}", quote_attr_val(v)));
     }
 
+    // 旧版本将未知首行属性原样保留，不会把可选元数据当成讨论消息。
+    head.push_str(" meta-b64=");
+    head.push_str(&STANDARD.encode(inline_metadata(c).to_string()));
     let mut lines = vec![head];
 
     if scope == "element" {
@@ -1747,6 +1924,27 @@ struct EditPatch {
     order: usize,
 }
 
+fn tail_group<'a>(text: &str, blocks: &'a [ParsedBlock]) -> &'a [ParsedBlock] {
+    let mut end = text.len();
+    let mut first = blocks.len();
+    while first > 0 {
+        let b = &blocks[first - 1];
+        if b.byte_end != end || b.attached_line.is_some() { break; }
+        end = b.byte_start;
+        first -= 1;
+    }
+    &blocks[first..]
+}
+
+fn tail_pad(text: &str, group: &[ParsedBlock]) -> String {
+    let Some(first) = group.first() else { return String::new() };
+    let tag = first.extra_attrs.iter().find(|(k, _)| k == "eof-pad").map(|(_, v)| v.as_str()).unwrap_or("");
+    let pad = match tag {
+        "r" => "\r", "n" => "\n", "rn" => "\r\n", "rr" => "\r\r", "nn" => "\n\n", "rnrn" => "\r\n\r\n", _ => "",
+    };
+    if text[..first.byte_start].ends_with(pad) { pad.into() } else { String::new() }
+}
+
 /// 在内存中的 Markdown 文本上执行一组 `Op`，返回更新后的全文与解析出的最新批注列表。
 /// 未被本次 `ops` 触及的批注块与正文行保持原样不变。
 pub fn apply_ops_to_text(text: &str, ops: &[Op]) -> Result<AppliedText, String> {
@@ -1781,32 +1979,21 @@ pub fn apply_ops_to_text(text: &str, ops: &[Op]) -> Result<AppliedText, String> 
     let mut patches: Vec<EditPatch> = Vec::new();
     let mut moved_or_new: Vec<(usize, Vec<(String, String)>)> = Vec::new();
 
+    let tail = tail_group(text, &parsed);
+    let old_pad = tail_pad(text, tail);
+    let tail_kept = tail.iter().any(|p| after_by_id.contains_key(p.comment["id"].as_str().unwrap_or("")));
     // 1. 已有批注：删除、原位更新或搬移
     for (pi, pb) in parsed.iter().enumerate() {
         let id = pb.comment.get("id").and_then(Value::as_str).unwrap_or("");
         match after_by_id.get(id).copied() {
             None => {
-                // 被删除：移除该注释块；如果是文件末尾的 document 批注且前面多了一个专门隔开的空行，顺便清理
                 let (mut s, e) = (pb.byte_start, pb.byte_end);
-                if pb.comment.get("scope").and_then(Value::as_str) == Some("document") && pb.line_start > 0 {
-                    let prev_l = lines[pb.line_start - 1];
-                    let has_doc_after = parsed.iter().skip(pi + 1).any(|x| {
-                        let xid = x.comment.get("id").and_then(Value::as_str).unwrap_or("");
-                        after_by_id.contains_key(xid) && x.comment.get("scope").and_then(Value::as_str) == Some("document")
-                    });
-                    let has_doc_before = parsed[..pi].iter().any(|x| {
-                        let xid = x.comment.get("id").and_then(Value::as_str).unwrap_or("");
-                        after_by_id.contains_key(xid) && x.comment.get("scope").and_then(Value::as_str) == Some("document")
-                    });
-                    if prev_l.text.trim().is_empty() && !has_doc_after && !has_doc_before && pb.line_end == lines.len() {
-                        s = prev_l.start;
-                    }
-                }
+                if !tail_kept && tail.first().is_some_and(|first| first.byte_start == s) { s -= old_pad.len(); }
                 patches.push(EditPatch { start: s, end: e, insert: String::new(), order: pi });
             }
             Some(ai) => {
                 let updated = &list[ai];
-                if updated == &orig_comments[pi] && pb.had_id {
+                if updated == &orig_comments[pi] {
                     // 未变化且原本就有 id：一字不动
                     continue;
                 }
@@ -1842,19 +2029,19 @@ pub fn apply_ops_to_text(text: &str, ops: &[Op]) -> Result<AppliedText, String> 
     }
 
     // 3. 把新增/搬移的批注插入到目标块首行（或文件末尾）
-    let mut eof_docs: Vec<String> = Vec::new();
+    let mut eof_docs = Vec::new();
     for (seq, (ai, extra)) in moved_or_new.into_iter().enumerate() {
         let c = &list[ai];
         let scope = c.get("scope").and_then(Value::as_str).unwrap_or("range");
         if scope == "document" {
-            eof_docs.push(format_comment(c, &extra, eol));
+            eof_docs.push((c, extra));
             continue;
         }
         let target_line = c.get("anchor").and_then(|a| a.get("line")).and_then(Value::as_u64).map(|x| x as u32);
         let ins_line = target_line.map(|l| find_insertion_line(text, l)).unwrap_or(lines.len());
         if ins_line >= lines.len() {
             // 失去定位或目标越界：放到文末，不丢批注
-            eof_docs.push(format_comment(c, &extra, eol));
+            eof_docs.push((c, extra));
         } else {
             let pos = lines[ins_line].start;
             let mut block = format_comment(c, &extra, eol);
@@ -1878,8 +2065,12 @@ pub fn apply_ops_to_text(text: &str, ops: &[Op]) -> Result<AppliedText, String> 
                 ins.push_str(eol);
             }
         }
-        for b in eof_docs {
-            ins.push_str(&b);
+        let pad = if tail_kept { &old_pad } else { &ins };
+        let tag = pad.replace('\r', "r").replace('\n', "n");
+        for (c, mut extra) in eof_docs {
+            extra.retain(|(k, _)| k != "eof-pad");
+            if !tag.is_empty() { extra.push(("eof-pad".into(), tag.clone())); }
+            ins.push_str(&format_comment(c, &extra, eol));
             ins.push_str(eol);
         }
         patches.push(EditPatch { start: text.len(), end: text.len(), insert: ins, order: 200_000 });
@@ -1913,6 +2104,10 @@ pub fn apply_ops_to_text(text: &str, ops: &[Op]) -> Result<AppliedText, String> 
     }
 
     let reparsed: Vec<Value> = parse(&out).into_iter().map(|p| Value::Object(p.comment)).collect();
+    let written_ids: HashSet<&str> = reparsed.iter().filter_map(|c| c["id"].as_str()).collect();
+    if written_ids.len() != list.len() || list.iter().any(|c| !written_ids.contains(c["id"].as_str().unwrap_or(""))) {
+        return Err("当前位置无法容纳原文批注，请检查未闭合的代码围栏或改用旁路存储".into());
+    }
     let changed = out != text;
     Ok(AppliedText { text: out, changed, comments: reparsed, missing, deleted, changes: ch })
 }
@@ -1923,24 +2118,16 @@ pub fn strip_all_comments(text: &str) -> (String, Vec<Value>) {
     if parsed.is_empty() {
         return (text.to_string(), Vec::new());
     }
-    let lines = split_lines_info(text);
-    let comments: Vec<Value> = parsed.iter().map(|p| Value::Object(p.comment.clone())).collect();
-    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(parsed.len());
-    for (pi, pb) in parsed.iter().enumerate() {
-        let (mut s, e) = (pb.byte_start, pb.byte_end);
-        // 文件末尾连续全文意见前面那个空行也清理掉
-        if pi == 0 || parsed[..pi].iter().all(|x| x.line_end < pb.line_start) {
-            let all_tail_comments = parsed[pi..].iter().all(|x| x.attached_line.is_none());
-            if all_tail_comments && pb.line_start > 0 && lines[pb.line_start - 1].text.trim().is_empty() && parsed.last().is_some_and(|l| l.line_end == lines.len()) {
-                s = lines[pb.line_start - 1].start;
-            }
-        }
-        ranges.push((s, e));
-    }
+    let tail = tail_group(text, &parsed);
+    let pad = tail_pad(text, tail);
+    let mut ranges = parsed.iter().map(|p| {
+        let n = if tail.first().is_some_and(|b| b.byte_start == p.byte_start) { pad.len() } else { 0 };
+        (p.byte_start - n, p.byte_end)
+    }).collect::<Vec<_>>();
     ranges.sort_by_key(|r| r.0);
     let mut out = String::with_capacity(text.len());
     let mut cur = 0;
-    for (a, b) in ranges {
+    for &(a, b) in &ranges {
         if a > cur {
             out.push_str(&text[cur..a]);
         }
@@ -1951,6 +2138,30 @@ pub fn strip_all_comments(text: &str) -> (String, Vec<Value>) {
     if cur < text.len() {
         out.push_str(&text[cur..]);
     }
+    // 原文锚点行号包含刚移除的注释；旁路锚点使用清理后正文的行号。
+    let lines = split_lines_info(text);
+    let mut removed_lines = 0;
+    let offsets: Vec<_> = ranges.iter().map(|&(start, end)| {
+        let bytes = &text.as_bytes()[start..end];
+        removed_lines += bytes.iter().enumerate().filter(|&(i, b)| *b == b'\n' || (*b == b'\r' && bytes.get(i + 1) != Some(&b'\n'))).count();
+        (end, removed_lines)
+    }).collect();
+    let comments = parsed.into_iter().map(|p| {
+        let mut comment = Value::Object(p.comment);
+        if let Some(anchor) = comment["anchor"].as_object_mut() {
+            anchor.remove("inlineBlock");
+            anchor.remove("inlineFirstLine");
+            for key in ["line", "endLine"] {
+                if let Some(line) = anchor.get(key).and_then(Value::as_u64) {
+                    if let Some(info) = lines.get(line.saturating_sub(1) as usize) {
+                        let n = offsets.partition_point(|(end, _)| *end <= info.start);
+                        if n > 0 { anchor.insert(key.into(), json!(line.saturating_sub(offsets[n - 1].1 as u64))); }
+                    }
+                }
+            }
+        }
+        comment
+    }).collect();
     (out, comments)
 }
 
@@ -1971,9 +2182,13 @@ pub fn load_from_disk(paths: &Paths, doc: &Path, global_default: StorageMode, de
 /// 锁内（已持有 `acquire_doc_lock`）：读取文档的原文批注并同步本地历史
 pub(crate) fn load_from_disk_locked(paths: &Paths, doc: &Path, global_default: StorageMode, detect_removed: bool) -> Result<Snapshot, String> {
     let resolved = resolve_storage(paths, doc, global_default);
-    let d = docs::read_doc(&doc.to_string_lossy(), None)?;
+    let d = read_inline_doc(paths, doc, None)?;
     let list: Vec<Value> = parse(&d.text).into_iter().map(|p| Value::Object(p.comment)).collect();
-    let (history, newly_removed) = sync_known_locked(paths, doc, &list, detect_removed);
+    let (history, newly_removed) = if detect_removed {
+        sync_known_locked(paths, doc, &list, true)
+    } else {
+        (load_history(paths, doc), Vec::new())
+    };
     let hash = if list.is_empty() && history.is_empty() { NO_FILE.into() } else { format!("inline-{}", d.hash) };
     Ok(Snapshot {
         comments: list,
@@ -1990,34 +2205,86 @@ pub(crate) fn load_from_disk_locked(paths: &Paths, doc: &Path, global_default: S
     })
 }
 
+fn block_key(lines: &[LineInfo<'_>], block: &BlockSpan) -> String {
+    let body = lines[block.start_line..block.end_line].iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
+    format!("{:016x}", fnv64(body.as_bytes()))
+}
+
+// 历史恢复或磁盘指纹失效时，仅在唯一匹配的正文块前插入。
+pub(crate) fn relocate_anchor(text: &str, comment: &mut Value) -> Result<(), String> {
+    if comment["scope"] == "document" { return Ok(()); }
+    let anchor = comment["anchor"].as_object_mut().ok_or("批注已失去定位，请重新选择正文")?;
+    let key = anchor.get("inlineBlock").and_then(Value::as_str);
+    let quote = anchor.get("quote").and_then(Value::as_str).unwrap_or("");
+    let lines = split_lines_info(text);
+    let blocks = scan_blocks(&lines);
+    let exact: Vec<_> = blocks.iter().filter(|b| b.is_content() && key.is_some_and(|k| block_key(&lines, b) == k)).collect();
+    let first = anchor.get("inlineFirstLine").and_then(Value::as_str);
+    let exact = if exact.is_empty() {
+        blocks.iter().filter(|b| {
+            if !b.is_content() { return false; }
+            let line = lines[b.start_line].text.trim();
+            first.is_some_and(|s| !s.is_empty() && line.starts_with(s))
+                || (!quote.is_empty() && (line == quote || (b.kind == BlockKind::Heading && line.trim_start_matches('#').trim() == quote)))
+        }).collect()
+    } else { exact };
+    let matches = if exact.is_empty() && !quote.is_empty() {
+        blocks.iter().filter(|b| b.is_content() && text[lines[b.start_line].start..lines[b.end_line - 1].end].contains(quote)).collect()
+    } else { exact };
+    // 引用中间的数值等被修改时，用两端文字和原有前后文寻找唯一块。
+    let chars: Vec<_> = quote.chars().collect();
+    let matches = if matches.is_empty() && chars.len() >= 6 {
+        let n = (chars.len() / 3).clamp(2, 12);
+        let start: String = chars[..n].iter().collect();
+        let end: String = chars[chars.len()-n..].iter().collect();
+        blocks.iter().filter(|b| {
+            if !b.is_content() { return false; }
+            let body = &text[lines[b.start_line].start..lines[b.end_line - 1].end];
+            body.match_indices(&start).any(|(i, _)| body[i + start.len()..].find(&end).is_some_and(|j| j <= quote.len() + 24))
+        }).collect()
+    } else { matches };
+    let target = match matches.as_slice() {
+        [b] => *b,
+        [] => return Err("正文已变化，找不到原批注位置，请重新选取或恢复原文后重试".into()),
+        _ => return Err("正文中有多个可能的位置，请重新选取批注位置".into()),
+    };
+    anchor.insert("line".into(), json!(target.start_line + 1));
+    anchor.insert("endLine".into(), json!(target.end_line));
+    Ok(())
+}
+
 /// 在磁盘文档上执行一组原文批注操作（加本地锁、按最新磁盘内容修改、保留编码/BOM/换行原子写出）
-pub fn apply_to_disk(paths: &Paths, doc: &Path, ops: &[Op], expect_hash: Option<&str>) -> Result<InlineApplyResult, String> {
+pub fn apply_to_disk(paths: &Paths, doc: &Path, ops: &[Op], expect_hash: Option<&str>, encoding: Option<&str>) -> Result<InlineApplyResult, String> {
     if !can_use_inline(doc) {
         return Err("只有可编辑的 Markdown 文件支持原文模式（HTML 注释）".into());
     }
     let _lock = acquire_doc_lock(paths, doc)?;
-    apply_to_disk_locked(paths, doc, ops, expect_hash)
+    if !get_file_pref(paths, doc).is_some_and(|p| p.confirmed) {
+        return Err("请先确认写入 Markdown 原文".into());
+    }
+    apply_to_disk_locked(paths, doc, ops, expect_hash, encoding)
 }
 
-pub(crate) fn apply_to_disk_locked(paths: &Paths, doc: &Path, ops: &[Op], expect_hash: Option<&str>) -> Result<InlineApplyResult, String> {
+pub(crate) fn apply_to_disk_locked(paths: &Paths, doc: &Path, ops: &[Op], expect_hash: Option<&str>, encoding: Option<&str>) -> Result<InlineApplyResult, String> {
     let doc_str = doc.to_string_lossy().to_string();
     // 最多 3 轮：若写入瞬间磁盘被 AI 改写，读最新版重做，绝不覆盖 AI 改动
     for attempt in 0..3 {
-        let d = docs::read_doc(&doc_str, None)?;
+        let d = read_inline_doc(paths, doc, encoding)?;
         if d.readonly {
             return Err("这个文件是只读的，不能写入原文批注".into());
         }
         if d.lossy {
             return Err("文件存在无法解码的字节，为免损坏原文，暂不以原文模式写入批注（请先选对编码或改用旁路存储）".into());
         }
-        if attempt == 0 {
-            if let Some(exp) = expect_hash {
-                if d.hash != exp {
-                    // 磁盘已变，但我们仍可在最新版上安全应用批注操作（与旁路锁内合并语义一致）
+        let mut latest_ops = ops.to_vec();
+        if expect_hash.is_some_and(|h| h != d.hash) || attempt > 0 {
+            for op in &mut latest_ops {
+                if let Op::Upsert { comment } = op {
+                    relocate_anchor(&d.text, comment)?;
                 }
             }
         }
-        let applied = apply_ops_to_text(&d.text, ops)?;
+        let applied = apply_ops_to_text(&d.text, &latest_ops)?;
         // 重新打开要先写回审阅文件：写不进去时整次失败、文档不动
         let reopen_first = !applied.changes.reopened.is_empty();
         if reopen_first {
@@ -2086,6 +2353,21 @@ pub struct SwitchResult {
     pub migrated: usize,
 }
 
+fn save_migration_doc(old: &DocData, text: String) -> Result<DocData, String> {
+    let res = docs::save_doc(&SaveReq {
+        path: old.path.clone(), text: text.clone(), encoding: old.encoding.clone(), bom: old.bom,
+        expect: Some(old.hash.clone()), force: false, create_only: false,
+    })?;
+    if res.status != "saved" { return Err("迁移期间文档被外部修改或删除，请重试".into()); }
+    let mut doc = old.clone();
+    doc.eol = docs::detect_eol(&text).into();
+    doc.text = text;
+    doc.hash = res.hash;
+    doc.size = res.size;
+    doc.mtime = res.mtime;
+    Ok(doc)
+}
+
 /// 切换单个文件的批注存储模式并自动迁移已有批注（PRD F4.3）：
 /// - `Sidecar -> Inline`：先同步审阅文件，把旁路批注按当前定位插入原文 HTML 注释，写出文档后再删旁路文件（如 `.postil/` 为空一并清理）；
 /// - `Inline -> Sidecar`：先把原文中的 HTML 注释合并写入旁路文件，成功后再从原文移除这些注释。
@@ -2094,13 +2376,13 @@ pub fn switch_storage(
     doc: &Path,
     target: StorageMode,
     locs: &HashMap<String, crate::review::Loc>,
+    encoding: Option<&str>,
 ) -> Result<SwitchResult, String> {
     if target == StorageMode::Inline && !can_use_inline(doc) {
         return Err("只有可编辑的 Markdown 文件支持原文模式（HTML 注释）".into());
     }
     let _doc_lock = acquire_doc_lock(paths, doc)?;
-    let doc_str = doc.to_string_lossy().to_string();
-    let d = docs::read_doc(&doc_str, None)?;
+    let d = read_inline_doc(paths, doc, encoding)?;
     if d.readonly {
         return Err("这个文件是只读的，无法切换批注存储模式".into());
     }
@@ -2112,9 +2394,9 @@ pub fn switch_storage(
         StorageMode::Inline => {
             // 若存在旁路文件：先加旁路锁，同步审阅文件并读取全部旁路批注
             let sidecar_exists = comments::sidecar_path(doc).is_some_and(|p| p.is_file());
+            let side_lock = if sidecar_exists { Some(comments::lock(doc)?) } else { None };
             let sidecar_comments = if sidecar_exists {
-                let _slock = comments::lock(doc)?;
-                let _ = crate::review::sync_locked_sidecar(doc);
+                crate::review::sync_locked_sidecar(doc)?;
                 let snap = comments::load_sidecar(doc)?;
                 if snap.readonly {
                     return Err("旁路批注文件是更新版本的 Postil 写的，不能迁移".into());
@@ -2149,24 +2431,38 @@ pub fn switch_storage(
             let mut updated_doc = None;
             let final_comments: Vec<Value>;
             let final_hash: String;
+            let sp = comments::sidecar_path(doc).ok_or("缺少旁路文件路径")?;
+            let old_side = if sidecar_exists { Some(fs::read(&sp).map_err(|e| e.to_string())?) } else { None };
+            let original = fs::read(doc).map_err(|e| e.to_string())?;
+            if docs::hash_bytes(&original) != d.hash { return Err("迁移期间文档已被修改，请重试".into()); }
             if !ops.is_empty() {
-                let applied = apply_to_disk_locked(paths, doc, &ops, Some(&d.hash))?;
-                final_comments = applied.snapshot.comments;
-                final_hash = applied.snapshot.hash;
-                updated_doc = applied.doc;
+                let r = apply_ops_to_text(&d.text, &ops)?;
+                final_comments = r.comments;
+                if r.changed { updated_doc = Some(save_migration_doc(&d, r.text)?); }
             } else {
                 final_comments = parse(&d.text).into_iter().map(|p| Value::Object(p.comment)).collect();
-                final_hash = if final_comments.is_empty() { NO_FILE.into() } else { format!("inline-{}", d.hash) };
             }
-
-            // 原文已安全落盘，再更新偏好并删除旁路文件
-            set_file_pref(paths, doc, Some(StorageMode::Inline), Some(true))?;
-            if sidecar_exists {
-                if let Some(sp) = comments::sidecar_path(doc) {
-                    let _ = fs::remove_file(&sp);
+            let hash = updated_doc.as_ref().map_or(&d.hash, |nd| &nd.hash);
+            final_hash = if final_comments.is_empty() { NO_FILE.into() } else { format!("inline-{hash}") };
+            // 保持同一把旁路锁直到源文件移除、偏好提交。无法交接时恢复之前的文件。
+            let mut removed = false;
+            let finish = (|| {
+                if sidecar_exists {
+                    fs::remove_file(&sp).map_err(|e| format!("无法移除旁路文件：{e}"))?;
+                    removed = true;
                 }
-                cleanup_empty_postil_dir(doc);
+                set_file_pref(paths, doc, Some(StorageMode::Inline), Some(true))?;
+                Ok::<(), String>(())
+            })();
+            if let Err(error) = finish {
+                if removed {
+                    crate::util::create_atomic(&sp, old_side.as_deref().unwrap()).map_err(|e| e.to_string())?;
+                }
+                if let Some(nd) = &updated_doc { restore_bytes(doc, Some(&original), &nd.hash)?; }
+                return Err(error);
             }
+            drop(side_lock);
+            if sidecar_exists { cleanup_empty_postil_dir(doc); }
             let (history, _) = sync_known_locked(paths, doc, &final_comments, false);
             Ok(SwitchResult {
                 snapshot: Snapshot {
@@ -2190,40 +2486,27 @@ pub fn switch_storage(
             let (stripped, inline_comments) = strip_all_comments(&d.text);
             let migrated = inline_comments.len();
 
-            // 先把原文批注写入旁路文件；写入失败则不动原文
-            let sidecar_snap = if !inline_comments.is_empty() {
-                let ops: Vec<Op> = inline_comments.into_iter().map(|comment| Op::Upsert { comment }).collect();
-                comments::apply_sidecar(doc, &ops)?
-            } else {
-                comments::load_sidecar(doc)?
-            };
-
+            let sp = comments::sidecar_path(doc).ok_or("缺少旁路文件路径")?;
+            let _side_lock = if migrated > 0 { Some(comments::lock(doc)?) } else { None };
+            let old_side = if sp.is_file() { Some(fs::read(&sp).map_err(|e| e.to_string())?) } else { None };
+            let sidecar_snap = if migrated > 0 {
+                let ops = inline_comments.into_iter().map(|comment| Op::Upsert { comment }).collect::<Vec<_>>();
+                comments::write_sidecar_locked(doc, &ops, false)?
+            } else { comments::load_sidecar(doc)? };
+            let original = d.text.clone();
             let mut updated_doc = None;
-            if stripped != d.text {
-                let res = docs::save_doc(&SaveReq {
-                    path: doc_str.clone(),
-                    text: stripped.clone(),
-                    encoding: d.encoding.clone(),
-                    bom: d.bom,
-                    expect: Some(d.hash.clone()),
-                    force: false,
-                    create_only: false,
-                })?;
-                if res.status != "saved" {
-                    return Err("迁移期间文档被外部修改或删除，请重试".into());
+            let finish = (|| {
+                if stripped != d.text { updated_doc = Some(save_migration_doc(&d, stripped)?); }
+                set_file_pref(paths, doc, Some(StorageMode::Sidecar), Some(false))?;
+                Ok::<(), String>(())
+            })();
+            if let Err(error) = finish {
+                if let Some(nd) = &updated_doc { save_migration_doc(nd, original)?; }
+                if migrated > 0 {
+                    restore_bytes(&sp, old_side.as_deref(), &sidecar_snap.hash)?;
                 }
-                let mut nd = d;
-                nd.text = stripped;
-                nd.hash = res.hash;
-                nd.mtime = res.mtime;
-                nd.size = res.size;
-                nd.encoding = res.encoding;
-                nd.bom = res.bom;
-                nd.eol = docs::detect_eol(&nd.text).into();
-                updated_doc = Some(nd);
+                return Err(error);
             }
-
-            set_file_pref(paths, doc, Some(StorageMode::Sidecar), Some(false))?;
             let (history, _) = sync_known_locked(paths, doc, &[], false);
             Ok(SwitchResult {
                 snapshot: Snapshot {
@@ -2266,6 +2549,7 @@ pub fn restore_history_entry(
     doc: &Path,
     id: &str,
     global_default: StorageMode,
+    encoding: Option<&str>,
 ) -> Result<InlineApplyResult, String> {
     let entry = load_history(paths, doc).into_iter().find(|h| h.id == id).ok_or("找不到这条历史批注记录")?;
     let resolved = resolve_storage(paths, doc, global_default);
@@ -2274,9 +2558,12 @@ pub fn restore_history_entry(
     if let Some(o) = comment.as_object_mut() {
         o.insert("updatedAt".into(), json!(now_iso()));
     }
+    if resolved.mode == StorageMode::Inline {
+        relocate_anchor(&read_inline_doc(paths, doc, encoding)?.text, &mut comment)?;
+    }
     let ops = [Op::Upsert { comment }];
     if resolved.mode == StorageMode::Inline {
-        apply_to_disk(paths, doc, &ops, None)
+        apply_to_disk(paths, doc, &ops, None, encoding)
     } else {
         let snap = comments::apply_sidecar(doc, &ops)?;
         let history = dismiss_history(paths, doc, Some(id))?;
@@ -2478,7 +2765,7 @@ quote: 正文
         assert!(comments::sidecar_path(&doc).unwrap().is_file());
 
         // 2. 切换为原文模式：自动迁移，保留 GBK 与 CRLF，并移除旁路文件和空 .postil
-        let sw = switch_storage(&paths, &doc, StorageMode::Inline, &HashMap::new()).unwrap();
+        let sw = switch_storage(&paths, &doc, StorageMode::Inline, &HashMap::new(), None).unwrap();
         assert_eq!(sw.migrated, 2);
         assert_eq!(sw.snapshot.comments.len(), 2);
         assert!(!comments::sidecar_path(&doc).unwrap().exists());
@@ -2501,12 +2788,12 @@ quote: 正文
         assert_eq!(snap.history.len(), 1);
 
         // 4. 从历史恢复 c_1
-        let restored = restore_history_entry(&paths, &doc, "c_1", StorageMode::Sidecar).unwrap();
+        let restored = restore_history_entry(&paths, &doc, "c_1", StorageMode::Sidecar, None).unwrap();
         assert_eq!(restored.snapshot.comments.len(), 2);
         assert!(restored.snapshot.history.is_empty());
 
         // 5. 切回旁路模式：迁移回 .postil 并清干净原文
-        let back = switch_storage(&paths, &doc, StorageMode::Sidecar, &HashMap::new()).unwrap();
+        let back = switch_storage(&paths, &doc, StorageMode::Sidecar, &HashMap::new(), None).unwrap();
         assert_eq!(back.migrated, 2);
         assert!(comments::sidecar_path(&doc).unwrap().is_file());
         let final_dec = docs::decode(&fs::read(&doc).unwrap(), None);

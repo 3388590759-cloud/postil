@@ -133,7 +133,12 @@ pub async fn read_doc<R: Runtime>(app: AppHandle<R>, path: String, encoding: Opt
         // 渲染页只能读取已打开文档所在目录里的资源（§6.3）
         let _ = app.asset_protocol_scope().allow_directory(dir, true);
     }
-    tauri::async_runtime::spawn_blocking(move || crate::docs::read_doc(&path, encoding.as_deref()))
+    let paths = core(&app).paths.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let data = crate::docs::read_doc(&path, encoding.as_deref())?;
+        crate::inline::remember_encoding(&paths, Path::new(&path), encoding.as_deref())?;
+        Ok(data)
+    })
         .await
         .map_err(|e| e.to_string())?
 }
@@ -303,9 +308,15 @@ pub async fn save_doc<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, r
         let c = core(&writer);
         let config = crate::util::path_key(&req.path) == crate::util::path_key(&path_string(&c.paths.settings_file()));
         let _guard = config.then(|| c.settings_io.lock().unwrap_or_else(|e| e.into_inner()));
-        let mut res = crate::docs::save_doc(&req)?;
+        let mut res = if config { crate::docs::save_doc(&req)? } else { crate::inline::save_with_history(&c.paths, &req)? };
         if res.status == "saved" && !config {
-            crate::inline::sync_after_own_save(&c.paths, Path::new(&req.path), &req.text);
+            let doc = Path::new(&req.path);
+            if crate::inline::get_file_pref(&c.paths, doc).is_some_and(|p| p.encoding.is_some()) {
+                if let Err(e) = crate::inline::remember_encoding(&c.paths, doc, Some(&res.encoding)) {
+                    res.notice_error = true;
+                    res.notice = Some(format!("正文已保存，记录批注编码失败：{e}"));
+                }
+            }
         }
         if config && res.status == "saved" {
             match reload_settings_locked(&writer) {
@@ -759,6 +770,7 @@ pub async fn comments_apply<R: Runtime>(
     ops: Vec<crate::comments::Op>,
     expect_hash: Option<String>,
     confirm_inline: Option<bool>,
+    encoding: Option<String>,
 ) -> Result<CommentsApplyRes, String> {
     let c = core(&app);
     let paths = c.paths.clone();
@@ -769,7 +781,7 @@ pub async fn comments_apply<R: Runtime>(
         if confirm_inline == Some(true) {
             crate::inline::set_file_pref(&paths, doc, None, Some(true))?;
         }
-        crate::comments::apply_with(&paths, doc, global_mode, &ops, expect_hash.as_deref())
+        crate::comments::apply_with(&paths, doc, global_mode, &ops, expect_hash.as_deref(), encoding.as_deref())
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -792,11 +804,12 @@ pub async fn comments_switch_storage<R: Runtime>(
     path: String,
     mode: crate::inline::StorageMode,
     locs: Option<HashMap<String, crate::review::Loc>>,
+    encoding: Option<String>,
 ) -> Result<crate::inline::SwitchResult, String> {
     let paths = core(&app).paths.clone();
     let p = path.clone();
     let locs = locs.unwrap_or_default();
-    let res = tauri::async_runtime::spawn_blocking(move || crate::inline::switch_storage(&paths, Path::new(&p), mode, &locs))
+    let res = tauri::async_runtime::spawn_blocking(move || crate::inline::switch_storage(&paths, Path::new(&p), mode, &locs, encoding.as_deref()))
         .await
         .map_err(|e| e.to_string())??;
     app.state::<Arc<Watch>>().resync();
@@ -826,7 +839,14 @@ pub async fn comments_set_file_storage<R: Runtime>(
 
 /// 原文模式草稿计算（文档在编辑器中有未保存修改时，把批注操作作用在内存草稿文本上，不碰磁盘）
 #[tauri::command]
-pub fn comments_inline_draft(text: String, ops: Vec<crate::comments::Op>) -> Result<InlineDraftRes, String> {
+pub fn comments_inline_draft(text: String, mut ops: Vec<crate::comments::Op>, restore_anchor: Option<bool>) -> Result<InlineDraftRes, String> {
+    if restore_anchor == Some(true) {
+        for op in &mut ops {
+            if let crate::comments::Op::Upsert { comment } = op {
+                crate::inline::relocate_anchor(&text, comment)?;
+            }
+        }
+    }
     let r = crate::inline::apply_ops_to_text(&text, &ops)?;
     Ok(InlineDraftRes { text: r.text, changed: r.changed, comments: r.comments, missing: r.missing, deleted: r.deleted })
 }
@@ -844,12 +864,13 @@ pub async fn comments_history_restore<R: Runtime>(
     window: WebviewWindow<R>,
     path: String,
     id: String,
+    encoding: Option<String>,
 ) -> Result<CommentsApplyRes, String> {
     let c = core(&app);
     let paths = c.paths.clone();
     let global_mode = crate::settings::comment_storage(&c.settings.lock().unwrap_or_else(|e| e.into_inner()));
     let p = path.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || crate::inline::restore_history_entry(&paths, Path::new(&p), &id, global_mode))
+    let res = tauri::async_runtime::spawn_blocking(move || crate::inline::restore_history_entry(&paths, Path::new(&p), &id, global_mode, encoding.as_deref()))
         .await
         .map_err(|e| e.to_string())??;
     if let Some(d) = &res.doc {

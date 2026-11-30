@@ -310,6 +310,27 @@ export class SourceEditor {
     return text;
   }
 
+  /** 将磁盘批注变更映射到当前草稿；CodeMirror 同时映射已有撤销操作。 */
+  acceptInlineSave(raw) {
+    const next = this.view.state.toText(raw.replace(/\r\n?/g, '\n'));
+    if (this.base.eq(next)) return true;
+    const disk = CM.ChangeSet.of(diffRange(this.base.toString(), next.toString()), this.base.length);
+    const local = this.changes || CM.ChangeSet.of(diffRange(this.base.toString(), this.text()), this.base.length);
+    // 同一段同时被双方替换时，保留完整本地草稿，让原有外部修改/合并流程处理。
+    let overlaps = false;
+    disk.iterChangedRanges((a, b) => local.iterChangedRanges((x, y) => {
+      if (x < b && y > a || a === b && x < a && a < y) overlaps = true;
+    }));
+    if (overlaps) return false;
+    const after = local.map(disk, true);
+    this.view.dispatch({ changes: disk.map(local), annotations: CM.Transaction.addToHistory.of(false) });
+    this.base = next;
+    this.rawBase = null;
+    this.changes = after;
+    this.dirtyVer = -1;
+    return true;
+  }
+
   /** 整篇换成 text（只替换实际不同的中间一段，前后没变的部分和那里的换行符保持不动）。history：能否撤销 */
   replaceText(text, { history = true } = {}) {
     const next = String(text).replace(/\r\n?/g, '\n');

@@ -54,6 +54,10 @@ quote: 预计停机 30 分钟
 | `element:` | 图表或表格元素锚点 | `element: table-cell row=3 col=2`、`element: mermaid-node id=B`、`element: mermaid-edge id=L_A_B_0` |
 | `resolved:` | 已解决时的处理人与可选说明（也可由 AI 只改 `status=resolved`） | `resolved: [Claude Code 2026-11-20 10:36] 已补充演练数据` |
 
+从 V0.6.3 起，Postil 可以写入可选首行属性 `meta-b64`，以 UTF-8 JSON 的 Base64 表示保存消息 ID、精确时间、编辑信息、范围前后文与旁路扩展字段。修改意见或回复时直接编辑可读字段。解析器以可读正文、引用、替换文本和状态为准，将元数据与对应消息匹配。没有该属性的旧文档沿用原解析规则。V0.6.2 将新属性作为未知头字段保留。
+
+连续文末批注可带 `eof-pad` 属性，用 `r` 和 `n` 分别记录 Postil 为这组批注添加的 CR 与 LF。移除整组时仅移除实际匹配的分隔符。早期文件无法区分用户原有空行和软件添加的空行，移除批注时保留原有分隔。
+
 ### 3.3 讨论线程
 
 - 每条消息以 `[作者 时间] 正文` 开头，时间为本地时间 `YYYY-MM-DD HH:MM`（也宽松接受 `YYYY-MM-DD HH:MM:SS`、RFC 3339 或省略时间的 `[作者] 正文`）。

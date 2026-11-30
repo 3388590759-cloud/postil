@@ -271,7 +271,7 @@ export class Composer {
     this.hideTools();
     this.blockBtn.hidden = true;
     window.getSelection()?.removeAllRanges();
-    this.cur = { view: v, target, kind, priority: null, at };
+    this.cur = { view: v, target, kind, priority: null, at, baseHash: v.baseHash };
     drafts.view = v;
     drafts.range = target.range || null;
     drafts.el = target.el || null;
@@ -396,7 +396,7 @@ export class Composer {
     this.submitting = true;
     let id = null;
     try {
-      id = await v.cmts.add({ scope: t.scope, kind: c.kind, priority: c.priority, body, anchor: t.anchor, replace });
+      id = await v.cmts.add({ scope: t.scope, kind: c.kind, priority: c.priority, body, anchor: t.anchor, replace, baseHash: c.baseHash });
     } finally {
       this.submitting = false;
     }

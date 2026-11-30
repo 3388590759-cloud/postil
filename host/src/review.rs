@@ -227,6 +227,11 @@ fn find_near(text: &str, needle: &str, near: Option<u32>) -> Option<(u32, u32)> 
 pub(crate) fn heading_at(text: &str, line: u32) -> Option<String> {
     let mut fence: Option<&str> = None;
     let mut last = None;
+    let normalized;
+    let text = if text.contains('\r') {
+        normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        normalized.as_str()
+    } else { text };
     for l in text.lines().take(line as usize) {
         let t = l.trim_start();
         if let Some(f) = fence {
@@ -1346,6 +1351,7 @@ pub fn sync_with(paths: &crate::paths::Paths, doc: &Path, global_default: crate:
     }
     let resolved = crate::inline::resolve_storage(paths, doc, global_default);
     if resolved.mode == crate::inline::StorageMode::Inline {
+        if !resolved.confirmed { return Ok(None); }
         match comments::load_with(paths, doc, global_default, false) {
             Ok(s) if !s.readonly => {
                 if plan_with(&p, &s.comments, "", Some((paths, doc))).0.is_empty() {
@@ -1413,14 +1419,15 @@ fn sync_parsed_inline(
         return Ok(None);
     }
     let snap = crate::inline::load_from_disk_locked(paths, doc, global_default, false)?;
-    if snap.readonly {
-        return Ok(None);
-    }
+    if snap.readonly { return Ok(None); }
     let (ops, resolved, replied, records) = plan_with(p, &snap.comments, &now_iso(), Some((paths, doc)));
     if ops.is_empty() {
         return Ok(None);
     }
-    let res = crate::inline::apply_to_disk_locked(paths, doc, &ops, None)?;
+    if !snap.inline_confirmed {
+        return Err("审阅文件仍有待同步的处理结果，请先确认允许原文批注写入，再更新审阅文件".into());
+    }
+    let res = crate::inline::apply_to_disk_locked(paths, doc, &ops, None, None)?;
     for (k, v) in records {
         crate::inline::set_review_note_body(paths, doc, &k, &v);
     }
@@ -2291,6 +2298,8 @@ mod tests {
             .replace("- [ ] **c_in1**", "- [x] **c_in1**")
             .replace("  请给出依据\n", "  请给出依据\n  处理说明：已补充演练实测 22 分钟。\n");
         fs::write(&rp, &edited).unwrap();
+        assert!(sync_with(&paths, &doc, crate::inline::StorageMode::Sidecar).unwrap().is_none());
+        crate::inline::set_file_pref(&paths, &doc, None, Some(true)).unwrap();
         let s = sync_with(&paths, &doc, crate::inline::StorageMode::Sidecar).unwrap().unwrap();
         assert_eq!((s.resolved, s.replied, s.updated_doc), (1, 1, true));
         let md_after = fs::read_to_string(&doc).unwrap();

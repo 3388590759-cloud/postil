@@ -510,17 +510,13 @@ export class DocView {
     const vis = this.visible();
     const anchor = vis && this.data && this.tab.mode !== 'source' && !this.gated ? captureAnchor(this, doc.text) : null;
     const srcAnchor = vis && this.editor && this.tab.mode !== 'read' ? captureSourceAnchor(this.editor) : null;
-    this.data = doc;
-    this.error = null;
-    this.baseHash = doc.hash;
-    this.baseText = doc.text;
-    this.eolOverride = null;
-    this.reloadSeq++;
-    this.clearExternalState();
     if (this.editor) {
       this.external = true;
       try {
-        this.editor.reset(doc.text, { preserveScroll: false, keepSelection: true });
+        if (!this.editor.acceptInlineSave(doc.text)) {
+          this.checkExternal({ reason: 'inline-save' });
+          return;
+        }
         if (srcAnchor) restoreSourceAnchor(this.editor, srcAnchor);
       } finally {
         this.external = false;
@@ -528,6 +524,13 @@ export class DocView {
       this.updateDirty();
       this.hooks.cursor && this.hooks.cursor(this);
     }
+    this.data = doc;
+    this.error = null;
+    this.baseHash = doc.hash;
+    this.baseText = doc.text;
+    this.eolOverride = null;
+    this.reloadSeq++;
+    this.clearExternalState();
     if (!this.gated && !(this.tab.mode === 'source' && doc.text.length > DEFER_HIDDEN_RENDER)) {
       this.update({ anchor });
     } else if (this.tab.mode === 'source' && doc.text.length > DEFER_HIDDEN_RENDER) {

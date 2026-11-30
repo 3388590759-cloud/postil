@@ -274,12 +274,18 @@ pub fn apply_with(
     global_default: crate::inline::StorageMode,
     ops: &[Op],
     expect_hash: Option<&str>,
+    encoding: Option<&str>,
 ) -> Result<crate::inline::InlineApplyResult, String> {
     let resolved = crate::inline::resolve_storage(paths, doc, global_default);
     if resolved.mode == crate::inline::StorageMode::Inline {
-        return crate::inline::apply_to_disk(paths, doc, ops, expect_hash);
+        return crate::inline::apply_to_disk(paths, doc, ops, expect_hash, encoding);
     }
-    let mut snap = apply_sidecar(doc, ops)?;
+    let side_lock = lock(doc)?;
+    if crate::inline::resolve_storage(paths, doc, global_default).mode == crate::inline::StorageMode::Inline {
+        drop(side_lock);
+        return crate::inline::apply_to_disk(paths, doc, ops, expect_hash, encoding);
+    }
+    let mut snap = apply_locked(doc, ops)?;
     snap.storage = crate::inline::StorageMode::Sidecar;
     snap.storage_explicit = resolved.explicit;
     snap.inline_confirmed = resolved.confirmed;
@@ -330,6 +336,11 @@ pub(crate) fn changes_between(before: &std::collections::HashMap<String, bool>, 
 
 /// 已经持有 `.postil/.lock` 时执行一组操作（`apply` 和审阅文件的同步共用）
 pub(crate) fn apply_locked(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
+    write_sidecar_locked(doc, ops, true)
+}
+
+// 存储迁移只搬运已有状态，审阅文件保留原样。
+pub(crate) fn write_sidecar_locked(doc: &Path, ops: &[Op], mirror: bool) -> Result<Snapshot, String> {
     let path = sidecar_path(doc).ok_or("无效的文件路径")?;
     let can_inline = crate::inline::can_use_inline(doc);
     let disk = read_disk(&path)?;
@@ -349,7 +360,7 @@ pub(crate) fn apply_locked(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
     let list: Vec<Map<String, Value>> = list.into_iter().map(normalize).collect();
     let ch = changes_between(&before, &list, &deleted);
     // 重新打开要先写回审阅文件：写不进去时那一条仍是 [x]，下次同步会把它再标为已解决。这时整次失败、批注不动
-    let reopen_first = !ch.reopened.is_empty();
+    let reopen_first = mirror && !ch.reopened.is_empty();
     if reopen_first {
         crate::review::mirror(doc, &ch).map_err(|e| format!("{e}。审阅文件里这条还勾着，为免下次同步又被标为已解决，这次没有重新打开"))?;
     }
@@ -361,7 +372,7 @@ pub(crate) fn apply_locked(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
                 Err(e) => return Err(format!("删除批注文件失败：{}", io_msg(&e))),
             }
         }
-        if !reopen_first {
+        if mirror && !reopen_first {
             follow_review(doc, &ch);
         }
         return Ok(Snapshot {
@@ -392,7 +403,7 @@ pub(crate) fn apply_locked(doc: &Path, ops: &[Op]) -> Result<Snapshot, String> {
     if old.as_deref() != Some(bytes.as_slice()) {
         write_atomic(&path, &bytes).map_err(|e| format!("写批注文件失败：{}", io_msg(&e)))?;
     }
-    if !reopen_first {
+    if mirror && !reopen_first {
         follow_review(doc, &ch);
     }
     Ok(Snapshot {

@@ -375,7 +375,16 @@ export function locate(idx, c, opts = {}) {
     const tb = idx.blocks().find((b) => b.el === attached);
     if (tb) {
       const seg = idx.text.slice(tb.a, tb.b);
-      const hit = seg.indexOf(q);
+      let hit = -1, bestScore = -1;
+      for (let at = seg.indexOf(q); at >= 0; at = seg.indexOf(q, at + 1)) {
+        const start = tb.a + at, end = start + q.length;
+        const prefix = an.prefix || '', suffix = an.suffix || '';
+        let p = 0, s = 0;
+        while (p < prefix.length && idx.text[start - p - 1] === prefix[prefix.length - p - 1]) p++;
+        while (s < suffix.length && idx.text[end + s] === suffix[s]) s++;
+        if (p + s > bestScore) { bestScore = p + s; hit = at; }
+        if (p === prefix.length && s === suffix.length) break;
+      }
       if (hit >= 0) return { a: tb.a + hit, b: tb.a + hit + q.length, exact: true, how: 'exact' };
       const fb = fuzzyFind(seg, q, 0);
       if (fb) return { a: tb.a + fb.a, b: tb.a + fb.b, exact: false, how: 'fuzzy', sim: fb.sim };

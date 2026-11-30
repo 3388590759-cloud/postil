@@ -10,7 +10,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocData {
     pub path: String,
