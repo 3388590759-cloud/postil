@@ -1,7 +1,7 @@
 {
   "name": "postil-web",
   "private": true,
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "Postil 前端第三方库版本锁定；运行时不需要 npm，由 tools/fetch-vendor.mjs 打包进 web/ui/vendor",
   "license": "GPL-3.0-only",
   "type": "module",
