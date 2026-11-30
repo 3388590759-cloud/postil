@@ -723,7 +723,7 @@ def t_thread(app: Postil):
     page.focus(card)
     page.keyboard.press("Delete")
     wait_for(lambda: get() is None, what="Delete 删除")
-    assert "已删除批注" in page.evaluate("() => document.getElementById('toast').textContent")
+    wait_for(lambda: page.locator("#toast.show").filter(has_text="已删除批注").is_visible(), what="删除回执显示撤销提示")
     blur(page)
     page.keyboard.press("Control+z")
     wait_for(lambda: get() is not None and len(get()["thread"]) == 2, what="Ctrl+Z 恢复删除")

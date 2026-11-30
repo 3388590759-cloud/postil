@@ -831,6 +831,7 @@ function runCommand(name) {
     case 'autoReload': return toggleAutoReload();
     case 'sidebar': return sidebar.toggle();
     case 'fileTree': return sidebar.showPanel('files');
+    case 'recentFiles': return sidebar.showPanel('recent');
     case 'closeWorkspace': return setWorkspace(null);
     case 'wordWrap': return setSettings({ editor: { wordWrap: !settings.editor.wordWrap } }).catch((e) => toast(String(e), { error: true }));
     case 'newComment': return newComment();
@@ -888,6 +889,7 @@ function mainMenu() {
     { label: '转到行…', kbd: 'Ctrl+G', disabled: !doc, action: () => runCommand('gotoLine') },
     { label: sidebar.shown() ? '收起侧栏' : '显示侧栏', kbd: 'Ctrl+B', action: () => runCommand('sidebar') },
     { label: '文件夹树', action: () => runCommand('fileTree') },
+    { label: '最近文件', action: () => runCommand('recentFiles') },
     { label: '外观…', note: `${themeLabel()} · ${schemeLabel()}`, action: () => runCommand('appearance') },
     { sep: true },
     { title: '批注' },
@@ -1191,6 +1193,7 @@ $('#cmt-btn').addEventListener('click', () => runCommand('rail'));
 // 回到窗口时重新核对当前文档及批注、文件夹树（网盘同步、网络盘或系统监视漏掉的变化）
 window.addEventListener('focus', () => {
   if (sidebar.ftree.active) sidebar.ftree.refresh();
+  sidebar.recent.refresh();
   const v = activeView();
   if (!v) return;
   if (v.data) v.cmts.load();
@@ -1229,6 +1232,7 @@ async function boot() {
     on('postil://settings', refreshSettings),
     on('postil://doc-saved', async (p) => { await ready; docSaved(p); }),
     on('postil://new-files', async (paths) => { await ready; newFiles(paths); }),
+    on('postil://recent-changed', async () => { await ready; sidebar.recent.refresh(); }),
     on('postil://removed-files', async (paths) => { await ready; removeNotices(paths); }),
     on('postil://docs-changed', async (p) => { await ready; docsChanged(p); }),
     on('postil://watch-status', async (p) => { await ready; applyWatchModes(p && p.modes); }),

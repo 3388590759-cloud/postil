@@ -311,9 +311,6 @@ fn monitor(
                         .keys()
                         .filter(|p| {
                             !prev.contains_key(*p)
-                                && Path::new(p)
-                                    .extension()
-                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
                                 && (!changed_rules.iter().any(|dir| Path::new(p).starts_with(dir))
                                     || created.iter().any(|entry| Path::new(p).starts_with(entry))
                                     || std::fs::metadata(p).and_then(|m| m.created()).is_ok_and(|t| t >= last_scan))

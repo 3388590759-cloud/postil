@@ -1,11 +1,10 @@
-// 左侧栏（F9-01）：顶部用图标切换三个面板——目录（F2-03：跟随当前标签显示文档大纲，滚动时高亮当前章节，
-// 可以按章节折叠）、文件（F9-02：工作区或当前文档所在文件夹的文件夹树，见 filetree.js）和批注
-// （F4-05：当前文档的批注列表，见 commentlist.js），侧栏本身可以收起。最近文件面板在 0.6 加入。
+// 左侧栏（F9-01）：文档目录、文件夹树、当前文档的批注和最近文件。
 // 开关、宽度和当前面板按窗口记住（F9-04，存在会话里）；新窗口沿用最近一次的设置。
 // 窗口很窄时侧栏浮在正文上面，点目录项、树里的文件或点别处就收起，不挤占正文。
 import { el, textWalker } from './util.js';
 import { CommentList } from './commentlist.js';
 import { FileTree } from './filetree.js';
+import { RecentFiles } from './recent.js';
 import { ui } from './comments.js';
 
 const KEY = 'postil.sidebar';
@@ -24,6 +23,7 @@ const ICON = {
   close: '<svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg>',
   locate: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="6.5"/><circle cx="12" cy="12" r="1.6"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3"/></svg>',
   toc: '<svg viewBox="0 0 24 24"><path d="M9.5 6.5H20M9.5 12H20M9.5 17.5H20M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01"/></svg>',
+  recent: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3.5 2"/></svg>',
   files: '<svg viewBox="0 0 24 24"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4.3l2 2.2H19a1.5 1.5 0 0 1 1.5 1.5v7.8A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z"/></svg>',
   comments: '<svg viewBox="0 0 24 24"><path d="M5 5h14a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 16h-8l-4.5 3.5V16H5a1.5 1.5 0 0 1-1.5-1.5v-8A1.5 1.5 0 0 1 5 5z"/></svg>',
 };
@@ -39,9 +39,9 @@ function headingText(h) {
   return parts.join('').replace(/\s+/g, ' ').trim();
 }
 
-const PANELS = ['toc', 'files', 'comments'];
 /** [面板, 标签上的字, 提示] */
-const TABS = [['toc', '目录', '目录：文档大纲'], ['files', '文件', '文件：文件夹树'], ['comments', '批注', '批注：批注列表']];
+const TABS = [['toc', '目录', '目录：文档大纲'], ['files', '文件', '文件：文件夹树'], ['comments', '批注', '批注：批注列表'], ['recent', '最近', '最近文件']];
+const PANELS = TABS.map(([panel]) => panel);
 /** 头部按钮：[动作, 提示, 只在哪个面板显示] */
 const ACTS = [['expand', '全部展开', 'toc'], ['collapse', '全部折叠', 'toc'], ['locate', '定位当前文件', 'files'], ['ft-collapse', '全部折叠', 'files'], ['close', '收起侧栏 (Ctrl+B)', '']];
 
@@ -94,6 +94,11 @@ export class Sidebar {
     this.clist = new CommentList(this.cbox, { getView: getView || (() => this.view), compose: compose || (() => {}) });
     this.fbox = el('div', 'ft-panel', { role: 'tabpanel', 'aria-label': '文件' });
     const fo = files || {};
+    this.rbox = el('div', 'recent-panel', { role: 'tabpanel', 'aria-label': '最近文件' });
+    this.recent = new RecentFiles(this.rbox, (path) => {
+      fo.openFile?.(path);
+      if (this.floating) this.closeFloat();
+    });
     this.ftree = new FileTree(this.fbox, {
       getWorkspace: fo.getWorkspace || (() => null),
       getActive: fo.getActive || (() => null),
@@ -108,7 +113,7 @@ export class Sidebar {
     });
     const grip = el('div', 'side-resizer', { title: '拖动调整宽度' });
     grip.addEventListener('pointerdown', (e) => this.resize(e));
-    this.el.append(head, this.toc, this.fbox, this.cbox, grip);
+    this.el.append(head, this.toc, this.fbox, this.cbox, this.rbox, grip);
     this.applyPanel();
 
     this.view = null;
@@ -140,12 +145,13 @@ export class Sidebar {
     this.el.hidden = !this.shown();
     this.el.parentElement?.classList.toggle('side-float', this.floating);
     document.documentElement.style.setProperty('--side-w', this.width + 'px');
-    this.syncFiles();
+    this.syncFilePanels();
   }
 
   /** 文件夹树只在侧栏显示着时列出和监视 */
-  syncFiles() {
+  syncFilePanels() {
     if (this.ftree) this.ftree.setActive(this.shown(), this.shown() && this.panel === 'files');
+    this.recent.setActive(this.shown() && this.panel === 'recent');
   }
 
   /** 本窗口的侧栏状态，随会话保存（F9-04） */
@@ -163,12 +169,13 @@ export class Sidebar {
     this.toc.hidden = this.panel !== 'toc';
     this.fbox.hidden = this.panel !== 'files';
     this.cbox.hidden = this.panel !== 'comments';
+    this.rbox.hidden = this.panel !== 'recent';
     for (const [p, b] of Object.entries(this.tabBtns)) {
       b.classList.toggle('on', p === this.panel);
       b.setAttribute('aria-selected', p === this.panel ? 'true' : 'false');
     }
     for (const b of this.el.querySelectorAll('.side-head [data-for]')) b.hidden = !!b.dataset.for && b.dataset.for !== this.panel;
-    this.syncFiles();
+    this.syncFilePanels();
   }
 
   /** 切换面板；user：用户点的（记住） */
@@ -331,7 +338,7 @@ export class Sidebar {
   refresh() {
     if (!this.shown()) return;
     if (this.panel === 'comments') { this.clist.render(); return; }
-    if (this.panel === 'files') return;
+    if (this.panel !== 'toc') return;
     const v = this.view;
     const seq = v ? v.renderSeq : -1;
     if (seq !== this.seq || !v) {

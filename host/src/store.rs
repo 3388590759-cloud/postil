@@ -66,6 +66,8 @@ pub struct State {
     pub focus: Vec<String>,
     pub closed: Vec<Closed>,
     pub files: HashMap<String, FileState>,
+    pub modified: HashMap<String, TimedPath>,
+    pub recent_dirty: bool,
     pub next_id: u32,
     pub quitting: bool,
     /// 启动时读到的会话，由 wm::startup 取走
@@ -158,6 +160,7 @@ impl State {
                 }
             }
             if let Some(s) = t.seen {
+                self.recent_dirty |= s > e.at;
                 e.at = e.at.max(s);
             }
         }
@@ -196,7 +199,24 @@ impl State {
         let mut v: Vec<FileState> = self.files.values().cloned().collect();
         v.sort_by(|a, b| b.at.cmp(&a.at));
         v.truncate(FILE_STATE_MAX);
-        FileStateFile { version: 1, files: v }
+        let mut modified: Vec<_> = self.modified.values().cloned().collect();
+        modified.sort_unstable_by(|a, b| b.at.cmp(&a.at).then_with(|| a.path.cmp(&b.path)));
+        modified.truncate(FILE_STATE_MAX);
+        FileStateFile { version: 1, files: v, modified }
+    }
+
+    pub fn note_modified(&mut self, path: &str, at: u64) {
+        let key = path_key(path);
+        if self.modified.get(&key).is_some_and(|f| f.at >= at) { return; }
+        self.modified.insert(key, TimedPath { path: path.into(), at });
+        self.recent_dirty = true;
+        if self.modified.len() > FILE_STATE_MAX + 50 {
+            let mut oldest: Vec<_> = self.modified.iter().map(|(k, f)| (f.at, k.clone())).collect();
+            oldest.sort_unstable();
+            for (_, key) in oldest.into_iter().take(self.modified.len() - FILE_STATE_MAX) {
+                self.modified.remove(&key);
+            }
+        }
     }
 }
 
@@ -262,6 +282,11 @@ impl Core {
             st.closed = s.closed.clone();
         }
         if let Some(f) = read_json::<FileStateFile>(&paths.file_state_file()) {
+            for entry in f.modified {
+                let path = relocated(&entry.path).unwrap_or(entry.path);
+                if !path.is_empty() { st.note_modified(&path, entry.at); }
+            }
+            st.recent_dirty = false;
             for mut fs in f.files {
                 if fs.path.is_empty() {
                     continue;
@@ -296,7 +321,7 @@ impl Core {
     }
 
     /// 启动后台写盘线程
-    pub fn start_saver(self: &Arc<Core>) {
+    pub fn start_saver(self: &Arc<Core>, recent_changed: impl Fn() + Send + 'static) {
         let (tx, rx) = channel::<()>();
         *self.saver.lock().unwrap() = Some(tx);
         let me = Arc::clone(self);
@@ -305,6 +330,7 @@ impl Core {
             .spawn(move || {
                 while rx.recv().is_ok() {
                     coalesce(&rx, SAVE_IDLE, SAVE_MAX);
+                    if std::mem::take(&mut me.lock().recent_dirty) { recent_changed(); }
                     me.save_now();
                 }
             })
@@ -318,6 +344,7 @@ impl Core {
     }
 
     pub fn save_now(&self) {
+        let _g = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (session, files) = {
             let st = self.lock();
             let mut session = st.session();
@@ -326,7 +353,6 @@ impl Core {
             }
             (session, st.file_state_file())
         };
-        let _g = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(j) = serde_json::to_vec_pretty(&session) {
             if let Err(e) = write_atomic(&self.paths.session_file(), &j) {
                 crate::log_err!("保存会话失败：{e}");
@@ -399,6 +425,24 @@ mod tests {
         let last = format!("f{}.md", FILE_STATE_MAX + 59);
         assert!(st.file_state(&last).is_some());
         assert_eq!(st.file_state(&last).unwrap().line, (FILE_STATE_MAX + 59) as f64);
+    }
+
+    #[test]
+    fn modification_history_is_bounded_separately_from_reading_state() {
+        let mut st = State::default();
+        let mut opened = tab("doc.md", 18.0);
+        opened.seen = Some(10);
+        st.remember_tabs(&[], &[opened]);
+        for i in 1..=FILE_STATE_MAX + 60 {
+            st.note_modified(&format!("ai-{i}.md"), i as u64);
+        }
+        st.note_modified("doc.md", 1000);
+        st.note_modified("doc.md", 900);
+        let saved = st.file_state_file();
+        assert_eq!(saved.modified.len(), FILE_STATE_MAX);
+        assert_eq!((&*saved.modified[0].path, saved.modified[0].at), ("doc.md", 1000));
+        assert_eq!(saved.files.len(), 1);
+        assert_eq!((saved.files[0].at, saved.files[0].line), (10, 18.0));
     }
 
     #[test]

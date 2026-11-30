@@ -149,8 +149,13 @@ pub async fn read_doc<R: Runtime>(app: AppHandle<R>, path: String, encoding: Opt
 
 pub(crate) fn record_follow(c: &crate::store::Core, doc: &crate::docs::DocData, previous: Option<&str>, opening: bool, own: bool) -> Option<crate::snapshots::Changes> {
     let limits = crate::snapshots::limits(&c.settings.lock().unwrap_or_else(|e| e.into_inner()));
-    crate::snapshots::observe(&c.paths.data_dir, &doc.path, &doc.hash, &doc.text, previous, opening, own, limits)
-        .map_err(|e| crate::log_err!("记录快照失败（{}）：{e}", doc.path)).ok()
+    let result = crate::snapshots::observe(&c.paths.data_dir, &doc.path, &doc.hash, &doc.text, previous, opening, own, limits)
+        .map_err(|e| crate::log_err!("记录快照失败（{}）：{e}", doc.path)).ok();
+    if own || result.as_ref().is_some_and(|r| r.disk_changed) {
+        c.lock().note_modified(&doc.path, crate::util::now_ms());
+        c.touch();
+    }
+    result
 }
 
 // 另一个窗口读过更新版本且当前标签的基准已超过保留上限时，仍按该标签实际显示的版本比较。
@@ -343,6 +348,8 @@ pub async fn save_doc<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, r
         let _guard = config.then(|| c.settings_io.lock().unwrap_or_else(|e| e.into_inner()));
         let mut res = if config { crate::docs::save_doc(&req)? } else { crate::inline::save_with_history(&c.paths, &req)? };
         if res.status == "saved" {
+            c.lock().note_modified(&req.path, crate::util::now_ms());
+            c.touch();
             let limits = crate::snapshots::limits(&c.settings.lock().unwrap_or_else(|e| e.into_inner()));
             if let Err(e) = crate::snapshots::observe(&c.paths.data_dir, &req.path, &res.hash, &req.text, None, false, true, limits) {
                 crate::log_err!("更新保存后的跟随基准失败：{e}");
@@ -552,31 +559,37 @@ pub struct Recent {
     at: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RecentGroup { Opened, Modified }
+
 #[tauri::command]
-pub async fn recent_files<R: Runtime>(app: AppHandle<R>, limit: Option<usize>) -> Vec<Recent> {
-    let mut v: Vec<FileState> = core(&app).lock().files.values().cloned().collect();
-    v.sort_by(|a, b| b.at.cmp(&a.at));
-    let limit = limit.unwrap_or(12);
-    let mut out = Vec::new();
-    for f in v {
-        if f.at == 0 {
-            continue;
+pub async fn recent_files<R: Runtime>(app: AppHandle<R>, limit: Option<usize>, group: Option<RecentGroup>) -> Result<Vec<Recent>, String> {
+    // 不传 group 的原有调用仍能查询包括新发现文件在内的最近记录。
+    let mut entries = {
+        let c = core(&app);
+        let st = c.lock();
+        let mut entries = Vec::new();
+        if !matches!(group, Some(RecentGroup::Modified)) {
+            entries.extend(st.files.values().filter(|f| f.at > 0).map(|f| TimedPath { path: f.path.clone(), at: f.at }));
         }
-        let p = Path::new(&f.path);
-        if !p.is_file() {
-            continue;
-        }
-        out.push(Recent {
-            name: p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-            dir: p.parent().map(|d| d.display().to_string()).unwrap_or_default(),
-            path: f.path,
-            at: f.at,
-        });
-        if out.len() >= limit {
-            break;
-        }
-    }
-    out
+        if !matches!(group, Some(RecentGroup::Opened)) { entries.extend(st.modified.values().cloned()); }
+        entries
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        entries.sort_unstable_by(|a, b| b.at.cmp(&a.at).then_with(|| a.path.cmp(&b.path)));
+        let mut seen = std::collections::HashSet::new();
+        entries.into_iter().filter_map(|f| {
+            let p = Path::new(&f.path);
+            if !seen.insert(crate::util::path_key(&f.path)) || !p.is_file() { return None; }
+            Some(Recent {
+                name: p.file_name()?.to_string_lossy().into_owned(),
+                dir: p.parent()?.display().to_string(),
+                path: f.path,
+                at: f.at,
+            })
+        }).take(limit.unwrap_or(12)).collect()
+    }).await.map_err(|e| e.to_string())
 }
 
 /// 外部链接：只放行 http、https、mailto，用系统浏览器打开（§6.3）

@@ -185,7 +185,6 @@ fn run_mcp() -> i32 {
 
 fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest) {
     let core = store::Core::load(paths);
-    core.start_saver();
     let core_exit = Arc::clone(&core);
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -269,6 +268,8 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
         .on_window_event(wm::on_window_event)
         .setup(move |app| {
             let handle = app.handle().clone();
+            let recent_app = handle.clone();
+            core.start_saver(move || wm::broadcast(&recent_app, "postil://recent-changed", (), None));
             let h2 = handle.clone();
             app.manage(watch::Watch::start(move |ch| {
                 // 监视方式变了（轮询中目录恢复、系统监视的目录被换掉）：和 report_window 一样广播给所有窗口
@@ -310,26 +311,32 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             let observer = wm::core(&handle);
             app.manage(discovery::Discovery::new(observer.paths.data_dir.clone(), move |scope, files, removed| {
                 let discovery = notify_app.state::<discovery::Discovery>();
-                let gone: Vec<_> = removed.into_iter().filter(|p| {
-                    std::fs::metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) && discovery.forget(p)
-                }).collect();
-                if !gone.is_empty() { wm::broadcast(&notify_app, "postil://removed-files", gone, None); }
+                let gone: Vec<_> = removed.into_iter().filter(|p|
+                    std::fs::metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                ).collect();
+                let withdrawn: Vec<_> = gone.iter().filter(|p| discovery.forget(p)).collect();
+                if !withdrawn.is_empty() { wm::broadcast(&notify_app, "postil://removed-files", withdrawn, None); }
                 let c = wm::core(&notify_app);
                 let mut st = c.lock();
+                for path in gone {
+                    let key = util::path_key(&path);
+                    if st.modified.remove(&key).is_some() || st.files.contains_key(&key) {
+                        st.recent_dirty = true;
+                    }
+                }
                 let mut notices = std::collections::HashMap::<String,Vec<String>>::new();
                 for path in files {
+                    st.note_modified(&path, util::now_ms());
+                    // F9 记录所有受支持文件；F6 的新文件提示只针对 Markdown。
+                    if !std::path::Path::new(&path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) { continue; }
                     if st.find_open(&path).is_some() { continue; }
                     let labels = discovery.claim(scope, &path);
                     let Some(target) = st.focus.iter().find(|l| labels.contains(l)).or(labels.first()).cloned() else { continue };
-                    let k = util::path_key(&path);
-                    let f = st.files.entry(k).or_insert_with(|| model::FileState {
-                        path: path.clone(), mode: "read".into(), zoom: 1.0, line: 0.0, encoding: None, at: 0,
-                    });
-                    f.at = util::now_ms();
                     notices.entry(target).or_default().push(path);
                 }
+                let changed = st.recent_dirty;
                 drop(st);
-                if !notices.is_empty() { c.touch(); }
+                if changed { c.touch(); }
                 for (target, files) in notices { wm::emit_to(&notify_app, &target, "postil://new-files", files); }
             }, move |path| {
                 let _guard = snapshots::lock(path);

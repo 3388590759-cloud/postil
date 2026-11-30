@@ -1,4 +1,4 @@
-"""F9 侧栏四面板与工作区端到端测试（0.5 范围：目录 + 文件）：图标切换面板、文件夹树（当前文档所在文件夹 / 工作区、
+"""F9 侧栏四面板与工作区端到端测试：最近打开与最近被修改、图标切换面板、文件夹树（当前文档所在文件夹 / 工作区、
 按需展开、打开文件、新增与修改标记、右键菜单、键盘、设置与关闭工作区、范围切换、定位当前文件）、
 展开着的文件夹的监视（系统监视与网络盘轮询、侧栏收起后注销）、打开文件夹的窗口、窄侧栏与浮层、大文件夹、重启恢复。
 
@@ -172,15 +172,15 @@ def main_page(app):
 
 
 # ---------------------------------------------------------------------------
-@case("F9-01 侧栏顶部三个图标面板：目录 / 文件 / 批注；切到文件面板后按窗口记住（会话里 side.panel = files）")
+@case("F9-01 侧栏顶部四个图标面板，切到文件面板后按窗口记住")
 def t_panels(app: Postil, ws: Path):
     page = main_page(app)
     Postil.wait_loaded(page, "方案.md")
     page.evaluate("() => window.__postil.toggleSidebar(true)")
     tabs = page.evaluate("() => [...document.querySelectorAll('#sidebar .side-tab')].map(b => ({ p: b.dataset.panel, svg: !!b.querySelector('svg'), title: b.title, label: b.querySelector('.side-tab-label').textContent }))")
-    assert [t["p"] for t in tabs] == ["toc", "files", "comments"], tabs
+    assert [t["p"] for t in tabs] == ["toc", "files", "comments", "recent"], tabs
     assert all(t["svg"] and t["title"] for t in tabs), tabs
-    assert [t["label"] for t in tabs] == ["目录", "文件", "批注"], tabs
+    assert [t["label"] for t in tabs] == ["目录", "文件", "批注", "最近"], tabs
     assert side(page)["panel"] == "toc"
     page.click("#sidebar .side-tab[data-panel=files]")
     wait_for(lambda: side(page)["panel"] == "files" and ft(page)["active"], what="切到文件面板")
@@ -188,9 +188,85 @@ def t_panels(app: Postil, ws: Path):
     assert vis == {"expand": False, "collapse": False, "locate": True, "ft-collapse": True, "close": True}, vis
     # 当前面板的标签带字，其余只有图标
     shown = page.evaluate("() => [...document.querySelectorAll('#sidebar .side-tab')].map(b => getComputedStyle(b.querySelector('.side-tab-label')).display !== 'none')")
-    assert shown == [False, True, False], shown
+    assert shown == [False, True, False, False], shown
     wait_for(lambda: (win_state(app, page).get("side") or {}).get("panel") == "files", what="会话里记下文件面板")
-    return "目录 / 文件 / 批注"
+    return "目录 / 文件 / 批注 / 最近"
+
+
+def recent_paths(page, group):
+    return page.locator(f".recent-section[data-group={group}] button").evaluate_all(
+        "rows => rows.map(row => row.dataset.path)")
+
+
+@case("F9-03 最近文件实时分组：旧记录、后台 AI 新建、未打开的文件被改写、忽略规则、排序、键盘打开与删除")
+def t_recent_groups(app, ws):
+    root = WORK / "recent-project"
+    main = root / "正文.md"
+    old = root / "sub" / "数据.csv"
+    fresh = root / "AI 新稿.md"
+    legacy = WORK / "旧版记录.md"
+    for p in [main, old, legacy]:
+        write(p, "既有内容")
+    write(root / ".gitignore", "*.ignored.md\n")
+    app.disconnect()
+    isolated = Postil(app.exe, WORK / "recent-data")
+    try:
+        (isolated.data_dir / "file-state.json").write_text(json.dumps({
+            "version": 1, "files": [{"path": str(legacy), "at": 12345}]
+        }), encoding="utf-8")
+        isolated.launch(str(root), str(main))
+        page = main_page(isolated)
+        Postil.wait_loaded(page, main.name)
+        page.evaluate("()=>__postil.setSettings({follow:{newFile:'recent'}})")
+        page.click("#sidebar [data-panel=recent]")
+        wait_for(lambda: recent_paths(page, "opened") == [str(main), str(legacy)])
+        wait_for(lambda: any(json.loads(p.read_text(encoding="utf-8"))["path"] == str(old)
+                             for p in (isolated.data_dir / "snapshots").glob("*.json")))
+        assert recent_paths(page, "modified") == [], "首次建立监视基准不应算作修改"
+        write(root / "不可见.ignored.md", "忽略")
+        write(fresh, "新的文档")
+        wait_for(lambda: recent_paths(page, "modified") == [str(fresh)])
+        assert str(fresh) not in recent_paths(page, "opened")
+        write(old, "AI 修改了已有的数据文件")
+        wait_for(lambda: recent_paths(page, "modified") == [str(old), str(fresh)])
+        row = page.locator(".recent-section[data-group=modified] button").first
+        row.focus()
+        page.keyboard.press("Enter")
+        Postil.wait_loaded(page, old.name)
+        wait_for(lambda: recent_paths(page, "opened")[0] == str(old))
+        page.locator(".recent-section[data-group=modified] button").first.click()
+        assert len(Postil.snapshot(page)["tabs"]) == 2
+        fresh.unlink()
+        wait_for(lambda: recent_paths(page, "modified") == [str(old)])
+        # 更新另一窗口的打开记录；两个窗口分别保存不同面板与宽度。
+        old_label = page.evaluate("()=>__postil.label")
+        isolated.send("--new-window", str(legacy))
+        second = next(p for label, p in isolated.windows(2).items() if label != old_label)
+        Postil.wait_loaded(second, legacy.name)
+        second.click("#sidebar [data-panel=comments]")
+        wait_for(lambda: recent_paths(page, "opened")[0] == str(legacy))
+        grip = page.locator(".side-resizer").bounding_box()
+        page.mouse.move(grip["x"] + 2, grip["y"] + 20)
+        page.mouse.down()
+        page.mouse.move(grip["x"] + 72, grip["y"] + 20)
+        page.mouse.up()
+        width = side(page)["width"]
+        assert width != side(second)["width"]
+        def persisted():
+            windows = (isolated.read_json("session.json") or {}).get("windows", [])
+            return sorted((w["side"]["panel"], w["side"]["width"]) for w in windows) == [
+                ("comments", side(second)["width"]), ("recent", width)]
+        wait_for(persisted)
+        isolated.kill()
+        isolated.launch()
+        restored = list(isolated.windows(2).values())
+        recent = next(p for p in restored if side(p)["panel"] == "recent")
+        assert side(recent)["width"] == width and any(side(p)["panel"] == "comments" for p in restored)
+        wait_for(lambda: recent_paths(recent, "modified") == [str(old)])
+        assert str(legacy) in recent_paths(recent, "opened")
+    finally:
+        isolated.kill()
+        app.connect()
 
 
 @case("F9-02 没有工作区时显示当前文档所在文件夹：只列子文件夹和受支持的文件（跳过隐藏、node_modules、不支持的类型），自然顺序，当前文件高亮")
@@ -307,6 +383,8 @@ def t_own_save(app: Postil, ws: Path):
         time.sleep(1.2)
         r = row(page, "第2章.md")
         assert r and r["mark"] == "", r
+        assert page.evaluate("""async p => (await __TAURI__.core.invoke('recent_files',
+            {group:'modified',limit:50})).some(f=>f.path===p)""", str(doc)), "后台保存也记入最近被修改"
     finally:
         page.evaluate("() => window.__postil.setSettings({ editor: { autoSave: 'off' } })")
     # 关掉这个标签，不留未保存
@@ -852,7 +930,7 @@ def main():
     print(f"exe：{app.exe}\n数据目录：{data}")
     try:
         app.launch(str(ws / "docs" / "方案.md"))
-        for t in (t_panels, t_file_root, t_expand_open, t_set_workspace, t_marks, t_own_save, t_clear_marks, t_scope, t_context_menu,
+        for t in (t_panels, t_recent_groups, t_file_root, t_expand_open, t_set_workspace, t_marks, t_own_save, t_clear_marks, t_scope, t_context_menu,
                   t_keyboard, t_watch_scope, t_poll, t_close_workspace, t_open_folder, t_narrow, t_large, t_restart, t_monitor_regressions, t_mark_regressions, t_locate_regressions, t_workspace_regressions, t_no_errors):
             t(app, ws)
             if not app.alive():

@@ -77,7 +77,7 @@ pub struct SideState {
     pub rail: Option<bool>,
 }
 
-/// 左侧栏的面板（F9-01）：目录、文件夹树、批注列表；最近文件在 0.6 加入。
+/// 左侧栏的面板（F9-01）：目录、文件夹树、批注列表、最近文件。
 /// 不认识的取值（更新版本写的）读成 Other，按目录处理
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +86,7 @@ pub enum SidePanel {
     Toc,
     Files,
     Comments,
+    Recent,
     #[serde(other)]
     Other,
 }
@@ -202,6 +203,15 @@ pub struct FileStateFile {
     pub version: u32,
     #[serde(default)]
     pub files: Vec<FileState>,
+    /// 监视到或在 Postil 中保存的文档。独立限额，工作区批量改写不会挤掉阅读位置。
+    #[serde(default)]
+    pub modified: Vec<TimedPath>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimedPath {
+    pub path: String,
+    pub at: u64,
 }
 
 #[cfg(test)]
@@ -239,8 +249,10 @@ mod tests {
         .unwrap();
         s.sanitize();
         assert_eq!(s.windows[0].side, Some(SideState { open: true, width: SIDE_MAX_W, panel: SidePanel::Comments, rail: Some(false) }));
-        // 不认识的面板（更新版本写的）按目录处理；V0.3 写的会话没有 panel、rail
-        assert_eq!(s.windows[1].side, Some(SideState { open: false, width: 248, panel: SidePanel::Toc, rail: None }));
+        assert_eq!(s.windows[1].side, Some(SideState { open: false, width: 248, panel: SidePanel::Recent, rail: None }));
+        let mut unknown: SideState = serde_json::from_str(r#"{"panel":"future"}"#).unwrap();
+        unknown.sanitize();
+        assert_eq!(unknown.panel, SidePanel::Toc);
         assert_eq!(s.windows[2].side, None);
         // 文件夹树（F9-02）
         assert_eq!(s.windows[3].side.map(|x| x.panel), Some(SidePanel::Files));

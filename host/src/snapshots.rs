@@ -127,6 +127,9 @@ impl ReadProgress {
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Changes {
+    /// 实际正文指纹发生变化；首次建立监视基准不算一次修改。
+    #[serde(skip)]
+    pub disk_changed: bool,
     pub since: Option<u64>,
     pub edits: Vec<Edit>,
     pub needs_base: bool,
@@ -247,6 +250,7 @@ pub fn observe(
         }
     }
     let changed = h.hash != hash;
+    result.disk_changed = changed && !h.hash.is_empty();
     let text_changed = changed || ((opening || own) && h.text != text);
     if text_changed {
         if changed && (!own || h.external) && !h.hash.is_empty() {

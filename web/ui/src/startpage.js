@@ -17,7 +17,7 @@ export class StartPage {
     if (!ws) this.dir = null;
     else if (!this.dir || !this.dir.toLowerCase().startsWith(ws.toLowerCase())) this.dir = ws;
     const [recent, entries] = await Promise.all([
-      invoke('recent_files', { limit: 12 }).catch(() => []),
+      invoke('recent_files', { group: 'opened', limit: 12 }).catch(() => []),
       this.dir ? invoke('list_dir', { path: this.dir }).catch((e) => ({ error: String(e) })) : Promise.resolve(null),
     ]);
     if (seq !== this.seq) return;

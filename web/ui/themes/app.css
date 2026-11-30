@@ -990,6 +990,21 @@ html[data-scheme="dark"] .cmt-agent-ico.agent-gemini-cli { color: #a79af2; }
 .side-tab.has-dot .side-dot { display: block; }
 @container side (max-width: 236px) { .side-tab-label { display: none; } }
 @container side (max-width: 196px) { .side-head .icon-btn[data-for="toc"], .side-head .icon-btn[data-for="files"] { display: none; } }
+@container side (max-width: 280px) {
+  .side-tab .side-badge:not(:empty) { position: absolute; top: -4px; right: -2px; min-width: 13px; height: 13px; padding: 0 2px; font-size: 9px; line-height: 13px; }
+}
+
+.recent-panel { min-height: 0; overflow: auto; padding: 4px 7px 12px; }
+.recent-section + .recent-section { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 5px; }
+.recent-heading { margin: 9px 5px 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.recent-empty { margin: 6px 5px 12px; color: var(--muted); font-size: 12px; }
+.recent-file { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 2px 5px;
+  width: 100%; padding: 5px; border: 0; border-radius: 5px; background: transparent; color: var(--fg); font: inherit; cursor: pointer; text-align: left; }
+.recent-file:hover, .recent-file:focus-visible { background: var(--hover); }
+.recent-name, .recent-dir { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent-dir { grid-column: 1 / -1; direction: rtl; text-align: left; unicode-bidi: plaintext; }
+.recent-dir, .recent-time { font-size: 11px; color: var(--muted); }
+@container side (max-width: 236px) { .recent-time { display: none; } }
 
 /* 左侧栏：文件夹树（F9-02） */
 .ft-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; }

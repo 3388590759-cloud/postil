@@ -103,7 +103,7 @@ export class TabManager {
       zoom: Number(state.zoom) || 1,
       encoding: state.encoding || null,
       jump: state.jump ?? null,
-      seen: state.seen || 0,
+      seen: state.seen || (state.path ? Date.now() : 0),
       // 打开后要定位的锚点（跨文档链接 a.md#节），以及 MCP open_document 的标题 / 批注定位（仅在内存里，不上报）
       anchor: null,
       mcpHeading: state.mcpHeading || null,
