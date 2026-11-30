@@ -56,6 +56,8 @@ class Postil:
     def env(self) -> dict:
         e = dict(os.environ)
         e["POSTIL_DATA_DIR"] = str(self.data_dir)
+        # 隔离 AI 工具配置目录，不触碰本机真实 ~/.claude.json / ~/.codex/config.toml 等配置
+        e["POSTIL_AI_HOME"] = str(self.data_dir / "ai-home")
         # 测试窗口不抢前台，常被用户正在用的程序挡住；拖放落点只按 Postil 自己的窗口判断
         e["POSTIL_HIT_TEST"] = "rect"
         e["POSTIL_NO_ACTIVATE"] = "1"

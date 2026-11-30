@@ -105,12 +105,14 @@ def anchor_in_view(page, anchor_id: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-@case("命令行：--version / 预留子命令 / 未知选项")
+@case("命令行：--version / postil mcp 空输入退出 / 预留子命令 / 未知选项")
 def t_cli(app: Postil):
     env = app.env()
     r = subprocess.run([str(app.exe), "--version"], env=env, capture_output=True, creationflags=CREATE_NO_WINDOW, timeout=10)
     assert r.returncode == 0, r
-    r = subprocess.run([str(app.exe), "mcp"], env=env, capture_output=True, creationflags=CREATE_NO_WINDOW, timeout=10)
+    r = subprocess.run([str(app.exe), "mcp"], env=env, input=b"", capture_output=True, creationflags=CREATE_NO_WINDOW, timeout=10)
+    assert r.returncode == 0 and r.stdout == b"", (r.returncode, r.stdout, r.stderr)
+    r = subprocess.run([str(app.exe), "validate"], env=env, capture_output=True, creationflags=CREATE_NO_WINDOW, timeout=10)
     assert r.returncode == 2, r.returncode
     r = subprocess.run([str(app.exe), "--bogus"], env=env, capture_output=True, creationflags=CREATE_NO_WINDOW, timeout=10)
     assert r.returncode == 2, r.returncode

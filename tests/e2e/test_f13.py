@@ -161,8 +161,10 @@ def t_welcome_buttons_and_security(app: Postil):
     # 1. 点击文末「一键配置 AI 工具」
     page.click(".doc.active [data-welcome-act='setup-ai']")
     dlg = wait_for(lambda: page.evaluate("() => window.__postil.dialog()"), what="配置 AI 工具对话框")
+    wait_for(lambda: page.evaluate("() => document.querySelectorAll('.ai-tool-row').length === 5"), what="加载 5 个 AI 工具配置状态")
+    dlg = page.evaluate("() => window.__postil.dialog()")
     assert dlg["kind"] == "ai-setup" and "配置 AI 工具" in dlg["title"], dlg
-    assert "复制为提示词" in dlg["bodyText"] and "0.6" in dlg["bodyText"] and "MCP" in dlg["bodyText"], dlg["bodyText"]
+    assert "复制为提示词" in dlg["bodyText"] and "Claude Code" in dlg["bodyText"] and "MCP" in dlg["bodyText"], dlg["bodyText"]
     assert "copy" in dlg["buttons"], dlg["buttons"]
     # 点击「复制当前批注为提示词」直接生成并复制提示词
     page.evaluate("() => window.__postil.answer('copy')")
