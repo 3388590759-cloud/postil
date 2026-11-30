@@ -42,24 +42,38 @@ export class RecentFiles {
 
   render(lists) {
     const focused = this.box.contains(document.activeElement) ? document.activeElement : null;
-    const frag = document.createDocumentFragment();
-    let nextFocus;
+    this.box.querySelector('[role="status"]')?.remove();
     GROUPS.forEach(([group, title, empty], i) => {
-      const section = el('section', 'recent-section', { 'aria-label': title, 'data-group': group });
-      section.append(el('h2', 'recent-heading', { text: title }));
-      if (!lists[i].length) section.append(el('p', 'recent-empty', { text: empty }));
-      for (const { path, name, dir, at } of lists[i]) {
-        const date = new Date(at);
-        const row = el('button', 'recent-file', { type: 'button', 'data-path': path, title: path });
-        row.append(el('span', 'recent-name', { text: name }),
-          el('time', 'recent-time', { datetime: date.toISOString(), title: date.toLocaleString(), text: dateFormat.format(date) }),
-          el('span', 'recent-dir', { text: dir }));
-        section.append(row);
-        if (focused?.dataset.path === path && focused.closest('section')?.dataset.group === group) nextFocus = row;
+      let section = this.box.querySelector(`[data-group="${group}"]`);
+      if (!section) {
+        section = el('section', 'recent-section', { 'aria-label': title, 'data-group': group });
+        section.append(el('h2', 'recent-heading', { text: title }), el('p', 'recent-empty', { text: empty }));
+        this.box.append(section);
       }
-      frag.append(section);
+      const placeholder = section.querySelector('.recent-empty');
+      placeholder.hidden = !!lists[i].length;
+      const rows = new Map([...section.querySelectorAll('button')].map(row => [row.dataset.path, row]));
+      const keep = new Set(lists[i].map(item => item.path));
+      for (const [key, row] of rows) if (!keep.has(key)) row.remove();
+      let previous = placeholder;
+      for (const { path, name, dir, at } of lists[i]) {
+        let row = rows.get(path);
+        if (!row) {
+          row = el('button', 'recent-file', { type: 'button', 'data-path': path, title: path });
+          row.append(el('span', 'recent-name', { text: name }), el('time', 'recent-time'), el('span', 'recent-dir', { text: dir }));
+        }
+        if (row.dataset.at !== String(at)) {
+          row.dataset.at = String(at);
+          const date = new Date(at);
+          const time = row.querySelector('time');
+          time.dateTime = date.toISOString();
+          time.title = date.toLocaleString();
+          time.textContent = dateFormat.format(date);
+        }
+        if (row !== previous.nextElementSibling) previous.after(row);
+        previous = row;
+      }
     });
-    this.box.replaceChildren(frag);
-    nextFocus?.focus({ preventScroll: true });
+    if (focused?.isConnected && focused !== document.activeElement) focused.focus({ preventScroll: true });
   }
 }

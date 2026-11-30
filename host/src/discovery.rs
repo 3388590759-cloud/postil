@@ -44,7 +44,14 @@ impl Scope {
     }
 }
 
-type Files = HashMap<String, (SystemTime, u64)>;
+#[derive(PartialEq)]
+struct Entry {
+    path: String,
+    modified: SystemTime,
+    size: u64,
+}
+// 路径键用于匹配；原始拼写用于读盘和展示。
+type Files = HashMap<String, Entry>;
 type Rules = HashMap<PathBuf, u64>;
 
 fn scan(scope: &Scope, excluded: &Path) -> (Files, Rules) {
@@ -98,7 +105,8 @@ fn scan(scope: &Scope, excluded: &Path) -> (Files, Rules) {
         } else if entry.file_type().is_some_and(|ft| ft.is_file()) && crate::docs::is_supported(p) {
             if let Ok(m) = entry.metadata() {
                 if let Ok(time) = m.modified() {
-                    files.insert(crate::cli::path_string(p), (time, m.len()));
+                    let path = crate::cli::path_string(p);
+                    files.insert(path_key(&path), Entry { path, modified: time, size: m.len() });
                 }
             }
         }
@@ -106,7 +114,27 @@ fn scan(scope: &Scope, excluded: &Path) -> (Files, Rules) {
     (files, rules)
 }
 
-type Found = dyn Fn(&Scope, Vec<String>, Vec<String>) + Send + Sync;
+#[derive(Default)]
+pub struct Changes {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub readable: Vec<String>,
+    pub renamed: Vec<String>,
+    pub root_online: Option<bool>,
+}
+
+impl Changes {
+    fn compare(&mut self, old: &Entry, path: &str, size: u64) {
+        if old.path != path { self.renamed.push(path.to_owned()); }
+        if old.size > crate::docs::MAX_BYTES && size <= crate::docs::MAX_BYTES {
+            self.readable.push(path.to_owned());
+        } else if old.size <= crate::docs::MAX_BYTES && size > crate::docs::MAX_BYTES {
+            self.removed.push(path.to_owned());
+        }
+    }
+}
+
+type Found = dyn Fn(&Scope, Changes) + Send + Sync;
 type Observe = dyn Fn(&str) -> Option<String> + Send + Sync;
 struct Worker {
     stop: mpsc::Sender<()>,
@@ -123,7 +151,7 @@ pub struct Discovery {
 impl Discovery {
     pub fn new(
         excluded: PathBuf,
-        found: impl Fn(&Scope, Vec<String>, Vec<String>) + Send + Sync + 'static,
+        found: impl Fn(&Scope, Changes) + Send + Sync + 'static,
         observe: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
         Self {
@@ -236,6 +264,8 @@ fn monitor(
                                 }
                                 if matches!(e.kind, EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))) {
                                     created.insert(p.clone());
+                                    // 改名或目录替换必须重新枚举，取得最终类型和磁盘拼写。
+                                    keys.insert(String::new());
                                 }
                                 if crate::docs::is_supported(&p) {
                                     keys.insert(crate::cli::path_string(&p));
@@ -276,29 +306,36 @@ fn monitor(
             retry_at = Instant::now() + opts.poll_interval;
         }
         let mut changed = HashSet::new();
-        let mut removed = vec![];
-        let mut added = vec![];
+        let mut changes = Changes::default();
         let check_scope = refresh || !events.is_empty();
         if check_scope && scope.root.is_dir() {
-            root_missing = false;
+            if root_missing {
+                root_missing = false;
+                changes.root_online = Some(true);
+                refresh = true;
+            }
             // 已登记路径上的普通写入只复查这些文件；新路径、目录结构及忽略规则变化重新枚举。
             if !refresh
                 && previous
                     .as_ref()
-                    .is_some_and(|prev| events.iter().all(|p| prev.contains_key(p)))
+                    .is_some_and(|prev| events.iter().all(|p| prev.get(&path_key(p)).is_some_and(|old| old.path == *p)))
             {
                 let prev = previous.as_mut().unwrap();
                 for p in events {
+                    let key = path_key(&p);
                     match std::fs::metadata(&p) {
-                        Ok(m) => {
-                            if let Ok(t) = m.modified() { prev.insert(p.clone(), (t, m.len())); }
+                        Ok(m) if m.is_file() => {
+                            let old = prev.get_mut(&key).unwrap();
+                            changes.compare(old, &p, m.len());
+                            if let Ok(t) = m.modified() { old.modified = t; }
+                            old.size = m.len();
                             if m.len() <= crate::docs::MAX_BYTES { changed.insert(p); }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            prev.remove(&p);
-                            removed.push(p);
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => { retry.insert(p); }
+                        _ => {
+                            prev.remove(&key);
+                            changes.removed.push(p);
                         }
-                        Err(_) => { retry.insert(p); }
                     }
                 }
             } else {
@@ -307,26 +344,28 @@ fn monitor(
                 if let Some(prev) = &previous {
                     let changed_rules: Vec<_> = rules.keys().chain(next_rules.keys())
                         .filter(|dir| rules.get(*dir) != next_rules.get(*dir)).collect();
-                    added = next
-                        .keys()
-                        .filter(|p| {
-                            !prev.contains_key(*p)
-                                && (!changed_rules.iter().any(|dir| Path::new(p).starts_with(dir))
-                                    || created.iter().any(|entry| Path::new(p).starts_with(entry))
-                                    || std::fs::metadata(p).and_then(|m| m.created()).is_ok_and(|t| t >= last_scan))
-                        })
-                        .cloned()
-                        .collect();
-                    removed.extend(prev.keys().filter(|p| !next.contains_key(*p)).cloned());
+                    for (key, file) in &next {
+                        let p = Path::new(&file.path);
+                        if let Some(old) = prev.get(key) {
+                            changes.compare(old, &file.path, file.size);
+                        } else if file.size <= crate::docs::MAX_BYTES
+                            && (!changed_rules.iter().any(|dir| p.starts_with(dir))
+                                || created.iter().any(|entry| p.starts_with(entry))
+                                || p.metadata().and_then(|m| m.created()).is_ok_and(|t| t >= last_scan)) {
+                            changes.added.push(file.path.clone());
+                        }
+                    }
+                    changes.removed.extend(prev.iter().filter(|(k, _)| !next.contains_key(*k)).map(|(_, f)| f.path.clone()));
                 }
                 let check_hash = watcher.is_none() && round % crate::watch::FULL_HASH_EVERY == 0;
                 let mut large = vec![];
-                for (p, stamp) in &next {
-                    if stamp.1 > crate::docs::MAX_BYTES { continue; }
-                    if previous.as_ref().and_then(|m| m.get(p)) != Some(stamp) || events.contains(p) {
+                for (key, stamp) in &next {
+                    if stamp.size > crate::docs::MAX_BYTES { continue; }
+                    let p = &stamp.path;
+                    if previous.as_ref().and_then(|m| m.get(key)) != Some(stamp) || events.contains(p) {
                         changed.insert(p.clone());
                     } else if check_hash {
-                        if stamp.1 <= crate::watch::POLL_HASH_MAX {
+                        if stamp.size <= crate::watch::POLL_HASH_MAX {
                             if content_changed(p, &hashes) { changed.insert(p.clone()); }
                         } else {
                             large.push(p);
@@ -345,16 +384,18 @@ fn monitor(
                 rules = next_rules;
                 previous = Some(next);
             }
-        } else if check_scope && !root_missing && std::fs::metadata(&scope.root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        } else if check_scope && !root_missing {
             root_missing = true;
-            if let Some(prev) = &previous { removed.extend(prev.keys().cloned()); }
+            changes.root_online = Some(false);
+            if let Some(prev) = &previous { changes.removed.extend(prev.values().map(|f| f.path.clone())); }
         }
-        for p in &removed { hashes.remove(p); retry.remove(p); }
-        if !added.is_empty() || !removed.is_empty() { found(&scope, added, removed); }
+        for p in &changes.removed { hashes.remove(&path_key(p)); retry.remove(p); }
+        if !changes.added.is_empty() || !changes.removed.is_empty() || !changes.readable.is_empty()
+            || !changes.renamed.is_empty() || changes.root_online.is_some() { found(&scope, changes); }
         for p in changed {
             if !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) { return; }
             if let Some(hash) = observe(&p) {
-                hashes.insert(p.clone(), hash);
+                hashes.insert(path_key(&p), hash);
                 retry.remove(&p);
             } else { retry.insert(p); }
         }
@@ -374,6 +415,6 @@ fn monitor(
 
 fn content_changed(path: &str, hashes: &HashMap<String, String>) -> bool {
     std::fs::read(path).map_or(true, |bytes| {
-        hashes.get(path).is_none_or(|old| *old != crate::docs::hash_bytes(&bytes))
+        hashes.get(&path_key(path)).is_none_or(|old| *old != crate::docs::hash_bytes(&bytes))
     })
 }

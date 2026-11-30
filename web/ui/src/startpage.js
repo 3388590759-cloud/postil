@@ -9,6 +9,8 @@ export class StartPage {
     this.el = el('section', 'doc start');
     this.dir = null;
     this.seq = 0;
+    this.recent = [];
+    this.recentSeq = 0;
   }
 
   async refresh() {
@@ -16,15 +18,31 @@ export class StartPage {
     const ws = this.mgr.workspace;
     if (!ws) this.dir = null;
     else if (!this.dir || !this.dir.toLowerCase().startsWith(ws.toLowerCase())) this.dir = ws;
-    const [recent, entries] = await Promise.all([
-      invoke('recent_files', { group: 'opened', limit: 12 }).catch(() => []),
+    const [, entries] = await Promise.all([
+      this.refreshRecent(),
       this.dir ? invoke('list_dir', { path: this.dir }).catch((e) => ({ error: String(e) })) : Promise.resolve(null),
     ]);
     if (seq !== this.seq) return;
-    this.render(recent, entries);
+    this.render(entries);
   }
 
-  render(recent, entries) {
+  async refreshRecent() {
+    const seq = ++this.recentSeq;
+    const rows = await invoke('recent_files', { group: 'opened', limit: 12 }).catch(() => null);
+    if (seq !== this.recentSeq || !rows) return;
+    if (rows.length === this.recent.length && rows.every((r, i) => r.path === this.recent[i].path)) return;
+    this.recent = rows;
+    if (this.recentList) this.renderRecent();
+  }
+
+  renderRecent() {
+    const list = this.recentList;
+    list.replaceChildren();
+    if (!this.recent.length) list.append(el('li', 'start-empty', { text: '还没有打开过文件。把 .md 文件拖进窗口也可以打开。' }));
+    for (const r of this.recent) list.append(this.item(r.name, r.dir, () => this.mgr.openRecent(r.path, { fromStart: true }), false, r.path));
+  }
+
+  render(entries) {
     const box = el('div', 'start-inner');
     const head = el('div', 'start-head');
     head.append(el('h1', '', { text: 'Postil' }), el('span', 'start-ver', { text: 'v' + VERSION }));
@@ -62,10 +80,9 @@ export class StartPage {
 
     const sec = el('div', 'start-sec');
     sec.append(el('h2', '', { text: '最近打开' }));
-    const list = el('ul', 'start-list');
-    if (!recent.length) list.append(el('li', 'start-empty', { text: '还没有打开过文件。把 .md 文件拖进窗口也可以打开。' }));
-    for (const r of recent) list.append(this.item(r.name, r.dir, () => this.mgr.openFromStart(r.path), false, r.path));
-    sec.append(list);
+    this.recentList = el('ul', 'start-list');
+    this.renderRecent();
+    sec.append(this.recentList);
     box.append(sec);
     this.el.replaceChildren(box);
   }

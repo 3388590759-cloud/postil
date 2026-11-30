@@ -563,6 +563,17 @@ pub struct Recent {
 #[serde(rename_all = "lowercase")]
 pub enum RecentGroup { Opened, Modified }
 
+/// 最近条目只能在当前窗口作为文档打开。路径在列表刷新后可能已被目录替换。
+#[tauri::command]
+pub async fn recent_tab<R: Runtime>(app: AppHandle<R>, path: String) -> Result<TabState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let meta = std::fs::metadata(&path).map_err(|e| format!("无法打开文件：{e}"))?;
+        if !meta.is_file() { return Err("该路径已不是文件".into()); }
+        if meta.len() > crate::docs::MAX_BYTES { return Err(format!("文件超过 {} MiB 的读取上限", crate::docs::MAX_BYTES >> 20)); }
+        Ok(wm::make_tab(&core(&app), &path, None))
+    }).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn recent_files<R: Runtime>(app: AppHandle<R>, limit: Option<usize>, group: Option<RecentGroup>) -> Result<Vec<Recent>, String> {
     // 不传 group 的原有调用仍能查询包括新发现文件在内的最近记录。
@@ -581,7 +592,9 @@ pub async fn recent_files<R: Runtime>(app: AppHandle<R>, limit: Option<usize>, g
         let mut seen = std::collections::HashSet::new();
         entries.into_iter().filter_map(|f| {
             let p = Path::new(&f.path);
-            if !seen.insert(crate::util::path_key(&f.path)) || !p.is_file() { return None; }
+            if !seen.insert(crate::util::path_key(&f.path)) { return None; }
+            let meta = p.metadata().ok()?;
+            if !meta.is_file() || meta.len() > crate::docs::MAX_BYTES { return None; }
             Some(Recent {
                 name: p.file_name()?.to_string_lossy().into_owned(),
                 dir: p.parent()?.display().to_string(),

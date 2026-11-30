@@ -95,9 +95,10 @@ export class Sidebar {
     this.fbox = el('div', 'ft-panel', { role: 'tabpanel', 'aria-label': '文件' });
     const fo = files || {};
     this.rbox = el('div', 'recent-panel', { role: 'tabpanel', 'aria-label': '最近文件' });
-    this.recent = new RecentFiles(this.rbox, (path) => {
-      fo.openFile?.(path);
-      if (this.floating) this.closeFloat();
+    this.recent = new RecentFiles(this.rbox, async (path) => {
+      if (await fo.openRecent(path)) {
+        if (this.floating) this.closeFloat();
+      } else this.recent.refresh();
     });
     this.ftree = new FileTree(this.fbox, {
       getWorkspace: fo.getWorkspace || (() => null),

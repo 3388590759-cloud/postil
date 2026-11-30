@@ -266,6 +266,7 @@ export class TabManager {
   /** 另存为之后标签换了文件 */
   onRenamed(view) {
     const t = view.tab;
+    if (t.id === this.activeId) t.seen = Date.now();
     t.el.querySelector('.tab-title').textContent = basename(t.path);
     t.el.title = t.path + (view.dirty ? '（未保存）' : '');
     if (t.id === this.activeId) this.onActive(t);
@@ -406,6 +407,22 @@ export class TabManager {
     const t = this.active();
     this.replaceStart = t && !t.path ? t.id : null;
     invoke('open_paths', { items: [{ path }], newWindow: false }).catch((e) => toast(String(e), { error: true }));
+  }
+
+  async openRecent(path, { fromStart = false } = {}) {
+    const blank = this.active();
+    try {
+      const state = await invoke('recent_tab', { path });
+      const hit = this.byPath(path);
+      if (hit) this.activate(hit.id);
+      else this.add([state]);
+      if (blank && !blank.path && (!hit || fromStart)) this.close(blank.id, { record: false });
+      return true;
+    } catch (error) {
+      toast(String(error), { error: true });
+      if (!this.active()?.view) this.start.refreshRecent();
+      return false;
+    }
   }
 
   // ---------- 标签元素 ----------

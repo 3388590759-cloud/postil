@@ -76,6 +76,7 @@ const sidebar = new Sidebar($('#sidebar'), {
     getActiveData: () => mgr.active()?.view?.data,
     getOpen: () => mgr.tabs.filter((t) => t.path).map((t) => t.path),
     openFile: (p) => mgr.openFile(p),
+    openRecent: (p) => mgr.openRecent(p),
     openWindow: (p) => invoke('open_paths', { items: [{ path: p }], newWindow: true }).catch((e) => toast(String(e), { error: true })),
     setWorkspace: (p) => setWorkspace(p),
     openFolder: () => runCommand('openFolder'),
@@ -1232,7 +1233,11 @@ async function boot() {
     on('postil://settings', refreshSettings),
     on('postil://doc-saved', async (p) => { await ready; docSaved(p); }),
     on('postil://new-files', async (paths) => { await ready; newFiles(paths); }),
-    on('postil://recent-changed', async () => { await ready; sidebar.recent.refresh(); }),
+    on('postil://recent-changed', async () => {
+      await ready;
+      sidebar.recent.refresh();
+      if (!mgr.active()?.view) mgr.start.refreshRecent();
+    }),
     on('postil://removed-files', async (paths) => { await ready; removeNotices(paths); }),
     on('postil://docs-changed', async (p) => { await ready; docsChanged(p); }),
     on('postil://watch-status', async (p) => { await ready; applyWatchModes(p && p.modes); }),

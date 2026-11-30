@@ -226,6 +226,7 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::open_data_dir,
             commands::set_title,
             commands::recent_files,
+            commands::recent_tab,
             commands::open_external,
             commands::open_uri,
             commands::open_local,
@@ -309,28 +310,40 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             });
             let notify_app = handle.clone();
             let observer = wm::core(&handle);
-            app.manage(discovery::Discovery::new(observer.paths.data_dir.clone(), move |scope, files, removed| {
+            app.manage(discovery::Discovery::new(observer.paths.data_dir.clone(), move |scope, changes| {
                 let discovery = notify_app.state::<discovery::Discovery>();
-                let gone: Vec<_> = removed.into_iter().filter(|p|
-                    std::fs::metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                ).collect();
-                let withdrawn: Vec<_> = gone.iter().filter(|p| discovery.forget(p)).collect();
+                let gone: Vec<_> = changes.removed.into_iter().filter_map(|path| {
+                    let p = std::path::Path::new(&path);
+                    let forget_history = match p.metadata() {
+                        Ok(m) if m.is_dir() || m.len() > docs::MAX_BYTES => true,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+                            changes.root_online != Some(false) && p.parent().is_some_and(|dir| dir.is_dir()),
+                        _ => return None,
+                    };
+                    Some((path, forget_history))
+                }).collect();
+                let withdrawn: Vec<_> = gone.iter().filter_map(|(p, _)| discovery.forget(p).then_some(p)).collect();
                 if !withdrawn.is_empty() { wm::broadcast(&notify_app, "postil://removed-files", withdrawn, None); }
                 let c = wm::core(&notify_app);
                 let mut st = c.lock();
-                for path in gone {
+                st.recent_dirty |= changes.root_online.is_some();
+                for (path, forget_history) in gone {
                     let key = util::path_key(&path);
-                    if st.modified.remove(&key).is_some() || st.files.contains_key(&key) {
+                    if st.modified.contains_key(&key) || st.files.contains_key(&key) {
+                        if forget_history { st.modified.remove(&key); }
                         st.recent_dirty = true;
                     }
                 }
+                for path in changes.renamed { st.update_path_spelling(&path); }
                 let mut notices = std::collections::HashMap::<String,Vec<String>>::new();
-                for path in files {
+                for (path, is_new) in changes.added.into_iter().map(|p| (p, true))
+                    .chain(changes.readable.into_iter().map(|p| (p, false))) {
+                    let labels = discovery.claim(scope, &path);
+                    if labels.is_empty() { continue; }
                     st.note_modified(&path, util::now_ms());
                     // F9 记录所有受支持文件；F6 的新文件提示只针对 Markdown。
-                    if !std::path::Path::new(&path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) { continue; }
+                    if !is_new || !std::path::Path::new(&path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) { continue; }
                     if st.find_open(&path).is_some() { continue; }
-                    let labels = discovery.claim(scope, &path);
                     let Some(target) = st.focus.iter().find(|l| labels.contains(l)).or(labels.first()).cloned() else { continue };
                     notices.entry(target).or_default().push(path);
                 }

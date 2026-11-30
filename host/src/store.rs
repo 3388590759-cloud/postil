@@ -144,7 +144,6 @@ impl State {
                 encoding: t.encoding.clone(),
                 at: 0,
             });
-            e.path = p.clone();
             if let Some(o) = prev.iter().find(|o| !o.id.is_empty() && o.id == t.id && o.path == t.path) {
                 if o.mode != t.mode {
                     e.mode = t.mode.clone();
@@ -205,10 +204,25 @@ impl State {
         FileStateFile { version: 1, files: v, modified }
     }
 
+    /// 磁盘枚举提供实际拼写；旧标签之后上报的路径可能仍使用原大小写。
+    pub fn update_path_spelling(&mut self, path: &str) {
+        let key = path_key(path);
+        if let Some(f) = self.files.get_mut(&key) {
+            f.path = path.to_owned();
+            self.recent_dirty = true;
+        }
+        if let Some(f) = self.modified.get_mut(&key) {
+            f.path = path.to_owned();
+            self.recent_dirty = true;
+        }
+    }
+
     pub fn note_modified(&mut self, path: &str, at: u64) {
         let key = path_key(path);
-        if self.modified.get(&key).is_some_and(|f| f.at >= at) { return; }
-        self.modified.insert(key, TimedPath { path: path.into(), at });
+        let display = self.files.get(&key).map_or(path, |f| f.path.as_str());
+        let f = self.modified.entry(key).or_insert_with(|| TimedPath { path: display.into(), at: 0 });
+        if f.at >= at { return; }
+        f.at = at;
         self.recent_dirty = true;
         if self.modified.len() > FILE_STATE_MAX + 50 {
             let mut oldest: Vec<_> = self.modified.iter().map(|(k, f)| (f.at, k.clone())).collect();
