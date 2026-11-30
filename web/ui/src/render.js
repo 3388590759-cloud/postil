@@ -298,6 +298,40 @@ function fenceRenderer(tokens, idx, options, env) {
     `<div class="code-body">${ln}<pre><code class="hljs${lang ? ' language-' + esc(lang) : ''}">${html}</code></pre></div></div>\n`;
 }
 
+// HTML token 可包含多个顶层元素，也可只打开一个跨 token 的容器。
+// 用惰性 template 确定真实元素的位置，仅回填原串中的属性，保留原有的标签配对。
+function htmlBlockLines(tokens, idx) {
+  const { content, map } = tokens[idx];
+  if (!map) return content;
+  let marker = 'data-postil-position';
+  const lower = content.toLowerCase();
+  while (lower.includes(marker)) marker += 'x';
+  const positions = [];
+  let line = map[0];
+  const probe = content.replace(/\n|<[a-z][\w:-]*(?=[\s/>])/gi, (part, offset) => {
+    if (part === '\n') { line++; return part; }
+    positions.push({ offset: offset + part.length, line });
+    return part + ' ' + marker + '=' + (positions.length - 1) + ' ';
+  });
+  if (!positions.length) return content;
+  const template = document.createElement('template');
+  template.innerHTML = probe;
+  const roots = Array.from(template.content.children)
+    .filter(node => node.hasAttribute(marker))
+    .map(node => positions[Number(node.getAttribute(marker))])
+    .sort((a, b) => a.offset - b.offset);
+  let start = 0;
+  const parts = [];
+  for (let i = 0; i < roots.length; i++) {
+    const pos = roots[i];
+    const end = Math.max(pos.line + 1, roots[i + 1]?.line ?? map[1]);
+    parts.push(content.slice(start, pos.offset), ' data-line="' + pos.line + '" data-line-end="' + end + '"');
+    start = pos.offset;
+  }
+  parts.push(content.slice(start));
+  return parts.join('');
+}
+
 function createMd() {
   const md = new MarkdownIt({ html: true, linkify: true, typographer: false });
   const origValidate = md.validateLink.bind(md);
@@ -316,6 +350,7 @@ function createMd() {
   md.core.ruler.push('postil_table_cells', tableCells);
 
   const r = md.renderer.rules;
+  r.html_block = htmlBlockLines;
   r.fence = fenceRenderer;
   r.math_inline = (tokens, idx) => {
     const content = tokens[idx].content;

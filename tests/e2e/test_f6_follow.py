@@ -157,6 +157,12 @@ def main():
         app.windows(1)
         print("通过：暂停期间差异留存、数量裁剪，双窗口基准被裁剪后仍按实际所读版本比较")
 
+        # 先实际读完当前改动，下一次启动才应该只报告退出后的那一处。
+        while any(not item["seen"] for item in marks()):
+            unseen = sum(not item["seen"] for item in marks())
+            page.evaluate("""() => { const m=__postil.mgr.active().view.marks; m.jump(m.items.find(i=>!i.seen)); }""")
+            wait_for(lambda: sum(not item["seen"] for item in marks()) < unseen)
+        page.evaluate("()=>__postil.mgr.active().view.marks.writing")
         app.kill()
         fresh[1] = "应用退出后的改动"
         write_body(fresh)

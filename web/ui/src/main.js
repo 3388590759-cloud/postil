@@ -345,13 +345,29 @@ async function manualReload(v) {
 
 function noticeCount() {
   $('#sb-notices').textContent = foundFiles.size ? '新文件 · ' + foundFiles.size : '';
+  if ($('#menu:not([hidden])[data-anchor="sb-notices"]')) {
+    if (foundFiles.size) showNotices();
+    else closeMenu();
+  }
 }
 
 function openNotice(path) {
-  foundFiles.delete(pathKey(path));
+  if (!path || !foundFiles.delete(pathKey(path))) return;
   if (noticePath === path) $('#follow-notice').hidden = true;
   noticeCount();
   mgr.openFile(path);
+}
+
+function removeNotices(paths) {
+  for (const path of paths) {
+    foundFiles.delete(pathKey(path));
+    if (noticePath && pathKey(noticePath) === pathKey(path)) {
+      clearTimeout(noticeTimer);
+      noticePath = null;
+      $('#follow-notice').hidden = true;
+    }
+  }
+  noticeCount();
 }
 
 function newFiles(paths) {
@@ -378,9 +394,12 @@ function newFiles(paths) {
 }
 
 $('#follow-notice button').onclick = () => openNotice(noticePath);
-$('#sb-notices').onclick = () => showMenu([...foundFiles.values()].reverse().map(path => ({
-  label: basename(path), note: path, action: () => openNotice(path),
-})), $('#sb-notices'));
+function showNotices() {
+  showMenu([...foundFiles.values()].reverse().map(path => ({
+    label: basename(path), note: path, action: () => openNotice(path),
+  })), $('#sb-notices'));
+}
+$('#sb-notices').onclick = showNotices;
 
 function followOptions() {
   return [
@@ -1210,6 +1229,7 @@ async function boot() {
     on('postil://settings', refreshSettings),
     on('postil://doc-saved', async (p) => { await ready; docSaved(p); }),
     on('postil://new-files', async (paths) => { await ready; newFiles(paths); }),
+    on('postil://removed-files', async (paths) => { await ready; removeNotices(paths); }),
     on('postil://docs-changed', async (p) => { await ready; docsChanged(p); }),
     on('postil://watch-status', async (p) => { await ready; applyWatchModes(p && p.modes); }),
     on('postil://comments', async (p) => { await ready; commentsChanged(p); }),

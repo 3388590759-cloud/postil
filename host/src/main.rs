@@ -308,30 +308,35 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             });
             let notify_app = handle.clone();
             let observer = wm::core(&handle);
-            app.manage(discovery::Discovery::new(observer.paths.data_dir.clone(), move |scope, files| {
-                let labels = notify_app.state::<discovery::Discovery>().labels(scope);
+            app.manage(discovery::Discovery::new(observer.paths.data_dir.clone(), move |scope, files, removed| {
+                let discovery = notify_app.state::<discovery::Discovery>();
+                let gone: Vec<_> = removed.into_iter().filter(|p| {
+                    std::fs::metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) && discovery.forget(p)
+                }).collect();
+                if !gone.is_empty() { wm::broadcast(&notify_app, "postil://removed-files", gone, None); }
                 let c = wm::core(&notify_app);
                 let mut st = c.lock();
-                let files: Vec<_> = files.into_iter().filter(|p| st.find_open(p).is_none()).collect();
-                if files.is_empty() || labels.is_empty() { return; }
-                for path in &files {
-                    let k = util::path_key(path);
+                let mut notices = std::collections::HashMap::<String,Vec<String>>::new();
+                for path in files {
+                    if st.find_open(&path).is_some() { continue; }
+                    let labels = discovery.claim(scope, &path);
+                    let Some(target) = st.focus.iter().find(|l| labels.contains(l)).or(labels.first()).cloned() else { continue };
+                    let k = util::path_key(&path);
                     let f = st.files.entry(k).or_insert_with(|| model::FileState {
                         path: path.clone(), mode: "read".into(), zoom: 1.0, line: 0.0, encoding: None, at: 0,
                     });
                     f.at = util::now_ms();
+                    notices.entry(target).or_default().push(path);
                 }
-                // 重叠的窗口范围只通知最近使用的那个窗口。
-                let target = st.focus.iter().find(|l| labels.contains(l)).unwrap_or(&labels[0]).clone();
                 drop(st);
-                c.touch();
-                wm::emit_to(&notify_app, &target, "postil://new-files", files);
+                if !notices.is_empty() { c.touch(); }
+                for (target, files) in notices { wm::emit_to(&notify_app, &target, "postil://new-files", files); }
             }, move |path| {
                 let _guard = snapshots::lock(path);
                 let encoding = observer.lock().file_state(path).and_then(|f| f.encoding.clone());
-                if let Ok(doc) = docs::read_doc(path, encoding.as_deref()) {
-                    commands::record_follow(&observer, &doc, None, false, false);
-                }
+                let doc = docs::read_doc(path, encoding.as_deref()).ok()?;
+                commands::record_follow(&observer, &doc, None, false, false)?;
+                Some(doc.hash)
             }));
             ipc::serve(handle.clone(), key.clone());
             if let Err(e) = wm::startup(&handle, req.clone()) {

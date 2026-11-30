@@ -14,6 +14,7 @@ export function closeMenu() {
 export function showMenu(items, at, { align = 'left' } = {}) {
   closeMenu();
   const box = document.querySelector('body > #menu');
+  box.dataset.anchor = at instanceof Element ? at.id : '';
   box.replaceChildren();
   for (const it of items) {
     if (it.sep) { box.append(el('div', 'menu-sep')); continue; }
@@ -51,11 +52,12 @@ export function showMenu(items, at, { align = 'left' } = {}) {
   const onDown = (e) => { if (!box.contains(e.target)) closeMenu(); };
   const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); closeMenu(); } };
   document.addEventListener('keydown', onKey, true);
-  setTimeout(() => {
+  const mountListeners = setTimeout(() => {
     document.addEventListener('pointerdown', onDown, true);
     window.addEventListener('blur', closeMenu);
   });
   closeFn = () => {
+    clearTimeout(mountListeners);
     box.hidden = true;
     document.removeEventListener('pointerdown', onDown, true);
     document.removeEventListener('keydown', onKey, true);

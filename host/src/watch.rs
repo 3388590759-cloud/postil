@@ -34,9 +34,9 @@ const MAX_WAIT: Duration = Duration::from_millis(1500);
 const DEFAULT_POLL: Duration = Duration::from_millis(1500);
 /// 轮询时文件刚刚修改过（2 秒内）且不大，再算一次内容哈希，防同时间戳同长度的覆盖漏检
 const RECENT_HASH_WINDOW: Duration = Duration::from_secs(2);
-const POLL_HASH_MAX: u64 = 256 * 1024;
+pub(crate) const POLL_HASH_MAX: u64 = 256 * 1024;
 /// 轮询时每隔这么多轮为小文件算一次内容哈希：大小和修改时间都没变的替换（同步工具保留了修改时间），最迟这么多轮后发现
-const FULL_HASH_EVERY: u64 = 3;
+pub(crate) const FULL_HASH_EVERY: u64 = 3;
 /// 监视线程核对系统监视目录身份的间隔
 const DIR_CHECK: Duration = Duration::from_secs(1);
 

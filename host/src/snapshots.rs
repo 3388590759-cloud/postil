@@ -90,8 +90,38 @@ struct History {
     text: String,
     history: Vec<Revision>,
     read: Option<Revision>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    read_pending: Vec<Mark>,
     #[serde(default)]
     external: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Mark {
+    line: usize,
+    end: usize,
+    kind: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct ReadProgress {
+    hash: String,
+    at: u64,
+    since: u64,
+    pending: Vec<Mark>,
+}
+
+impl ReadProgress {
+    fn load(file: &Path) -> Result<Self, String> {
+        match std::fs::read(file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    fn write(&self, file: &Path) -> Result<(), String> {
+        write_atomic(file, &serde_json::to_vec(self).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -100,6 +130,9 @@ pub struct Changes {
     pub since: Option<u64>,
     pub edits: Vec<Edit>,
     pub needs_base: bool,
+    pub pending: Vec<Mark>,
+    pub text_hash: String,
+    pub base_text_hash: Option<String>,
 }
 
 pub(crate) fn edits(a: &str, b: &str) -> Vec<Edit> {
@@ -187,22 +220,35 @@ pub fn observe(
     let mut h = History::load(dir, path)?;
     let now = now_ms();
     let mut result = Changes::default();
+    if opening || previous.is_some() {
+        result.text_hash = crate::docs::hash_bytes(text.as_bytes());
+    }
     if opening {
         if let Some(r) = &h.read {
+            let progress = ReadProgress::load(&History::file(dir, path).with_extension("read"))?;
+            let time = if progress.hash == r.hash && progress.at >= r.at {
+                result.pending = progress.pending;
+                if result.pending.is_empty() { progress.at } else { progress.since }
+            } else {
+                result.pending = h.read_pending.clone();
+                r.at
+            };
             if r.hash != hash {
                 result.edits = edits(&restore(&h.text, &r.undo)?, text);
-                result.since = Some(r.at);
             }
+            if !result.pending.is_empty() || !result.edits.is_empty() { result.since = Some(time); }
         }
     } else if let Some(prev) = previous.filter(|p| *p != hash) {
         if let Some(base) = h.version(prev)? {
+            result.base_text_hash = Some(crate::docs::hash_bytes(base.as_bytes()));
             result.edits = edits(&base, text);
         } else {
             result.needs_base = true;
         }
     }
     let changed = h.hash != hash;
-    if changed || ((opening || own) && h.text != text) {
+    let text_changed = changed || ((opening || own) && h.text != text);
+    if text_changed {
         if changed && (!own || h.external) && !h.hash.is_empty() {
             h.history.push(Revision {
                 at: now,
@@ -223,15 +269,21 @@ pub fn observe(
         }
         h.hash = hash.into();
     }
-    if own || (opening && h.read.is_none()) {
+    let reset_read = own || (opening && h.read.is_none());
+    if reset_read {
+        h.read_pending.clear();
         h.read = Some(Revision {
             at: now,
             hash: hash.into(),
             undo: vec![],
         });
     }
-    if h.prune(limits.0, limits.1, now) || changed || opening || own {
+    if h.prune(limits.0, limits.1, now) || text_changed || reset_read {
         h.write(dir)?;
+    }
+    if own {
+        ReadProgress { at: now, since: now, hash: hash.into(), pending: vec![] }
+            .write(&History::file(dir, path).with_extension("read"))?;
     }
     Ok(result)
 }
@@ -270,18 +322,28 @@ pub fn prune_all(dir: &Path, limits: (usize, u64)) {
     }
 }
 
-pub fn mark_read(dir: &Path, path: &str, hash: &str) -> Result<(), String> {
+pub fn mark_read(dir: &Path, path: &str, hash: &str, mut pending: Vec<Mark>) -> Result<(), String> {
     let _guard = lock(path);
-    let mut h = History::load(dir, path)?;
-    if h.hash == hash {
-        h.read = Some(Revision {
-            at: now_ms(),
-            hash: hash.into(),
-            undo: vec![],
-        });
-        h.write(dir)?;
+    let file = History::file(dir, path).with_extension("read");
+    let last = ReadProgress::load(&file)?;
+    let now = now_ms();
+    let mut since = if last.pending.is_empty() { last.at } else { last.since };
+    if last.hash == hash {
+        // 两窗分别看过的区段均算已读。较晚到达的后台回执不能恢复已读标记。
+        let remaining: std::collections::HashSet<_> = last.pending.iter().map(|p| (p.line, p.kind.as_str())).collect();
+        pending.retain(|item| remaining.contains(&(item.line, item.kind.as_str())));
+    } else {
+        let mut h = History::load(dir, path)?;
+        if h.hash != hash { return Ok(()); }
+        if since == 0 { since = h.read.as_ref().map_or(now, |r| r.at); }
+        if h.read.as_ref().is_none_or(|r| r.hash != hash) {
+            h.read = Some(Revision { at: now, hash: hash.into(), undo: vec![] });
+            // 基准与未读区段一起原子落盘，小进度文件稍后写入。
+            h.read_pending = pending.clone();
+            h.write(dir)?;
+        }
     }
-    Ok(())
+    ReadProgress { hash: hash.into(), at: now, since, pending }.write(&file)
 }
 
 #[cfg(test)]
@@ -318,7 +380,7 @@ mod tests {
         let r = observe("D", true, false);
         assert_eq!(r.edits.len(), 1);
         assert!(r.since.is_some());
-        mark_read(&dir, p, "B").unwrap();
+        mark_read(&dir, p, "B", vec![]).unwrap();
         let h = History::load(&dir, p).unwrap();
         assert_eq!(h.history.len(), 2);
         assert_eq!(h.version("A").unwrap().as_deref(), Some("A"));

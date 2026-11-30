@@ -287,7 +287,7 @@ export class DocView {
       this.tab.mcpCommentId = null;
       Promise.resolve(cmtsP).then(() => { if (!this.disposed) this.jumpToComment(cid); });
     }
-    if (this.data) this.marks.apply(first ? this.data.changes : null, true);
+    if (this.data) this.marks.apply(this.data.changes, true);
     if (first) this.checkingBackup = this.checkBackup();
   }
 
@@ -373,8 +373,10 @@ export class DocView {
         includeDoc: canReload,
         displayedHash: this.data?.hash,
       });
-      if (res.doc && displayedText != null && (!res.doc.changes || res.doc.changes.needsBase)) {
-        res.doc.changes = { edits: await invoke('follow_diff', { before: displayedText, after: res.doc.text }) };
+      const changes = res.doc?.changes;
+      if (res.doc && displayedText != null && (!changes || changes.needsBase ||
+          (res.doc.hash !== this.data?.hash && (!changes.baseTextHash || changes.baseTextHash !== this.data?.changes?.textHash)))) {
+        res.doc.changes = { ...changes, edits: await invoke('follow_diff', { before: displayedText, after: res.doc.text }) };
       }
       if (this.disposed || this.tab.path !== path || mySeq !== this.reloadSeq) return false;
       // 读取期间用户开始保存：放弃本轮结果，保存完成后再核对

@@ -160,9 +160,9 @@ pub(crate) async fn follow_diff(before: String, after: String) -> Result<Vec<cra
 }
 
 #[tauri::command]
-pub async fn follow_read<R: Runtime>(app: AppHandle<R>, path: String, hash: String) -> Result<(), String> {
+pub async fn follow_read<R: Runtime>(app: AppHandle<R>, path: String, hash: String, pending: Option<Vec<crate::snapshots::Mark>>) -> Result<(), String> {
     let dir = core(&app).paths.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || crate::snapshots::mark_read(&dir, &path, &hash)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || crate::snapshots::mark_read(&dir, &path, &hash, pending.unwrap_or_default())).await.map_err(|e| e.to_string())?
 }
 
 /// F6 外部变化检查：按路径重新读取并重试占用；指纹未变时直接返回 unchanged，不传全文

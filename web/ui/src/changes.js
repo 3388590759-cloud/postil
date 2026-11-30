@@ -32,7 +32,7 @@ export class ChangeMarks {
         this.cancel(e.target);
         const items = this.nodes.get(e.target);
         if (!items) continue;
-        if (e.isIntersecting && e.intersectionRect.height > 0 && this.canRead()) {
+        if (e.isIntersecting && e.intersectionRect.height > 0 && this.canRead() && !e.target.closest('details:not([open])')) {
           const now = performance.now();
           for (const item of items) item.entered ??= now;
           this.schedule(e.target, items);
@@ -41,6 +41,10 @@ export class ChangeMarks {
         }
       }
     }, { root: view.read });
+    this.onToggle = () => {
+      if (this.items.length) this.paint();
+    };
+    view.content.addEventListener('toggle', this.onToggle, true);
     this.visibility = () => {
       this.paint();
       if (!document.hidden && view.visible() && view.data && !view.dirty) this.remember();
@@ -75,9 +79,9 @@ export class ChangeMarks {
   apply(changes, opening = false) {
     const edits = changes?.edits || [];
     const v = this.view;
-    const old = this.items;
+    const old = opening ? changes?.pending || [] : this.items;
     this.items = [];
-    if (!opening) {
+    if (old.length) {
       for (const item of old.filter(i => !i.seen)) {
         const line = mapped(item.line, edits);
         if (line !== null) this.items.push({ ...item, line, end: (mapped(item.end - 1, edits) ?? line) + 1 });
@@ -131,10 +135,12 @@ export class ChangeMarks {
         let start = Math.max(0, lo - 1);
         if (lo < blocks.length && blocks[lo].line < item.end && blocks[start].line < item.line
           && !(Number(blocks[start].node.dataset.lineEnd) - offset > item.line)) start = lo;
-        if (item.kind === 'delete' && lo < blocks.length && blocks[start].line < item.line) start = lo;
+        if (item.kind === 'delete' && lo < blocks.length && blocks[start].line < item.line &&
+            !(Number(blocks[start].node.dataset.lineEnd) - offset > item.line)) start = lo;
         for (let i = start; i === start || (i < blocks.length && blocks[i].line < item.end); i++) {
           const b = blocks[i];
-          const node = b?.node || v.content;
+          const block = b?.node || v.content;
+          const node = block.matches('details.front-matter') ? block.querySelector('pre') || block : block;
           const key = item.kind === 'delete' ? 'delete' : 'text';
           let group = byNode.get(node);
           if (!group) { group = {}; byNode.set(node, group); }
@@ -156,6 +162,9 @@ export class ChangeMarks {
         if (!unread.length) continue;
         node.dataset.followKind = unread.map(i => i.kind).join(' ');
         this.nodes.set(node, unread);
+        if (node.closest('details:not([open])')) {
+          for (const item of unread) item.entered = null;
+        }
         if (this.canRead()) this.observer.observe(node);
       }
     }
@@ -164,7 +173,7 @@ export class ChangeMarks {
 
   seen(node) {
     this.cancel(node);
-    if (!this.canRead() || !node.isConnected) return;
+    if (!this.canRead() || !node.isConnected || node.closest('details:not([open])')) return;
     const r = node.getBoundingClientRect(), pane = this.view.read.getBoundingClientRect();
     if (r.bottom <= pane.top || r.top >= pane.bottom || !r.height) return;
     const items = this.nodes.get(node) || [];
@@ -176,11 +185,25 @@ export class ChangeMarks {
     node.dataset.followSeen = 'true';
     this.status();
     if (this.items.every(i => i.seen)) this.since = null;
+    this.remember();
   }
 
   remember() {
     const v = this.view;
-    if (v.baseHash) invoke('follow_read', { path: v.tab.path, hash: v.baseHash }).catch(report);
+    if (!v.baseHash || !this.canRead()) return;
+    const pending = this.items.filter(i => !i.seen).map(({ line, end, kind }) => ({ line, end, kind }));
+    this.progress = { path: v.tab.path, hash: v.baseHash, pending };
+    if (!this.writing) this.writing = this.flushProgress();
+  }
+
+  async flushProgress() {
+    // 同一屏多个区段同时读完时，合并等待中的回执，并保持不同版本的落盘顺序。
+    while (this.progress) {
+      const args = this.progress;
+      this.progress = null;
+      await invoke('follow_read', args).catch(report);
+    }
+    this.writing = null;
   }
 
   status() {
@@ -213,5 +236,9 @@ export class ChangeMarks {
     this.paint();
   }
 
-  dispose() { this.detach(); document.removeEventListener('visibilitychange', this.visibility); }
+  dispose() {
+    this.detach();
+    this.view.content.removeEventListener('toggle', this.onToggle, true);
+    document.removeEventListener('visibilitychange', this.visibility);
+  }
 }
