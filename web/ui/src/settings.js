@@ -42,7 +42,7 @@ export async function refreshSettings() {
 }
 
 /** 修改设置（深度合并），写进 settings.json 并通知所有窗口 */
-export async function setSettings(patch) {
-  await invoke('set_settings', { patch });
+export async function setSettings(patch, expectTemplate = null) {
+  await invoke('set_settings', { patch, expectTemplate });
   return refreshSettings();
 }

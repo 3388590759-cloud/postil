@@ -32,13 +32,22 @@ export async function manageTemplates() {
   const program = field(form, '可执行程序或解释器（名称或绝对路径）', el('input', 'dlg-input', { spellcheck: 'false' }));
   const args = field(form, '参数（每行一个，路径无需加引号）', el('textarea', 'dlg-input cli-mono', { rows: 4, spellcheck: 'false' }));
   const stdin = field(form, '标准输入（留空表示不传内容）', el('textarea', 'dlg-input cli-mono', { rows: 2, spellcheck: 'false' }));
+  const encoding = field(form, '输出编码', el('select', 'dlg-input'));
+  for (const [value, text] of [['utf-8', 'UTF-8'], ['gbk', 'GBK（简体中文）']]) {
+    encoding.append(el('option', '', { value, text }));
+  }
   form.append(el('p', 'dlg-detail', { text: '参数和标准输入支持 {prompt} 审阅意见、{file} 文件路径、{dir} 文档目录、{workspace} 工作目录。长提示词建议放在标准输入。' }));
+  let original, displayed;
+  const values = () => ({ name: name.value, program: program.value, args: args.value, stdin: stdin.value, outputEncoding: encoding.value });
   const load = () => {
     const t = settings.ai?.commandTemplates?.[select.value];
+    original = t ? structuredClone(t) : null;
     name.value = t?.name || '';
     program.value = t?.program || '';
     args.value = t?.args?.join('\n') || '';
     stdin.value = t?.stdin ?? '{prompt}';
+    encoding.value = t?.outputEncoding || 'utf-8';
+    displayed = values();
   };
   select.onchange = load;
   load();
@@ -55,9 +64,18 @@ export async function manageTemplates() {
       if (r.id === 'delete' && !select.value) { toast('请选择要删除的自定义工具'); continue; }
       if (r.id === 'save' && (!name.value.trim() || !program.value.trim())) { toast('请填写工具名称和可执行程序'); continue; }
       const id = select.value || ('custom-' + crypto.randomUUID());
-      const value = r.id === 'delete' ? null : { name: name.value.trim(), program: program.value.trim(),
-        args: args.value ? args.value.split('\n') : [], stdin: stdin.value };
-      await setSettings({ ai: { commandTemplates: { [id]: value } } });
+      let value = null;
+      if (r.id === 'save') {
+        value = values();
+        // textarea 会归一化换行；只解析用户实际改动的参数，保留原数组和字段边界。
+        if (original) {
+          for (const key of Object.keys(value)) if (value[key] === displayed[key]) delete value[key];
+        } else if (value.outputEncoding === 'utf-8') delete value.outputEncoding;
+        if ('args' in value) value.args = value.args ? value.args.split('\n') : [];
+        if ('name' in value) value.name = value.name.trim();
+        if ('program' in value) value.program = value.program.trim();
+      }
+      await setSettings({ ai: { commandTemplates: { [id]: value } } }, { id, original });
       if (value) lastTool = id;
       toast(value ? '已保存命令行模板' : '已删除命令行模板');
       return;
@@ -66,24 +84,54 @@ export async function manageTemplates() {
 }
 
 function quotePowerShell(s) {
-  return "'" + s.replace(/['\u2018\u2019\u201a\u201b]/g, ch => "'" + ch) + "'";
+  const parts = s.split(/(\r|\n)/).map(part => {
+    if (part === '\r') return '[char]13';
+    if (part === '\n') return '[char]10';
+    return "'" + part.replace(/['\u2018\u2019\u201a\u201b]/g, ch => "'" + ch) + "'";
+  });
+  return parts.length === 1 ? parts[0] : '(' + parts.join(' + ') + ')';
+}
+
+function nativeArgument(s) {
+  // Windows 原生 argv：双引号前的反斜杠及结束引号前的尾随反斜杠必须加倍。
+  return '"' + s.replace(/(\\*)("|$)/g, (_, slashes, quote) =>
+    slashes + slashes + (quote ? '\\"' : '')) + '"';
+}
+
+function replayScript(p) {
+  const args = p.argv.slice(1).map(nativeArgument).join(' ');
+  return [
+    '& {',
+    '  $info = New-Object System.Diagnostics.ProcessStartInfo',
+    '  $info.FileName = ' + quotePowerShell(p.argv[0]),
+    '  $info.WorkingDirectory = ' + quotePowerShell(p.cwd),
+    '  $info.Arguments = ' + quotePowerShell(args),
+    '  $info.UseShellExecute = $false',
+    '  $info.RedirectStandardInput = $true',
+    '  $bytes = [Text.Encoding]::UTF8.GetBytes(' + quotePowerShell(p.stdin) + ')',
+    '  $child = [Diagnostics.Process]::Start($info)',
+    '  try {',
+    '    $pipe = $child.StandardInput.BaseStream',
+    '    try { $pipe.Write($bytes, 0, $bytes.Length) } finally { $pipe.Close() }',
+    '    $child.WaitForExit()',
+    '    $global:LASTEXITCODE = $child.ExitCode',
+    '  } finally { $child.Dispose() }',
+    '}',
+  ].join('\n');
 }
 
 async function confirm(p) {
   const form = el('div', 'cli-fields');
-  const command = '& ' + p.argv.map(quotePowerShell).join(' ');
+  const command = p.argv.map(nativeArgument).join(' ');
   form.append(el('p', 'cli-cwd', { text: '工作目录　' + p.cwd }), el('p', 'cli-cwd', { text: '文档　' + p.file + '　·　' + p.count + ' 条待处理批注' }));
-  const preview = field(form, '完整命令（PowerShell）', el('textarea', 'dlg-input cli-mono', { readonly: '', rows: 3, spellcheck: 'false' }));
+  const preview = field(form, '可执行程序与参数', el('textarea', 'dlg-input cli-mono', { readonly: '', rows: 3, spellcheck: 'false' }));
   preview.value = command;
   if (p.stdin) {
     field(form, '标准输入', el('textarea', 'dlg-input cli-mono', { readonly: '', rows: 5, spellcheck: 'false' })).value = p.stdin;
   }
   const copy = el('button', 'ai-mini-btn', { type: 'button', text: '复制命令和工作目录' });
   copy.onclick = () => {
-    const script = ['Set-Location -LiteralPath ' + quotePowerShell(p.cwd)];
-    if (p.stdin) script.push('$OutputEncoding = [System.Text.UTF8Encoding]::new($false)');
-    script.push((p.stdin ? quotePowerShell(p.stdin) + ' | ' : '') + command);
-    writeClip(script.join('\n')).then(() => toast('已复制'), e => toast(String(e), { error: true }));
+    writeClip(replayScript(p)).then(() => toast('已复制 PowerShell 命令'), e => toast(String(e), { error: true }));
   };
   const check = el('input', '', { type: 'checkbox' });
   const label = el('label', 'cli-remember');
@@ -139,7 +187,8 @@ function panel(p) {
       close.hidden = false;
       state.textContent = error ? '未完成' : r.stopped ? '已停止' : r.code === 0 ? '已完成' : '退出码 ' + (r.code ?? '未知');
       if (error) { summary.textContent = String(error); return; }
-      summary.append(el('p', '', { text: '已解决 ' + (r.resolved ?? '未知') + ' / ' + p.count + ' 条批注　·　工作目录内 ' + r.files.length + ' 个文件有变化' }));
+      const removed = r.removed ? '　·　已移除并记入历史 ' + r.removed + ' 条' : '';
+      summary.append(el('p', '', { text: '已解决 ' + (r.resolved ?? '未知') + ' / ' + p.count + ' 条批注' + removed + '　·　工作目录内 ' + r.files.length + ' 个文件有变化' }));
       if (r.files.length) {
         const details = el('details');
         details.append(el('summary', '', { text: '查看变动文件' }), el('pre', '', { text: r.files.map(f => f.kind + '　' + f.path).join('\n') }));
@@ -173,7 +222,7 @@ export async function runAi(cm) {
     }
     const valid = () => !cm.v.disposed && cm.path === path && (cm.v.dirty ? cm.v.text() : null) === text;
     if (!valid()) throw new Error('文档已变化，请重新选择工具');
-    const p = await invoke('ai_cli_prepare', { path, tool: lastTool, locs: cm.v.dirty ? {} : cm.aiLocs() });
+    const p = await invoke('ai_cli_prepare', { path, tool: lastTool, pageHash: cm.v.dirty ? null : cm.v.data.hash, locs: cm.v.dirty ? {} : cm.aiLocs() });
     pending = p.id;
     if (p.warning) toast(p.warning, { error: true });
     const answer = p.trusted ? { ok: true, remember: false } : await confirm(p);

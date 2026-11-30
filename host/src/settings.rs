@@ -258,10 +258,31 @@ pub fn load_strict(path: &std::path::Path) -> Result<(Value, Option<String>), St
     Ok(effective(&raw))
 }
 
-pub fn save_patch(path: &std::path::Path, patch: &Value) -> Result<(Value, Option<String>), String> {
+#[derive(serde::Deserialize)]
+pub struct TemplateEdit {
+    id: String,
+    original: Value,
+}
+
+impl TemplateEdit {
+    fn check(&self, raw: &Value, patch: &Value) -> Result<(), String> {
+        let current = &raw["ai"]["commandTemplates"][&self.id];
+        let edits = &patch["ai"]["commandTemplates"][&self.id];
+        if current == &self.original { return Ok(()); }
+        if let (Some(fields), true, true) = (edits.as_object(), self.original.is_object(), current.is_object()) {
+            if fields.iter().all(|(k, v)| current.get(k) == self.original.get(k) || current.get(k) == Some(v)) {
+                return Ok(());
+            }
+        }
+        Err("模板已被其他窗口或程序修改，请重新选择模板并核对".into())
+    }
+}
+
+pub fn save_patch(path: &std::path::Path, patch: &Value, expect: Option<&TemplateEdit>) -> Result<(Value, Option<String>), String> {
     check_patch(patch)?;
     for _ in 0..2 {
         let (mut raw, hash) = read_raw(path)?;
+        if let Some(edit) = expect { edit.check(&raw, patch)?; }
         merge(&mut raw, patch);
         let bytes = serde_json::to_vec_pretty(&raw).map_err(|e| e.to_string())?;
         if crate::docs::write_version(path, &bytes, hash.as_deref()).map_err(|e| format!("保存设置失败：{e}"))? {
@@ -401,7 +422,7 @@ mod tests {
         let f = dir.join("settings.json");
         let raw = json!({"future": [7], "comments": {"promptTemplate": "{if items}custom"}, "appearance": {"contentWidth": 1111}});
         std::fs::write(&f, serde_json::to_vec(&raw).unwrap()).unwrap();
-        let (applied, warning) = save_patch(&f, &json!({"editor":{"wordWrap":false}})).unwrap();
+        let (applied, warning) = save_patch(&f, &json!({"editor":{"wordWrap":false}}), None).unwrap();
         assert_eq!(applied["appearance"]["contentWidth"], 1111);
         assert_eq!(applied["comments"]["promptTemplate"], "");
         assert!(warning.unwrap().contains("comments.promptTemplate"));
@@ -409,7 +430,7 @@ mod tests {
         expected["editor"] = json!({"wordWrap":false});
         assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&f).unwrap()).unwrap(), expected);
         std::fs::write(&f, b"{ bad").unwrap();
-        assert!(save_patch(&f, &json!({"editor":{"wordWrap":true}})).is_err());
+        assert!(save_patch(&f, &json!({"editor":{"wordWrap":true}}), None).is_err());
         assert_eq!(std::fs::read(&f).unwrap(), b"{ bad");
         assert!(!crate::docs::write_version(&f, b"{}", None).unwrap());
         assert!(!crate::docs::write_version(&f, b"{}", Some("stale")).unwrap());

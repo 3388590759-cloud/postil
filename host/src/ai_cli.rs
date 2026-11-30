@@ -1,7 +1,5 @@
 //! 用户从批注栏发起的一次命令行审阅。预览由宿主保存，确认只能消费本窗口的同一份命令。
-use crate::{
-    cli::path_string, commands, comments, paths::Paths, review, settings, util::path_key, wm::core,
-};
+use crate::{cli::path_string, commands, comments, review, settings, util::path_key, wm::core};
 use notify::{EventKind, RecursiveMode, Watcher};
 use process_wrap::std::{CommandWrap, KillOnDrop};
 use serde::{Deserialize, Serialize};
@@ -25,6 +23,12 @@ struct Template {
     args: Vec<String>,
     #[serde(default)]
     stdin: String,
+    #[serde(
+        default,
+        rename = "outputEncoding",
+        skip_serializing_if = "Option::is_none"
+    )]
+    output_encoding: Option<String>,
 }
 
 fn template(id: &str, cfg: &Value) -> Result<Template, String> {
@@ -69,6 +73,7 @@ fn template(id: &str, cfg: &Value) -> Result<Template, String> {
         program: program.into(),
         args: args.iter().map(|s| s.to_string()).collect(),
         stdin: "{prompt}".into(),
+        output_encoding: None,
     })
 }
 
@@ -198,6 +203,7 @@ struct Plan {
     prompt: String,
     locs: HashMap<String, review::Loc>,
     file_hash: String,
+    output_encoding: &'static encoding_rs::Encoding,
 }
 
 #[derive(Default)]
@@ -234,11 +240,7 @@ fn context<R: Runtime>(
     };
     let file = fs::canonicalize(path).map_err(|e| e.to_string())?;
     let parent = file.parent().ok_or("文档缺少父目录")?;
-    let workspace = workspace
-        .as_ref()
-        .map(fs::canonicalize)
-        .transpose()
-        .map_err(|e| format!("工作区不可用：{e}"))?;
+    let workspace = workspace.and_then(|ws| fs::canonicalize(ws).ok());
     let cwd = workspace
         .as_deref()
         .filter(|ws| file.starts_with(ws))
@@ -258,18 +260,30 @@ pub async fn ai_cli_prepare<R: Runtime>(
     window: WebviewWindow<R>,
     path: String,
     tool: String,
-    locs: HashMap<String, review::Loc>,
+    mut locs: HashMap<String, review::Loc>,
+    page_hash: Option<String>,
 ) -> Result<Preview, String> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let label = window.label();
     let (file, cwd) = context(&app, label, &path)?;
-    let prompt = commands::review_prompt(app.clone(), path.clone(), locs.clone()).await?;
     let hash = file_hash(&file)?;
+    if page_hash.as_ref() != Some(&hash) {
+        locs.clear();
+    }
+    let prompt = commands::review_prompt(app.clone(), path, locs.clone()).await?;
+    if file_hash(&file)? != hash {
+        return Err("生成预览期间文档已变化，请重新预览".into());
+    }
     if prompt.count == 0 {
         return Err("没有待处理的批注".into());
     }
     let cfg = commands::get_settings(app.clone());
     let t = template(&tool, &cfg)?;
+    let output_encoding = match t.output_encoding.as_deref().unwrap_or("utf-8") {
+        "utf-8" => encoding_rs::UTF_8,
+        "gbk" => encoding_rs::GBK,
+        other => return Err(format!("不支持的命令行输出编码：{other}")),
+    };
     let (exe, prefix) = resolve(&t.program)?;
     let signature = json!([t, exe, prefix]).to_string();
     let scope = json!([tool, path_key(&cwd)]).to_string();
@@ -312,6 +326,7 @@ pub async fn ai_cli_prepare<R: Runtime>(
             prompt: prompt.text,
             locs,
             file_hash: hash,
+            output_encoding,
         },
     );
     Ok(preview)
@@ -375,22 +390,18 @@ pub async fn ai_cli_start<R: Runtime>(
         {
             return Err("请先确认本工具在当前工作区的命令".into());
         }
-        let prompt = commands::review_prompt(app.clone(), file, plan.locs.clone()).await?;
-        if prompt.text != plan.prompt || prompt.ids.into_iter().collect::<HashSet<_>>() != plan.ids
-        {
-            return Err("待处理批注已变化，请重新预览".into());
-        }
         if confirmed && remember {
             commands::set_settings(
                 app.clone(),
                 json!({"ai":{"commandTrust":{(&plan.trust_scope): &plan.signature}}}),
+                None,
             )
             .await?;
         }
-        let paths = core(&app).paths.clone();
+        let run_app = app.clone();
         let mode = settings::comment_storage(&cfg);
         let result =
-            tauri::async_runtime::spawn_blocking(move || run(plan, paths, mode, flag, output))
+            tauri::async_runtime::spawn_blocking(move || run(&run_app, plan, mode, flag, output))
                 .await
                 .map_err(|e| e.to_string())??;
         commands::review_synced(&app, Ok(result.1));
@@ -443,9 +454,11 @@ fn reader(
     mut pipe: impl Read + Send + 'static,
     stream: &'static str,
     buffer: Arc<Mutex<Buffer>>,
+    encoding: &'static encoding_rs::Encoding,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        let mut decoder = encoding_rs::UTF_8.new_decoder_without_bom_handling();
+        let mut decoder = encoding.new_decoder_without_bom_handling();
+        let mut warned = false;
         let mut buf = [0u8; 8192];
         loop {
             let n = match pipe.read(&mut buf) {
@@ -460,9 +473,20 @@ fn reader(
                 }
             };
             let mut s = String::with_capacity(decoder.max_utf8_buffer_length(n).unwrap());
-            let (_, consumed, _) = decoder.decode_to_string(&buf[..n], &mut s, n == 0);
+            let (_, consumed, malformed) = decoder.decode_to_string(&buf[..n], &mut s, n == 0);
             debug_assert_eq!(consumed, n);
-            buffer.lock().unwrap().push(stream, s);
+            let mut pending = buffer.lock().unwrap();
+            if malformed && !warned {
+                warned = true;
+                pending.push(
+                    "info",
+                    format!(
+                        "\n{stream} 含有无法按 {} 解码的字节，请核对工具的输出编码。\n",
+                        encoding.name()
+                    ),
+                );
+            }
+            pending.push(stream, s);
             if n == 0 {
                 break;
             }
@@ -470,30 +494,43 @@ fn reader(
     })
 }
 
-type Files = BTreeMap<PathBuf, (u64, Option<SystemTime>)>;
+#[derive(Default)]
+struct Snapshot {
+    files: BTreeMap<PathBuf, (u64, Option<SystemTime>)>,
+    unknown: HashSet<PathBuf>,
+}
 
-fn snapshot(root: &Path, cancel: Option<&AtomicBool>) -> (Files, bool) {
-    let mut files = BTreeMap::new();
-    let mut dirs = vec![root.to_owned()];
-    let mut partial = false;
+impl Snapshot {
+    fn confirms_absence(&self, path: &Path) -> bool {
+        !self.files.contains_key(path) && !path.ancestors().any(|p| self.unknown.contains(p))
+    }
+}
+
+fn snapshot(root: &Path, cancel: Option<&AtomicBool>) -> Snapshot {
+    let mut snapshot = Snapshot::default();
+    let mut dirs = vec![PathBuf::new()];
     while let Some(dir) = dirs.pop() {
-        let Ok(entries) = fs::read_dir(dir) else {
-            partial = true;
+        let Ok(entries) = fs::read_dir(root.join(&dir)) else {
+            snapshot.unknown.insert(dir);
             continue;
         };
         for entry in entries {
-            if cancel.is_some_and(|f| f.load(Ordering::Acquire)) || files.len() >= 200_000 {
-                return (files, true);
+            if cancel.is_some_and(|f| f.load(Ordering::Acquire)) || snapshot.files.len() >= 200_000
+            {
+                snapshot.unknown.insert(dir);
+                snapshot.unknown.extend(dirs);
+                return snapshot;
             }
             let Ok(entry) = entry else {
-                partial = true;
+                snapshot.unknown.insert(dir.clone());
                 continue;
             };
             if entry.file_name() == ".git" {
                 continue;
             }
+            let relative = dir.join(entry.file_name());
             let Ok(m) = entry.metadata() else {
-                partial = true;
+                snapshot.unknown.insert(relative);
                 continue;
             };
             #[cfg(windows)]
@@ -503,39 +540,40 @@ fn snapshot(root: &Path, cancel: Option<&AtomicBool>) -> (Files, bool) {
                     continue;
                 }
             }
-            let p = entry.path();
             if m.is_dir() {
-                dirs.push(p);
+                dirs.push(relative);
             } else if m.is_file() {
-                files.insert(
-                    p.strip_prefix(root).unwrap().to_owned(),
-                    (m.len(), m.modified().ok()),
-                );
+                snapshot
+                    .files
+                    .insert(relative, (m.len(), m.modified().ok()));
             }
         }
     }
-    (files, partial)
+    snapshot
 }
 
-fn changes(before: &Files, after: &Files, touched: &HashSet<PathBuf>) -> Vec<Value> {
+fn changes(before: &Snapshot, after: &Snapshot, touched: &HashSet<PathBuf>) -> Vec<Value> {
     let mut changes = Vec::new();
-    for (path, stamp) in after {
-        let previous = before.get(path);
+    for (path, stamp) in &after.files {
+        let previous = before.files.get(path);
+        if previous.is_none() && !before.confirms_absence(path) {
+            continue;
+        }
         if previous != Some(stamp) || touched.contains(path) {
             changes.push(
                 json!({"path":path, "kind": if previous.is_some() { "修改" } else { "新增" }}),
             );
         }
     }
-    for path in before.keys().filter(|p| !after.contains_key(*p)) {
+    for path in before.files.keys().filter(|p| after.confirms_absence(p)) {
         changes.push(json!({"path":path, "kind":"删除"}));
     }
     changes
 }
 
-fn run(
+fn run<R: Runtime>(
+    app: &AppHandle<R>,
     plan: Plan,
-    paths: Paths,
     mode: crate::inline::StorageMode,
     flag: Arc<AtomicBool>,
     output: Channel<Vec<Chunk>>,
@@ -543,12 +581,9 @@ fn run(
     let p = &plan.preview;
     let cwd = Path::new(&p.cwd);
     let doc = Path::new(&p.file);
-    let (before, partial_before) = snapshot(cwd, Some(&flag));
+    let before = snapshot(cwd, Some(&flag));
     if flag.load(Ordering::Acquire) {
         return Err("已停止，工具尚未启动".into());
-    }
-    if file_hash(&p.file)? != plan.file_hash {
-        return Err("准备期间文档已变化，请重新预览".into());
     }
     // 补上同长度且写回旧时间戳的覆盖。两端目录快照用于排除临时文件、识别新增和删除。
     let touched = Arc::new(Mutex::new(HashSet::new()));
@@ -595,13 +630,33 @@ fn run(
         .wrap(process_wrap::std::JobObject);
     #[cfg(unix)]
     command.wrap(process_wrap::std::ProcessGroup::leader());
+    let prompt = commands::current_review_prompt(app, doc, &plan.locs)?;
+    if prompt.text != plan.prompt || prompt.ids.into_iter().collect::<HashSet<_>>() != plan.ids {
+        return Err("待处理批注已变化，请重新预览".into());
+    }
+    if file_hash(&p.file)? != plan.file_hash {
+        return Err("准备期间文档已变化，请重新预览".into());
+    }
+    if flag.load(Ordering::Acquire) {
+        return Err("已停止，工具尚未启动".into());
+    }
     let mut child = command
         .wrap(KillOnDrop)
         .spawn()
         .map_err(|e| format!("启动 {} 失败：{e}", p.tool))?;
     let buffer = Arc::new(Mutex::new(Buffer::default()));
-    let stdout = reader(child.stdout().take().unwrap(), "stdout", buffer.clone());
-    let stderr = reader(child.stderr().take().unwrap(), "stderr", buffer.clone());
+    let stdout = reader(
+        child.stdout().take().unwrap(),
+        "stdout",
+        buffer.clone(),
+        plan.output_encoding,
+    );
+    let stderr = reader(
+        child.stderr().take().unwrap(),
+        "stderr",
+        buffer.clone(),
+        plan.output_encoding,
+    );
     let mut stdin = child.stdin().take().unwrap();
     let input = p.stdin.clone();
     let writer = thread::spawn(move || stdin.write_all(input.as_bytes()));
@@ -634,24 +689,32 @@ fn run(
             warnings.push(format!("工具未读完标准输入：{e}"));
         }
     }
-    let synced = review::sync_with(&paths, doc, mode).unwrap_or_else(|e| {
+    let paths = &core(app).paths;
+    let synced = review::sync_with(paths, doc, mode).unwrap_or_else(|e| {
         warnings.push(format!("同步审阅文件失败：{e}"));
         None
     });
-    let resolved = comments::load_with(&paths, doc, mode, false)
+    let counts = comments::load_with(paths, doc, mode, true)
         .map(|s| {
-            s.comments
+            let resolved = s
+                .comments
                 .iter()
                 .filter(|c| {
                     c["status"] == "resolved"
                         && c["id"].as_str().is_some_and(|id| plan.ids.contains(id))
                 })
-                .count()
+                .count();
+            let removed = s
+                .history
+                .iter()
+                .filter(|h| plan.ids.contains(&h.id) && h.reason == "removed-externally")
+                .count();
+            (resolved, removed)
         })
         .map_err(|e| warnings.push(format!("无法读取结束时的批注：{e}")))
         .ok();
-    let (after, partial_after) = snapshot(cwd, None);
-    if partial_before || partial_after {
+    let after = snapshot(cwd, None);
+    if !before.unknown.is_empty() || !after.unknown.is_empty() {
         warnings.push("目录部分不可读或超出 20 万文件，变动清单可能不完整".into());
     }
     if _watcher.is_err() || missed.load(Ordering::Relaxed) {
@@ -659,7 +722,7 @@ fn run(
     }
     let files = changes(&before, &after, &touched.lock().unwrap());
     Ok((
-        json!({ "stopped": stopped, "code":status.code(), "files":files, "resolved":resolved, "warnings":warnings }),
+        json!({ "stopped": stopped, "code":status.code(), "files":files, "resolved":counts.map(|c| c.0), "removed":counts.map(|c| c.1), "warnings":warnings }),
         synced,
     ))
 }

@@ -396,11 +396,11 @@ pub fn get_settings<R: Runtime>(app: AppHandle<R>) -> Value {
 
 /// 修改设置：patch 深度合并进现有设置，写盘，通知所有窗口。超出范围、不能静默改回默认值的（太长的提示词模板）直接拒绝
 #[tauri::command]
-pub async fn set_settings<R: Runtime>(app: AppHandle<R>, patch: Value) -> Result<Value, String> {
+pub async fn set_settings<R: Runtime>(app: AppHandle<R>, patch: Value, expect_template: Option<crate::settings::TemplateEdit>) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let c = core(&app);
         let _guard = c.settings_io.lock().unwrap_or_else(|e| e.into_inner());
-        let (value, warning) = crate::settings::save_patch(&c.paths.settings_file(), &patch)?;
+        let (value, warning) = crate::settings::save_patch(&c.paths.settings_file(), &patch, expect_template.as_ref())?;
         Ok(commit_settings(&app, value, warning).settings)
     }).await.map_err(|e| e.to_string())?
 }
@@ -714,22 +714,17 @@ pub fn review_synced<R: Runtime>(app: &AppHandle<R>, r: Result<Option<crate::rev
 /// 先同步审阅文件：刚在外部勾上的条目可能还没等到监视器同步，提示词里只留真正待处理的；同步不了就不生成
 #[tauri::command]
 pub async fn review_prompt<R: Runtime>(app: AppHandle<R>, path: String, locs: HashMap<String, crate::review::Loc>) -> Result<crate::review::Prompt, String> {
-    let c = core(&app);
-    let paths = c.paths.clone();
-    let (tpl, global_mode, cfg) = {
-        let s = c.settings.lock().unwrap_or_else(|e| e.into_inner());
-        (crate::settings::prompt_template(&s), crate::settings::comment_storage(&s), s.clone())
-    };
-    let (synced, p) = tauri::async_runtime::spawn_blocking(move || {
-        let doc = Path::new(&path);
-        let s = crate::review::sync_with(&paths, doc, global_mode).map_err(|e| format!("同步审阅文件失败：{e}。为免交办已经处理过的批注，没有生成提示词"))?;
-        let mcp_on = crate::settings::mcp_hint_active(&cfg);
-        crate::review::prompt_with_mcp(&paths, doc, global_mode, &locs, &tpl, mcp_on).map(|p| (s, p))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    review_synced(&app, Ok(synced));
-    Ok(p)
+    tauri::async_runtime::spawn_blocking(move || current_review_prompt(&app, Path::new(&path), &locs))
+        .await.map_err(|e| e.to_string())?
+}
+
+pub(crate) fn current_review_prompt<R: Runtime>(app: &AppHandle<R>, doc: &Path, locs: &HashMap<String, crate::review::Loc>) -> Result<crate::review::Prompt, String> {
+    let paths = &core(app).paths;
+    let cfg = get_settings(app.clone());
+    let mode = crate::settings::comment_storage(&cfg);
+    let synced = crate::review::sync_with(paths, doc, mode).map_err(|e| format!("同步审阅文件失败：{e}。为免交办已经处理过的批注，没有生成提示词"))?;
+    review_synced(app, Ok(synced));
+    crate::review::prompt_with_mcp(paths, doc, mode, locs, &crate::settings::prompt_template(&cfg), crate::settings::mcp_hint_active(&cfg))
 }
 
 /// 生成审阅文件（F5.1 ②）；force：同名文件不是 Postil 生成的也覆盖
