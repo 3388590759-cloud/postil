@@ -1,6 +1,6 @@
 [package]
 name = "postil"
-version = "0.6.3"
+version = "0.6.4"
 description = "Postil：Markdown 阅读、页边批注与 AI 协作"
 license = "GPL-3.0-only"
 edition = "2021"
@@ -28,6 +28,9 @@ notify = { version = "8.2", default-features = false }
 # 导出（F8）：CDP 返回的 PDF / 截图 Base64 解码，长图分片拼接与剪贴板 DIB 转换（均已在依赖树内）
 base64 = "0.23"
 png = "0.18"
+# MCP Server（F5）：官方 Rust SDK（stdio 传输）与保注释的 TOML 编辑（Codex config.toml 一键配置）
+rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io"] }
+toml_edit = "0.25"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

@@ -34,6 +34,8 @@ pub const EV_DOCS_CHANGED: &str = "postil://docs-changed";
 pub const EV_WATCH_STATUS: &str = "postil://watch-status";
 /// 文件夹树展开着的文件夹里有变化（F9-02）：窗口重新列出这些文件夹，标出新增和修改的文件
 pub const EV_TREE: &str = "postil://tree-changed";
+/// MCP 进程经由主进程向页面发出的同步查询请求（阅读上下文、批注实时定位、WebView 渲染校验）
+pub const EV_MCP_REQ: &str = "postil://mcp-request";
 
 const DEFAULT_W: f64 = 1120.0;
 const DEFAULT_H: f64 = 800.0;
@@ -509,6 +511,18 @@ fn deliver_open<R: Runtime>(app: &AppHandle<R>, label: &str, tabs: Vec<TabState>
 }
 
 fn deliver_activate<R: Runtime>(app: &AppHandle<R>, label: &str, path: &str, jump: Option<u32>) {
+    deliver_activate_ext(app, label, path, jump, None, None, None);
+}
+
+fn deliver_activate_ext<R: Runtime>(
+    app: &AppHandle<R>,
+    label: &str,
+    path: &str,
+    jump: Option<u32>,
+    heading: Option<String>,
+    comment_id: Option<String>,
+    mode: Option<String>,
+) {
     let core = core(app);
     let ready = {
         let mut st = core.lock();
@@ -520,6 +534,17 @@ fn deliver_activate<R: Runtime>(app: &AppHandle<R>, label: &str, path: &str, jum
                     if jump.is_some() {
                         w.tabs[i].jump = jump;
                     }
+                    if let Some(ref m) = mode {
+                        if MODES.contains(&m.as_str()) {
+                            w.tabs[i].mode = m.clone();
+                        }
+                    }
+                    if let Some(ref h) = heading {
+                        w.tabs[i].extra.insert("mcpHeading".into(), json!(h));
+                    }
+                    if let Some(ref cid) = comment_id {
+                        w.tabs[i].extra.insert("mcpCommentId".into(), json!(cid));
+                    }
                 }
                 false
             }
@@ -528,8 +553,247 @@ fn deliver_activate<R: Runtime>(app: &AppHandle<R>, label: &str, path: &str, jum
         }
     };
     if ready {
-        emit_to(app, label, EV_ACTIVATE, json!({ "path": path, "jump": jump }));
+        emit_to(
+            app,
+            label,
+            EV_ACTIVATE,
+            json!({ "path": path, "jump": jump, "heading": heading, "commentId": comment_id, "mode": mode }),
+        );
     }
+}
+
+// ---------------------------------------------------------------------------
+// MCP IPC 桥接（PRD F5-01、§8.5）
+
+/// MCP `open_document`：在主进程中打开或切换到指定文档，并定位到行号 / 标题 / 批注 / 视图模式
+pub fn mcp_open_document<R: Runtime>(app: &AppHandle<R>, req: crate::ipc::OpenDocReq) -> Result<serde_json::Value, String> {
+    let p = Path::new(&req.path);
+    if !p.is_file() {
+        return Err(format!("找不到文件：{}", req.path));
+    }
+    if let Some(dir) = p.parent() {
+        let _ = app.asset_protocol_scope().allow_directory(dir, true);
+    }
+    let core = core(app);
+    let hit = core.lock().find_open(&req.path);
+    if let Some((label, _)) = hit {
+        deliver_activate_ext(app, &label, &req.path, req.line, req.heading, req.comment_id, req.mode);
+        if let Some(w) = app.get_webview_window(&label) {
+            platform::bring_to_front(&w);
+        }
+        return Ok(json!({ "window": label, "alreadyOpen": true }));
+    }
+    let mut tab = make_tab(&core, &req.path, req.line);
+    if let Some(ref m) = req.mode {
+        if MODES.contains(&m.as_str()) {
+            tab.mode = m.clone();
+        }
+    }
+    if let Some(ref h) = req.heading {
+        tab.extra.insert("mcpHeading".into(), json!(h));
+    }
+    if let Some(ref cid) = req.comment_id {
+        tab.extra.insert("mcpCommentId".into(), json!(cid));
+    }
+    let target = {
+        let st = core.lock();
+        st.focus.iter().find(|l| st.win(l).is_some()).cloned()
+    };
+    let label = if let Some(l) = target {
+        deliver_open(app, &l, vec![tab], None);
+        if let Some(w) = app.get_webview_window(&l) {
+            platform::bring_to_front(&w);
+        }
+        l
+    } else {
+        create_window(app, WinInit { tabs: vec![tab], active: Some(0), ..WinInit::empty(true) })?
+    };
+    Ok(json!({ "window": label, "alreadyOpen": false }))
+}
+
+/// MCP `list_documents` / `resources/list`：返回所有窗口中已打开的文档与工作区（当前焦点窗口与激活标签排最前）
+pub fn mcp_list_state<R: Runtime>(app: &AppHandle<R>) -> serde_json::Value {
+    let core = core(app);
+    let st = core.lock();
+    let mut win_order: Vec<&Win> = Vec::new();
+    for l in &st.focus {
+        if let Some(w) = st.win(l) {
+            win_order.push(w);
+        }
+    }
+    for w in &st.windows {
+        if !st.focus.contains(&w.label) {
+            win_order.push(w);
+        }
+    }
+    let mut open_files: Vec<String> = Vec::new();
+    let mut seen_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut workspaces: Vec<String> = Vec::new();
+    let mut seen_ws: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut active: Option<String> = None;
+
+    for w in win_order {
+        if let Some(ai) = w.active {
+            if let Some(p) = w.tabs.get(ai).and_then(|t| t.path.as_ref()) {
+                if active.is_none() {
+                    active = Some(p.clone());
+                }
+                if seen_files.insert(crate::util::path_key(p)) {
+                    open_files.push(p.clone());
+                }
+            }
+        }
+        for t in &w.tabs {
+            if let Some(p) = &t.path {
+                if seen_files.insert(crate::util::path_key(p)) {
+                    open_files.push(p.clone());
+                }
+            }
+        }
+        if let Some(ws) = &w.workspace {
+            if seen_ws.insert(crate::util::path_key(ws)) {
+                workspaces.push(ws.clone());
+            }
+        }
+    }
+    json!({
+        "openFiles": open_files,
+        "workspaces": workspaces,
+        "active": active,
+    })
+}
+
+/// MCP 写入批注后的实时广播与轻提示
+pub fn mcp_notify_comments<R: Runtime>(
+    app: &AppHandle<R>,
+    path: String,
+    updated_doc: bool,
+    author: Option<String>,
+    action: Option<String>,
+) {
+    app.state::<Arc<crate::watch::Watch>>().resync();
+    if updated_doc {
+        broadcast(app, EV_DOCS_CHANGED, json!({ "paths": [&path] }), None);
+    }
+    broadcast(app, EV_COMMENTS, json!({ "paths": [&path] }), None);
+    let who = author.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("AI");
+    let verb = match action.as_deref() {
+        Some("add") => "新增了批注",
+        Some("reply") => "回复了批注",
+        Some("resolve") => "解决了批注",
+        Some("reopen") => "重新打开了批注",
+        Some("delete") => "删除了批注",
+        _ => "更新了批注",
+    };
+    let key = crate::util::path_key(&path);
+    let targets: Vec<String> = {
+        let c = core(app);
+        let st = c.lock();
+        st.windows
+            .iter()
+            .filter(|w| {
+                w.ready
+                    && w.active
+                        .and_then(|i| w.tabs.get(i))
+                        .and_then(|t| t.path.as_deref())
+                        .is_some_and(|p| crate::util::path_key(p) == key)
+            })
+            .map(|w| w.label.clone())
+            .collect()
+    };
+    let msg = format!("{who} {verb}");
+    for l in targets {
+        toast(app, &l, &msg, false);
+    }
+}
+
+fn pick_ready_window<R: Runtime>(app: &AppHandle<R>, path: Option<&str>) -> Option<String> {
+    let c = core(app);
+    let st = c.lock();
+    let key = path.map(crate::util::path_key);
+    for l in &st.focus {
+        if let Some(w) = st.win(l) {
+            if w.ready && key.as_deref().is_none_or(|k| w.find_tab(k).is_some()) {
+                return Some(w.label.clone());
+            }
+        }
+    }
+    for w in &st.windows {
+        if w.ready && key.as_deref().is_none_or(|k| w.find_tab(k).is_some()) {
+            return Some(w.label.clone());
+        }
+    }
+    None
+}
+
+async fn mcp_rpc<R: Runtime>(
+    app: &AppHandle<R>,
+    label: &str,
+    mut payload: serde_json::Value,
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static RPC_SEQ: AtomicU64 = AtomicU64::new(1);
+    let id = format!("mcp-rpc-{}", RPC_SEQ.fetch_add(1, Ordering::Relaxed));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    {
+        let c = core(app);
+        c.pending_rpc.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), tx);
+    }
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("id".into(), json!(id));
+    }
+    emit_to(app, label, EV_MCP_REQ, payload);
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(_)) => Err("目标窗口在返回结果前已关闭".into()),
+        Err(_) => {
+            core(app).pending_rpc.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            Err("等待 Postil 页面响应超时".into())
+        }
+    }
+}
+
+/// MCP `get_reader_context`：向当前焦点窗口查询阅读器上下文
+pub async fn mcp_reader_context<R: Runtime>(app: &AppHandle<R>) -> Result<serde_json::Value, String> {
+    let Some(label) = pick_ready_window(app, None) else {
+        return Ok(json!({
+            "running": true,
+            "open": false,
+            "path": null,
+            "mode": null,
+            "dirty": false,
+            "workspace": null,
+            "viewport": null,
+            "heading": null,
+            "visibleHeadings": [],
+            "selection": null,
+            "activeCommentId": null,
+        }));
+    };
+    mcp_rpc(app, &label, json!({ "kind": "readerContext" }), std::time::Duration::from_secs(3)).await
+}
+
+/// MCP `get_comments`：向已打开该文档的窗口查询阅读视图最新重定位结果
+pub async fn mcp_comment_locs<R: Runtime>(app: &AppHandle<R>, path: &str) -> Result<serde_json::Value, String> {
+    let Some(label) = pick_ready_window(app, Some(path)) else {
+        return Ok(json!({}));
+    };
+    mcp_rpc(app, &label, json!({ "kind": "commentLocs", "path": path }), std::time::Duration::from_secs(2)).await
+}
+
+/// MCP `validate_document`：向就绪窗口请求内存中的 Mermaid / KaTeX 渲染校验
+pub async fn mcp_validate_render<R: Runtime>(app: &AppHandle<R>, path: &str, text: &str) -> Result<serde_json::Value, String> {
+    let Some(label) = pick_ready_window(app, None) else {
+        return Ok(json!({ "checked": false, "issues": [] }));
+    };
+    mcp_rpc(
+        app,
+        &label,
+        json!({ "kind": "validateRender", "path": path, "text": text }),
+        std::time::Duration::from_secs(6),
+    )
+    .await
 }
 
 #[derive(Serialize)]

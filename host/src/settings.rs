@@ -38,6 +38,12 @@ pub fn defaults() -> Value {
             "contentWidth": 860,
             // 宽表格横向滚动时冻结首列（F12-03）
             "freezeFirstColumn": false
+        },
+        "ai": {
+            // AI 工具作者显示名重命名（F4.1、F5-03）：键为工具标识（如 claude-code、codex、cursor），空字符串表示沿用默认名
+            "agentNames": {},
+            // 提示词里的 MCP 提醒（§8.4）：auto 已配置任意 AI 工具的 MCP 时启用 · always 总是启用 · never 关闭
+            "promptMcpHint": "auto"
         }
     })
 }
@@ -156,7 +162,45 @@ pub fn sanitize(v: &mut Value) {
     if !ap.get("freezeFirstColumn").is_some_and(Value::is_boolean) {
         ap.insert("freezeFirstColumn".into(), def["appearance"]["freezeFirstColumn"].clone());
     }
+    if !out["ai"].is_object() {
+        out["ai"] = def["ai"].clone();
+    }
+    let ai = out["ai"].as_object_mut().expect("ai 是对象");
+    let mut clean_names = Map::new();
+    if let Some(m) = ai.get("agentNames").and_then(Value::as_object) {
+        for (k, val) in m {
+            if clean_names.len() >= 50 {
+                break;
+            }
+            let key: String = k.trim().chars().filter(|c| !c.is_control()).take(64).collect();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(s) = val.as_str() {
+                let name: String = s.trim().chars().filter(|c| !c.is_control()).take(40).collect();
+                clean_names.insert(key, json!(name));
+            }
+        }
+    }
+    ai.insert("agentNames".into(), Value::Object(clean_names));
+    if !ai.get("promptMcpHint").and_then(Value::as_str).is_some_and(|s| ["auto", "always", "never"].contains(&s)) {
+        ai.insert("promptMcpHint".into(), def["ai"]["promptMcpHint"].clone());
+    }
     *v = out;
+}
+
+/// 设置里的提示词 MCP 提醒开关（auto | always | never）
+pub fn prompt_mcp_hint(v: &Value) -> &str {
+    v.get("ai").and_then(|a| a.get("promptMcpHint")).and_then(Value::as_str).unwrap_or("auto")
+}
+
+/// 判断提示词模板变量 `{mcp}` 当前是否应启用（PRD §8.4）
+pub fn mcp_hint_active(v: &Value) -> bool {
+    match prompt_mcp_hint(v) {
+        "always" => true,
+        "never" => false,
+        _ => crate::ai_config::any_configured(),
+    }
 }
 
 /// 设置里的提示词模板（空字符串表示默认模板）
@@ -416,5 +460,32 @@ mod tests {
         assert!(load_strict(&f).unwrap_err().contains("JSON 对象"));
 
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ai_settings_defaults_and_sanitize() {
+        let mut v = Value::Null;
+        sanitize(&mut v);
+        assert_eq!(v["ai"], json!({ "agentNames": {}, "promptMcpHint": "auto" }));
+        assert_eq!(prompt_mcp_hint(&v), "auto");
+
+        let mut c = json!({
+            "ai": {
+                "agentNames": { "claude-code": "  架构评审 AI\n", "codex": 123, "": "ignored" },
+                "promptMcpHint": "always"
+            }
+        });
+        sanitize(&mut c);
+        assert_eq!(c["ai"]["agentNames"], json!({ "claude-code": "架构评审 AI" }));
+        assert_eq!(c["ai"]["promptMcpHint"], json!("always"));
+        assert!(mcp_hint_active(&c));
+
+        let mut off = json!({ "ai": { "promptMcpHint": "never" } });
+        sanitize(&mut off);
+        assert!(!mcp_hint_active(&off));
+
+        let mut bad = json!({ "ai": { "promptMcpHint": "invalid", "agentNames": "not-obj" } });
+        sanitize(&mut bad);
+        assert_eq!(bad["ai"], json!({ "agentNames": {}, "promptMcpHint": "auto" }));
     }
 }

@@ -208,6 +208,8 @@ pub struct Core {
     pub settings_io: Mutex<()>,
     /// 本次启动时数据目录还没有任何会话或文件记录（用于 F13-01 首次启动自动打开欢迎文档）
     fresh_install: AtomicBool,
+    /// Rust → 前端（WebView）的一次性异步请求等待表（MCP 查询阅读上下文、锚点定位、渲染校验用）
+    pub pending_rpc: Mutex<HashMap<String, tokio::sync::oneshot::Sender<serde_json::Value>>>,
     state: Mutex<State>,
     saver: Mutex<Option<Sender<()>>>,
     write_lock: Mutex<()>,
@@ -278,6 +280,7 @@ impl Core {
             settings: Mutex::new(settings),
             settings_io: Mutex::new(()),
             fresh_install: AtomicBool::new(fresh),
+            pending_rpc: Mutex::new(HashMap::new()),
             state: Mutex::new(st),
             saver: Mutex::new(None),
             write_lock: Mutex::new(()),

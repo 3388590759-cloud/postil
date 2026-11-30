@@ -1,20 +1,56 @@
-//! 单实例与本地 IPC（F1-02）
+//! 单实例与本地 IPC（F1-02、F5-01）
 //!
 //! - 实例锁：命名互斥体 `Local\postil-<会话>-<哈希>`，持有者是主进程。哈希取自数据目录和用户名，
 //!   所以测试用的隔离数据目录不会和用户自己的实例互相干扰。
-//! - 通道：命名管道 `\\.\pipe\postil-<会话>-<哈希>`，每条消息一行 JSON。0.6 的 `postil mcp`
-//!   也走这条通道和正在运行的应用同步。
+//! - 通道：命名管道 `\\.\pipe\postil-<会话>-<哈希>`，每条消息一行 JSON。`postil mcp` 子进程
+//!   也复用这条通道与正在运行的主进程同步（刷新批注、打开并定位文档、读取阅读上下文、调用渲染校验）。
 //! - 后启动的进程把打开请求交给主进程后立即退出；交之前调用 `AllowSetForegroundWindow`，
 //!   让主进程有权把窗口带到前台。
 use crate::cli::OpenRequest;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::path::Path;
+use std::time::Duration;
+
+/// MCP `open_document`（PRD §8.5）通过本地 IPC 交给主进程的定位请求
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenDocReq {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Request {
     Open(OpenRequest),
     Ping,
+    OpenDocument(OpenDocReq),
+    ListState,
+    NotifyComments {
+        path: String,
+        #[serde(default)]
+        updated_doc: bool,
+        #[serde(default)]
+        author: Option<String>,
+        #[serde(default)]
+        action: Option<String>,
+    },
+    GetReaderContext,
+    GetCommentLocs {
+        path: String,
+    },
+    ValidateRender {
+        path: String,
+        text: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -24,6 +60,18 @@ pub struct Response {
     pub error: Option<String>,
     #[serde(default)]
     pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+impl Response {
+    fn ok(data: Option<Value>) -> Self {
+        Self { ok: true, error: None, pid: std::process::id(), data }
+    }
+
+    fn err(msg: impl Into<String>) -> Self {
+        Self { ok: false, error: Some(msg.into()), pid: std::process::id(), data: None }
+    }
 }
 
 pub fn instance_key(data_dir: &Path) -> String {
@@ -49,7 +97,7 @@ mod imp {
     use std::fs::OpenOptions;
     use std::io::{BufRead, BufReader, Write};
     use std::os::windows::io::AsRawHandle;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     use tauri::{AppHandle, Runtime};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
@@ -101,6 +149,53 @@ mod imp {
 
     pub fn pipe_name(key: &str) -> String {
         format!(r"\\.\pipe\{key}")
+    }
+
+    /// 通用一次性本地 IPC 调用（`postil mcp` 与主进程通信用）。
+    /// 主进程未运行时返回 `Ok(None)`，由调用方平滑回退到独立磁盘模式。
+    pub fn call(key: &str, req: &Request, timeout: Duration) -> Result<Option<Response>, String> {
+        let name = pipe_name(key);
+        let wname = crate::platform::wide(&name);
+        let msg = serde_json::to_string(req).map_err(|e| e.to_string())? + "\n";
+        let allow_fg = matches!(req, Request::Open(_) | Request::OpenDocument(_));
+        let deadline = Instant::now() + timeout;
+        loop {
+            match OpenOptions::new().read(true).write(true).open(&name) {
+                Ok(mut f) => {
+                    if allow_fg {
+                        unsafe {
+                            let mut pid = 0u32;
+                            if GetNamedPipeServerProcessId(f.as_raw_handle() as HANDLE, &mut pid) != 0 {
+                                AllowSetForegroundWindow(pid);
+                            }
+                        }
+                    }
+                    f.write_all(msg.as_bytes()).map_err(|e| e.to_string())?;
+                    let _ = f.flush();
+                    let mut line = String::new();
+                    BufReader::new(&f).read_line(&mut line).map_err(|e| e.to_string())?;
+                    if line.trim().is_empty() {
+                        return Err("主进程未返回回复".into());
+                    }
+                    let resp: Response = serde_json::from_str(line.trim()).map_err(|e| format!("无法解析回复：{e}"))?;
+                    return Ok(Some(resp));
+                }
+                Err(e) if e.raw_os_error() == Some(2) => {
+                    // ERROR_FILE_NOT_FOUND：主进程未运行
+                    return Ok(None);
+                }
+                Err(e) if e.raw_os_error() == Some(231) => {
+                    // ERROR_PIPE_BUSY：等待空闲管道实例
+                    if Instant::now() >= deadline {
+                        return Err("等待主进程响应超时".into());
+                    }
+                    unsafe {
+                        WaitNamedPipeW(wname.as_ptr(), 200);
+                    }
+                }
+                Err(e) => return Err(format!("连接 Postil 主进程失败：{e}")),
+            }
+        }
     }
 
     pub fn forward(key: &str, req: &OpenRequest, lock: Lock) -> Result<Forwarded, String> {
@@ -175,16 +270,38 @@ mod imp {
 
     async fn handle<R: Runtime>(app: AppHandle<R>, client: NamedPipeServer) -> std::io::Result<()> {
         let (r, mut w) = tokio::io::split(client);
-        let mut reader = tokio::io::BufReader::new(r.take(4 * 1024 * 1024));
+        // 放宽至 16 MB，支持 ValidateRender 传入大文档正文
+        let mut reader = tokio::io::BufReader::new(r.take(16 * 1024 * 1024));
         let mut line = String::new();
         reader.read_line(&mut line).await?;
         let resp = match serde_json::from_str::<Request>(line.trim()) {
             Ok(Request::Open(req)) => match crate::wm::open(&app, req, None) {
-                Ok(()) => Response { ok: true, error: None, pid: std::process::id() },
-                Err(e) => Response { ok: false, error: Some(e), pid: std::process::id() },
+                Ok(()) => Response::ok(None),
+                Err(e) => Response::err(e),
             },
-            Ok(Request::Ping) => Response { ok: true, error: None, pid: std::process::id() },
-            Err(e) => Response { ok: false, error: Some(format!("无法解析请求：{e}")), pid: std::process::id() },
+            Ok(Request::Ping) => Response::ok(None),
+            Ok(Request::OpenDocument(req)) => match crate::wm::mcp_open_document(&app, req) {
+                Ok(data) => Response::ok(Some(data)),
+                Err(e) => Response::err(e),
+            },
+            Ok(Request::ListState) => Response::ok(Some(crate::wm::mcp_list_state(&app))),
+            Ok(Request::NotifyComments { path, updated_doc, author, action }) => {
+                crate::wm::mcp_notify_comments(&app, path, updated_doc, author, action);
+                Response::ok(None)
+            }
+            Ok(Request::GetReaderContext) => match crate::wm::mcp_reader_context(&app).await {
+                Ok(data) => Response::ok(Some(data)),
+                Err(e) => Response::err(e),
+            },
+            Ok(Request::GetCommentLocs { path }) => match crate::wm::mcp_comment_locs(&app, &path).await {
+                Ok(data) => Response::ok(Some(data)),
+                Err(e) => Response::err(e),
+            },
+            Ok(Request::ValidateRender { path, text }) => match crate::wm::mcp_validate_render(&app, &path, &text).await {
+                Ok(data) => Response::ok(Some(data)),
+                Err(e) => Response::err(e),
+            },
+            Err(e) => Response::err(format!("无法解析请求：{e}")),
         };
         let mut out = serde_json::to_string(&resp).unwrap_or_default();
         out.push('\n');
@@ -206,6 +323,10 @@ mod imp {
         Role::Primary(Lock)
     }
 
+    pub fn call(_key: &str, _req: &Request, _timeout: Duration) -> Result<Option<Response>, String> {
+        Ok(None)
+    }
+
     pub fn forward(_key: &str, _req: &OpenRequest, lock: Lock) -> Result<Forwarded, String> {
         Ok(Forwarded::BecamePrimary(lock))
     }
@@ -213,4 +334,4 @@ mod imp {
     pub fn serve<R: Runtime>(_app: AppHandle<R>, _key: String) {}
 }
 
-pub use imp::{acquire, forward, serve, Lock};
+pub use imp::{acquire, call, forward, serve, Lock};

@@ -7,7 +7,7 @@
 import { el } from './util.js';
 import { showMenu } from './menu.js';
 import { ui } from './comments.js';
-import { cardEl, bindCards } from './cards.js';
+import { cardEl, bindCards, agentNamesSig } from './cards.js';
 import { mermaidId } from './anchor.js';
 import { aiBar, onAiBar, reviewMenu, storageMenu } from './handoff.js';
 
@@ -220,7 +220,7 @@ export class Rail {
     const cm = this.cm;
     const r = cm.loc.get(c.id);
     const ed = cm.editing && cm.editing.id === c.id ? `${cm.editing.mode}:${cm.editing.mid || ''}` : '';
-    const sig = JSON.stringify([c, ed, r ? r.exact : null, !!r]);
+    const sig = JSON.stringify([c, ed, r ? r.exact : null, !!r, agentNamesSig()]);
     const old = this.cards.get(c.id);
     // 激活只切换类名，不重画（保留焦点，点击不会落空）
     if (old && old.sig === sig) { old.el.classList.toggle('active', c.id === cm.active); return old.el; }

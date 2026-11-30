@@ -451,7 +451,7 @@ fn blank_desc(it: &Item) -> Option<String> {
 // ---------------------------------------------------------------------------
 // 提示词模板（PRD §8.4）
 
-/// 默认的提示词模板（PRD §8.4）。`{if mcp}` 在 0.6 的 MCP Server 之前一直为假
+/// 默认的提示词模板（PRD §8.4）。`{if mcp}` 在已配置 AI 工具 MCP（或 `ai.promptMcpHint = "always"`）时自动启用
 pub const DEFAULT_TEMPLATE: &str = "\
 请根据下面的审阅意见修改文件 {file}。
 要求：逐条处理；只改动和意见相关的内容；提问类意见只需要回答，不一定要改原文；处理完后逐条说明你是怎么改的（带上方括号里的编号）。
@@ -862,15 +862,14 @@ fn item_scope(it: &Item) -> Scope {
     s
 }
 
-fn top_scope(doc: &Path, g: &Groups) -> Scope {
+fn top_scope(doc: &Path, g: &Groups, mcp_on: bool) -> Scope {
     let mut s = Scope::new();
     let list = |v: &[Item]| Val::L(v.iter().map(item_scope).collect());
     s.insert("file", Val::S(crate::cli::path_string(doc)));
     s.insert("name", Val::S(doc_name(doc)));
     s.insert("dir", Val::S(doc.parent().map(crate::cli::path_string).unwrap_or_default()));
     s.insert("count", Val::S(g.len().to_string()));
-    // MCP Server（F5，0.6）之前一直为假
-    s.insert("mcp", Val::B(false));
+    s.insert("mcp", Val::B(mcp_on));
     s.insert("must", list(&g.must));
     s.insert("suggestions", list(&g.suggestions));
     s.insert("questions", list(&g.questions));
@@ -893,12 +892,25 @@ pub struct Prompt {
 }
 
 /// 复制为提示词（F5.1 ①）：待处理的批注按优先级整理成一份修改意见清单（支持旁路与原文两种存储模式）
+#[cfg(test)]
 pub fn prompt_with(
     paths: &crate::paths::Paths,
     doc: &Path,
     global_default: crate::inline::StorageMode,
     locs: &HashMap<String, Loc>,
     template: &str,
+) -> Result<Prompt, String> {
+    prompt_with_mcp(paths, doc, global_default, locs, template, false)
+}
+
+/// 复制为提示词（带 `{mcp}` 开关，F5-04 + PRD §8.4）
+pub fn prompt_with_mcp(
+    paths: &crate::paths::Paths,
+    doc: &Path,
+    global_default: crate::inline::StorageMode,
+    locs: &HashMap<String, Loc>,
+    template: &str,
+    mcp_on: bool,
 ) -> Result<Prompt, String> {
     let snap = comments::load_with(paths, doc, global_default, false)?;
     let g = group(build(doc, &snap.comments, locs));
@@ -914,7 +926,7 @@ pub fn prompt_with(
             Err(e) => (compile(DEFAULT_TEMPLATE).map_err(|e| format!("默认模板有误：{e}"))?, Some(e)),
         }
     };
-    Ok(Prompt { text: tpl.render(top_scope(doc, &g)), count, template_error })
+    Ok(Prompt { text: tpl.render(top_scope(doc, &g, mcp_on)), count, template_error })
 }
 
 #[cfg(test)]
@@ -1734,7 +1746,13 @@ mod tests {
         let t = compile("A{if must}\n{each must}\n- {n}. {id}\n{/each}\n{/if}\nB {name}{if !mcp}无{else}有{/if} {count} {must} {不是变量}").unwrap();
         let g = Groups { must: vec![Item { id: "c_a".into(), ..Default::default() }, Item { id: "c_b".into(), ..Default::default() }], ..Default::default() };
         // 只有块标签的行整行去掉；{n} 连续编号；认不出的花括号原样输出
-        assert_eq!(t.render(top_scope(Path::new(r"C:\d\a.md"), &g)), "A\n- 1. c_a\n- 2. c_b\nB a.md无 2 2 {不是变量}");
+        assert_eq!(t.render(top_scope(Path::new(r"C:\d\a.md"), &g, false)), "A\n- 1. c_a\n- 2. c_b\nB a.md无 2 2 {不是变量}");
+        assert_eq!(t.render(top_scope(Path::new(r"C:\d\a.md"), &g, true)), "A\n- 1. c_a\n- 2. c_b\nB a.md有 2 2 {不是变量}");
+        // 默认模板在 mcp = true 时启用 MCP 工具说明，false 时不输出
+        let d_off = compile(DEFAULT_TEMPLATE).unwrap().render(top_scope(Path::new(r"C:\d\a.md"), &g, false));
+        let d_on = compile(DEFAULT_TEMPLATE).unwrap().render(top_scope(Path::new(r"C:\d\a.md"), &g, true));
+        assert!(!d_off.contains("Postil MCP"), "{d_off}");
+        assert!(d_on.contains("Postil MCP") && d_on.contains("reply_comment") && d_on.contains("resolve_comment"), "{d_on}");
         // 多行的值：后面几行接着当前行的缩进
         let mut out = String::from("x\n   原文：");
         push_value(&mut out, "第一行\n第二行");
@@ -2145,10 +2163,10 @@ mod tests {
         assert!(s.contains("：修改建议") && !s.contains("删除这段文字") && s.contains("注意：新文字是 1 个换行"), "{s}");
         // 提示词：同样的说法
         let g = Groups { suggestions: vec![it(" ")], ..Default::default() };
-        let t = compile(DEFAULT_TEMPLATE).unwrap().render(top_scope(Path::new(r"C:\d\a.md"), &g));
+        let t = compile(DEFAULT_TEMPLATE).unwrap().render(top_scope(Path::new(r"C:\d\a.md"), &g, false));
         assert!(t.contains("1. [c_9] 第 1 行：把「-」改为「 」") && t.contains("注意：新文字是 1 个空格"), "{t}");
         let g = Groups { suggestions: vec![it("")], ..Default::default() };
-        let t = compile(DEFAULT_TEMPLATE).unwrap().render(top_scope(Path::new(r"C:\d\a.md"), &g));
+        let t = compile(DEFAULT_TEMPLATE).unwrap().render(top_scope(Path::new(r"C:\d\a.md"), &g, false));
         assert!(t.contains("1. [c_9] 第 1 行：删除「-」") && !t.contains("注意"), "{t}");
     }
 

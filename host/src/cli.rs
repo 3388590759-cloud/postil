@@ -26,7 +26,7 @@ Postil —— Markdown 阅读、页边批注与 AI 协作
   postil review <文件> [--format prompt | review-md]
                               把文件的待处理批注交给 AI：prompt（默认）输出提示词；
                               review-md 在同目录生成审阅文件 <文件名>.review.md 并输出它的路径
-  postil mcp                  启动 stdio MCP 服务（0.6 提供）
+  postil mcp                  启动 stdio MCP 服务（供 Claude Code / Codex / Cursor 等 AI 工具接入）
   postil validate <文件>      渲染校验（0.7 提供）
   postil export <文件>        无界面导出（0.8 提供）
 ";
@@ -60,6 +60,8 @@ pub enum Command {
     UnregisterFileTypes,
     /// `postil review <文件> [--format prompt|review-md]`（PRD §8.6）
     Review { path: String, format: ReviewFormat },
+    /// `postil mcp`（PRD F5-01、§8.6）：启动 stdio MCP 服务
+    Mcp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,9 +72,20 @@ pub enum ReviewFormat {
     ReviewMd,
 }
 
-const RESERVED: &[(&str, &str)] = &[("mcp", "0.6"), ("validate", "0.7"), ("export", "0.8")];
+const RESERVED: &[(&str, &str)] = &[("validate", "0.7"), ("export", "0.8")];
 
 pub const REVIEW_USAGE: &str = "用法：postil review <文件> [--format prompt | review-md]\n";
+pub const MCP_USAGE: &str = "用法：postil mcp\n\n启动 stdio MCP 服务（供 Claude Code、Codex、Cursor、Windsurf、Gemini CLI 等 AI 工具接入）。\n";
+
+fn parse_mcp(args: &[OsString]) -> Result<Command, String> {
+    if args.is_empty() {
+        return Ok(Command::Mcp);
+    }
+    if args.len() == 1 && matches!(args[0].to_str(), Some("-h" | "--help" | "/?")) {
+        return Ok(Command::Help);
+    }
+    Err(format!("`postil mcp` 不接受额外参数：{}", args[0].to_string_lossy()))
+}
 
 fn parse_review(args: &[OsString], cwd: &Path) -> Result<Command, String> {
     let mut path = None;
@@ -111,6 +124,9 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I, cwd: &Path) -> Result<Co
         if !cwd.join(first).exists() {
             if let Some((name, ver)) = RESERVED.iter().find(|(n, _)| *n == first) {
                 return Ok(Command::Reserved(name, ver));
+            }
+            if first == "mcp" {
+                return parse_mcp(&args[1..]);
             }
             if first == "review" {
                 return parse_review(&args[1..], cwd);
@@ -234,7 +250,9 @@ mod tests {
             c => panic!("{c:?}"),
         }
         assert_eq!(parse(os(&["--help"]), &d).unwrap(), Command::Help);
-        assert_eq!(parse(os(&["mcp"]), &d).unwrap(), Command::Reserved("mcp", "0.6"));
+        assert_eq!(parse(os(&["mcp"]), &d).unwrap(), Command::Mcp);
+        assert!(parse(os(&["mcp", "--bogus"]), &d).is_err());
+        assert_eq!(parse(os(&["validate"]), &d).unwrap(), Command::Reserved("validate", "0.7"));
         // review 子命令：默认输出提示词；--format review-md 生成审阅文件；路径相对当前目录
         let want = path_string(&absolutize(Path::new("a.md"), &d));
         assert_eq!(parse(os(&["review", "a.md"]), &d).unwrap(), Command::Review { path: want.clone(), format: ReviewFormat::Prompt });

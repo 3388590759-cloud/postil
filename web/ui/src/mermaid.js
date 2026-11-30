@@ -225,3 +225,14 @@ export function renderMermaidBlocks(list, theme, scheme, retry = false) {
 }
 
 export function mermaidIdle() { return chain; }
+
+/** 确保 Mermaid 已加载并完成严格安全初始化（供 MCP validate_document 纯内存解析用） */
+export async function ensureMermaid() {
+  const mm = await load();
+  if (!configKey) {
+    const scheme = document.documentElement.dataset.scheme || 'light';
+    mm.initialize(themeConfig(scheme));
+    configKey = pageKey() + '|%m-%d';
+  }
+  return mm;
+}

@@ -422,6 +422,16 @@ export class SourceEditor {
     return n + Math.max(0, Math.min(0.999, (h - b.top) / Math.max(1, b.height)));
   }
 
+  /** 视口底部对应的源码行（从 0 开始，供 MCP get_reader_context 计算可见行范围） */
+  bottomLine() {
+    const v = this.view;
+    const r = v.scrollDOM.getBoundingClientRect();
+    if (!r.height) return this.lastTop || 0;
+    const h = Math.max(0, r.bottom - v.documentTop - 2);
+    const b = v.lineBlockAtHeight(h);
+    return v.state.doc.lineAt(b.from).number - 1;
+  }
+
   /**
    * 滚到第 line 行（可以带小数）在视口顶部。行高在 setState 后或远处未测量行（自动换行时）最初只是估算，
    * settle 时通过 CodeMirror 的 requestMeasure 在真实测量完成后校正，用户交互后立即停止

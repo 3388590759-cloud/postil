@@ -1,6 +1,7 @@
 // 发布版不弹控制台窗口
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai_config;
 mod assoc;
 mod backup;
 mod cli;
@@ -10,6 +11,7 @@ mod docs;
 mod export;
 mod inline;
 mod ipc;
+mod mcp;
 mod merge;
 mod model;
 mod paths;
@@ -19,6 +21,7 @@ mod settings;
 mod store;
 mod tree;
 mod util;
+mod validate;
 mod watch;
 mod welcome;
 mod wm;
@@ -31,13 +34,21 @@ fn main() {
     let cmd = match cli::parse(std::env::args_os().skip(1), &cwd) {
         Ok(c) => c,
         Err(e) => {
-            let review = std::env::args_os().nth(1).is_some_and(|a| a == "review");
-            platform::print(&format!("{e}\n\n{}", if review { cli::REVIEW_USAGE } else { cli::HELP }), true);
+            let first = std::env::args_os().nth(1);
+            let usage = if first.as_deref() == Some(std::ffi::OsStr::new("review")) {
+                cli::REVIEW_USAGE
+            } else if first.as_deref() == Some(std::ffi::OsStr::new("mcp")) {
+                cli::MCP_USAGE
+            } else {
+                cli::HELP
+            };
+            platform::print(&format!("{e}\n\n{usage}"), true);
             std::process::exit(2);
         }
     };
     let req = match cmd {
         cli::Command::Review { path, format } => std::process::exit(run_review(&path, format)),
+        cli::Command::Mcp => std::process::exit(run_mcp()),
         cli::Command::Help => return platform::print(cli::HELP, false),
         cli::Command::Version => return platform::print(&format!("Postil {}\n", commands::VERSION), false),
         cli::Command::Reserved(name, ver) => {
@@ -103,7 +114,8 @@ fn run_review(path: &str, format: cli::ReviewFormat) -> i32 {
                 return fail(format!("同步审阅文件失败：{e}。为免交办已经处理过的批注，没有输出提示词"));
             }
             let tpl = settings::prompt_template(&cfg);
-            match review::prompt_with(&paths, doc, global_mode, &none, &tpl) {
+            let mcp_on = settings::mcp_hint_active(&cfg);
+            match review::prompt_with_mcp(&paths, doc, global_mode, &none, &tpl, mcp_on) {
                 Ok(p) if p.count == 0 => {
                     platform::print("没有待处理的批注。\n", true);
                     0
@@ -133,6 +145,30 @@ fn run_review(path: &str, format: cli::ReviewFormat) -> i32 {
             )),
             Err(e) => fail(e),
         },
+    }
+}
+
+/// `postil mcp`（PRD F5-01、§8.6）：启动基于 stdio 的 MCP Server。
+/// stdout 专供 JSON-RPC 帧使用，绝不向 stdout 写入任何日志或提示。
+fn run_mcp() -> i32 {
+    let paths = paths::Paths::resolve();
+    paths.ensure();
+    util::init_log(paths.log_file());
+    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            log_err!("初始化 MCP 运行时失败：{e}");
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("初始化 MCP 运行时失败：{e}\n").as_bytes());
+            return 1;
+        }
+    };
+    match rt.block_on(mcp::serve(paths)) {
+        Ok(()) => 0,
+        Err(e) => {
+            log_err!("{e}");
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{e}\n").as_bytes());
+            1
+        }
     }
 }
 
@@ -205,6 +241,10 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::export_capture_end,
             commands::export_capture_finish,
             commands::log_js,
+            commands::mcp_reply,
+            commands::ai_mcp_status,
+            commands::ai_mcp_preview,
+            commands::ai_mcp_apply,
             commands::debug_state,
         ])
         .on_window_event(wm::on_window_event)

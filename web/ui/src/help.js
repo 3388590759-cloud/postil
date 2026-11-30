@@ -3,6 +3,7 @@ import { el } from './util.js';
 import { ask } from './dialog.js';
 import { showMenu } from './menu.js';
 import { VERSION } from './version.js';
+export { aiSetupDialog } from './ai_setup.js';
 
 /** 0.5 已生效的默认快捷键一览（对照 PRD §9.3） */
 export const SHORTCUT_GROUPS = [
@@ -98,51 +99,6 @@ export async function shortcutsDialog() {
     buttons: [{ id: 'ok', label: '关闭', primary: true }],
     cancel: 'ok',
   });
-}
-
-/** 欢迎文档「一键配置 AI 工具」按钮 / 帮助菜单入口 */
-export async function aiSetupDialog({ canCopyPrompt = false, onCopyPrompt, onPromptTemplate } = {}) {
-  const wrap = el('div', 'ai-guide');
-  const intro = el('p', 'ai-guide-lead', {
-    text: 'Postil 不内置模型、不要求填 API Key，也不绑定任何一家 AI，通过开放文件和提示词与 Claude Code、Codex、Cursor、Windsurf、Gemini CLI 等所有 AI 工具协作。',
-  });
-  const nowTitle = el('h3', 'ai-guide-h', { text: '当前版本（0.5）无需配置，立即可用' });
-  const cards = el('div', 'ai-guide-cards');
-  const items = [
-    ['1. 复制为提示词（Ctrl+Shift+C）', '把待处理批注按「必改 → 修改建议 → 提问 → 其他意见 → 全文意见」整理成结构化清单，直接粘贴给任意 AI 工具。'],
-    ['2. 审阅文件双向同步（.review.md）', '在批注栏点「审阅文件 ▾ → 生成审阅文件」，对 AI 说「按 <文件名>.review.md 修改」。AI 勾选 [x] 并写下「处理说明：…」后会自动同步回批注线程。'],
-    ['3. 命令行 postil review', '终端执行 postil review <文件> 输出提示词，或加 --format review-md 生成审阅文件，不启动界面即可集成到脚本与 Agent。'],
-  ];
-  for (const [h, desc] of items) {
-    const card = el('div', 'ai-guide-card');
-    card.append(el('div', 'ai-guide-card-t', { text: h }), el('p', 'ai-guide-card-p', { text: desc }));
-    cards.append(card);
-  }
-  const next = el('div', 'ai-guide-next');
-  next.append(
-    el('div', 'ai-guide-next-t', { text: '0.6 即将提供：MCP Server 与本机 AI 工具一键配置' }),
-    el('p', '', {
-      text: '将支持 postil mcp 实时闭环，以及自动检测并一键写入 Claude Code、Codex、Cursor、Windsurf、Gemini CLI 的 MCP 配置（写入前展示差异并自动备份原配置）。',
-    }),
-  );
-  wrap.append(intro, nowTitle, cards, next);
-
-  const buttons = [];
-  if (canCopyPrompt) buttons.push({ id: 'copy', label: '复制当前批注为提示词' });
-  buttons.push({ id: 'tpl', label: '编辑提示词模板…' });
-  buttons.push({ id: 'ok', label: '知道了', primary: true });
-
-  const r = await ask({
-    kind: 'ai-setup',
-    title: '配置 AI 工具',
-    wide: true,
-    body: wrap,
-    buttons,
-    cancel: 'ok',
-  });
-  if (r.id === 'copy' && onCopyPrompt) onCopyPrompt();
-  else if (r.id === 'tpl' && onPromptTemplate) onPromptTemplate();
-  return r.id;
 }
 
 /** 关于 Postil 与一页纸隐私说明（PRD §6.4） */

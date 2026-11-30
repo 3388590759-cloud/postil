@@ -25,6 +25,8 @@ import {
   useExportClipboard, usePrint, exportState,
 } from './export.js';
 import { shortcutsDialog, aiSetupDialog, aboutDialog, helpMenu } from './help.js';
+import { agentNamesSig } from './cards.js';
+import { handleMcpRequest, buildReaderContext } from './mcp_bridge.js';
 
 const MODE_NAMES = { read: '阅读', source: '源码', split: '分屏' };
 let init = null;
@@ -157,6 +159,7 @@ function compose(v, how, rect = null, kind = 'comment') {
 mgr.hooks.compose = (v, how, rect) => compose(v, how, rect);
 mgr.hooks.railToggle = (on) => setRail(on);
 mgr.hooks.showComments = (v) => { if (v === activeView()) sidebar.showPanel('comments'); };
+mgr.hooks.showAllComments = () => setStatus('all');
 mgr.hooks.isWelcome = (p) => isWelcomePath(p);
 mgr.hooks.welcomeAction = (act, anchorEl) => handleWelcomeAction(act, anchorEl);
 
@@ -234,6 +237,7 @@ function updateCmtCount(v) {
 const watchModes = new Map();
 let lastAutoReload = true;
 let lastCommentStorage = 'sidecar';
+let lastAgentNames = '{}';
 
 function watchModeOf(path) {
   return path ? (watchModes.get(pathKey(path)) || null) : null;
@@ -407,12 +411,17 @@ onSettings(() => {
   const storageNow = (settings.comments && settings.comments.storage) || 'sidecar';
   const storageChanged = storageNow !== lastCommentStorage;
   lastCommentStorage = storageNow;
+  const agentNamesNow = agentNamesSig();
+  const agentNamesChanged = agentNamesNow !== lastAgentNames;
+  lastAgentNames = agentNamesNow;
   for (const t of mgr.tabs) {
     if (!t.view) continue;
     t.view.applySettings();
     if (resumed && !t.view.dirty && (t.view.data || t.view.error)) t.view.checkExternal({ reason: 'resume' });
     if (storageChanged && t.view.data && !t.view.dirty) t.view.cmts.load({ detectRemoved: true });
+    if (agentNamesChanged && t.view.data) t.view.cmts.rail.update();
   }
+  if (agentNamesChanged) sidebar.commentsChanged();
   updateChrome(mgr.active());
 });
 
@@ -818,6 +827,7 @@ function mainMenu() {
     { label: '复制为提示词', kbd: 'Ctrl+Shift+C', disabled: !n || !n.open, action: () => runCommand('copyPrompt') },
     { label: '审阅文件…', disabled: !doc, action: () => { const r = $('#menu-btn').getBoundingClientRect(); reviewMenu(v.cmts, { x: r.right - 240, y: r.bottom + 4 }); } },
     { label: '提示词模板…', action: () => runCommand('promptTemplate') },
+    { label: '配置 AI 工具（MCP）…', action: () => runCommand('aiSetup') },
     { sep: true },
     { title: '编辑器' },
     { label: '自动换行', checked: settings.editor.wordWrap, action: () => runCommand('wordWrap') },
@@ -1119,7 +1129,7 @@ async function boot() {
   // 先注册监听再领取初始状态，避免漏掉就绪前后的打开请求
   await Promise.all([
     on('postil://open', async (p) => { await ready; mgr.handleOpen(p); }),
-    on('postil://activate', async (p) => { await ready; mgr.activatePath(p.path, p.jump); }),
+    on('postil://activate', async (p) => { await ready; mgr.activatePath(p.path, p.jump, { heading: p.heading || null, commentId: p.commentId || null, mode: p.mode || null }); }),
     on('postil://adopt-tab', async (p) => { await ready; mgr.adopt(p); }),
     on('postil://drag', (p) => dropOverlay(p.state)),
     on('postil://toast', (p) => toast(p.msg, { error: !!p.error })),
@@ -1135,6 +1145,7 @@ async function boot() {
     on('postil://comments', async (p) => { await ready; commentsChanged(p); }),
     on('postil://review', async (p) => { await ready; reviewSynced(p); }),
     on('postil://tree-changed', async (p) => { await ready; sidebar.ftree.onChanged(p?.dirs, p?.limits?.[label]); }),
+    on('postil://mcp-request', async (p) => { await ready; handleMcpRequest(p, { mgr, activeView }); }),
   ]);
   init = await invoke('init_window');
   cmtUi.user = init.user || '';
@@ -1142,6 +1153,7 @@ async function boot() {
   await refreshSettings();
   lastAutoReload = !settings.follow || settings.follow.autoReload !== false;
   lastCommentStorage = (settings.comments && settings.comments.storage) || 'sidecar';
+  lastAgentNames = agentNamesSig();
   mgr.workspace = init.workspace || null;
   sidebar.restore(init.side);
   // 打开文件夹得到的新窗口（还没有自己的侧栏设置）：先看文件面板
@@ -1263,6 +1275,9 @@ window.__postil = {
   /** F13 路径与设置重载诊断 */
   paths: () => ({ welcome: init?.welcomePath || '', settings: init?.settingsPath || '', dataDir: init?.dataDir || '', portable: !!(init && init.portable) }),
   reloadSettings: () => invoke('reload_settings'),
+  /** F5 MCP 诊断辅助 */
+  readerContext: () => buildReaderContext(mgr, activeView()),
+  aiMcpStatus: () => invoke('ai_mcp_status'),
 };
 
 boot().catch((e) => {

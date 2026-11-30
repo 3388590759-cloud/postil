@@ -103,29 +103,31 @@ function show(opts, resolve) {
 
   function onKey(e) {
     if (e.isComposing) return;
+    const f = document.activeElement;
+    const inField = !!(f && box.contains(f) && f.matches('input, textarea, select'));
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(cancel); return; }
-    // 多行文本框：Enter 换行，Ctrl+Enter 才选主按钮
-    if (e.key === 'Enter' && multi && document.activeElement === input && !(e.ctrlKey || e.metaKey)) { e.stopPropagation(); return; }
+    // 多行文本框：Enter 换行，Ctrl+Enter 才选主按钮；body 内自定义表单控件自己处理 Enter
+    if (e.key === 'Enter' && multi && f === input && !(e.ctrlKey || e.metaKey)) { e.stopPropagation(); return; }
+    if (e.key === 'Enter' && inField && f !== input) { e.stopPropagation(); return; }
     if (e.key === 'Enter') {
-      const f = document.activeElement;
-      if (f && f.matches('a[href]') && box.contains(f)) { e.stopPropagation(); return; }
+      if (f && f.matches('a[href], summary, button:not(.dlg-btn)') && box.contains(f)) { e.stopPropagation(); return; }
       e.preventDefault(); e.stopPropagation();
       finish(f && f.matches('.dlg-btn') && !f.disabled && box.contains(f) ? f.dataset.id : primary.id);
       return;
     }
     if (e.key === 'Tab') {
       // 焦点留在对话框里
-      const items = [...box.querySelectorAll('a[href], input:not(:disabled), textarea:not(:disabled), button:not(:disabled), [tabindex="0"]')];
+      const items = [...box.querySelectorAll('a[href], summary, select:not(:disabled), input:not(:disabled), textarea:not(:disabled), button:not(:disabled), [tabindex="0"]')];
       if (!items.length) return;
-      const i = items.indexOf(document.activeElement);
+      const i = items.indexOf(f);
       e.preventDefault();
       items[(i + (e.shiftKey ? -1 : 1) + items.length) % items.length].focus();
       return;
     }
     // 结构化长对话框允许键盘滚动内容（同时阻止按键漏到底层文档）
-    if (bodyWrap && !input && SCROLL_KEYS.has(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (bodyWrap && !inField && SCROLL_KEYS.has(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.stopPropagation();
-      if (document.activeElement !== bodyWrap) {
+      if (f !== bodyWrap) {
         e.preventDefault();
         const step = e.key === 'ArrowDown' ? 48 : e.key === 'ArrowUp' ? -48 : e.key === 'PageDown' ? bodyWrap.clientHeight * 0.8 : e.key === 'PageUp' ? -bodyWrap.clientHeight * 0.8 : 0;
         if (e.key === 'Home') bodyWrap.scrollTop = 0;
@@ -139,8 +141,8 @@ function show(opts, resolve) {
       e.stopPropagation();
       return;
     }
-    // 对话框开着时，其他快捷键一律不给应用（复制粘贴等输入框自己的操作除外）
-    if (!(input && document.activeElement === input)) e.preventDefault();
+    // 对话框开着时，其他快捷键一律不给应用（表单输入控件自己的输入与粘贴除外）
+    if (!inField) e.preventDefault();
     e.stopPropagation();
   }
 

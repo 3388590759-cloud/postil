@@ -9,6 +9,8 @@ export const settings = {
   follow: { autoReload: true },
   // 外观（F12，appearance.js）
   appearance: { theme: 'postil', scheme: 'system', contentWidth: 860, freezeFirstColumn: false },
+  // AI 与 MCP（F5-03、F5-04）
+  ai: { agentNames: {}, promptMcpHint: 'auto' },
 };
 
 const subs = new Set();

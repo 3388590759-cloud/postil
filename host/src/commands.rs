@@ -109,6 +109,8 @@ pub fn report_window<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, st
     for t in &mut tabs {
         t.sanitize();
         t.jump = None;
+        t.extra.remove("mcpHeading");
+        t.extra.remove("mcpCommentId");
     }
     let prev = st.win(window.label()).map(|w| w.tabs.clone()).unwrap_or_default();
     st.remember_tabs(&prev, &tabs);
@@ -714,14 +716,15 @@ pub fn review_synced<R: Runtime>(app: &AppHandle<R>, r: Result<Option<crate::rev
 pub async fn review_prompt<R: Runtime>(app: AppHandle<R>, path: String, locs: HashMap<String, crate::review::Loc>) -> Result<crate::review::Prompt, String> {
     let c = core(&app);
     let paths = c.paths.clone();
-    let (tpl, global_mode) = {
+    let (tpl, global_mode, cfg) = {
         let s = c.settings.lock().unwrap_or_else(|e| e.into_inner());
-        (crate::settings::prompt_template(&s), crate::settings::comment_storage(&s))
+        (crate::settings::prompt_template(&s), crate::settings::comment_storage(&s), s.clone())
     };
     let (synced, p) = tauri::async_runtime::spawn_blocking(move || {
         let doc = Path::new(&path);
         let s = crate::review::sync_with(&paths, doc, global_mode).map_err(|e| format!("同步审阅文件失败：{e}。为免交办已经处理过的批注，没有生成提示词"))?;
-        crate::review::prompt_with(&paths, doc, global_mode, &locs, &tpl).map(|p| (s, p))
+        let mcp_on = crate::settings::mcp_hint_active(&cfg);
+        crate::review::prompt_with_mcp(&paths, doc, global_mode, &locs, &tpl, mcp_on).map(|p| (s, p))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -1017,6 +1020,39 @@ pub async fn export_capture_finish<R: Runtime>(
 #[tauri::command]
 pub fn log_js(level: String, msg: String) {
     crate::util::log(&format!("js-{level}"), &msg);
+}
+
+/// 前端响应主进程转发的 MCP 查询（阅读上下文、批注实时定位、WebView 渲染校验）
+#[tauri::command]
+pub fn mcp_reply<R: Runtime>(app: AppHandle<R>, id: String, result: Value) {
+    let tx = core(&app).pending_rpc.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    if let Some(tx) = tx {
+        let _ = tx.send(result);
+    }
+}
+
+/// F5-04 检测本机 AI 工具与 Postil MCP 配置状态
+#[tauri::command]
+pub async fn ai_mcp_status() -> Result<crate::ai_config::StatusReport, String> {
+    tauri::async_runtime::spawn_blocking(crate::ai_config::status_report)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// F5-04 预览要写入或移除的 AI 工具配置差异（不修改磁盘）
+#[tauri::command]
+pub async fn ai_mcp_preview(tool_id: String, action: String) -> Result<crate::ai_config::PreviewResult, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::ai_config::preview(&tool_id, &action))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// F5-04 备份原配置并原子写入或移除 Postil MCP 配置
+#[tauri::command]
+pub async fn ai_mcp_apply(tool_id: String, action: String, expect_hash: Option<String>) -> Result<crate::ai_config::ApplyResult, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::ai_config::apply(&tool_id, &action, expect_hash.as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// 测试与诊断：当前所有窗口的状态

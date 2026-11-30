@@ -4,6 +4,7 @@
 // 输入框里 Ctrl+Enter 提交、Esc 取消
 import { el, toast } from './util.js';
 import { showMenu } from './menu.js';
+import { settings } from './settings.js';
 import { KINDS, PRIORITIES, authorName } from './comments.js';
 
 export const ICON = {
@@ -12,6 +13,62 @@ export const ICON = {
   question: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M9.7 9.6a2.4 2.4 0 1 1 3.3 2.2c-.7.3-1 .8-1 1.5v.3"/><path d="M12 16.6v.2"/></svg>',
   more: '<svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="18" cy="12" r="1.3"/></svg>',
 };
+
+/** 已知 AI 工具的默认显示名（F5-03 / F4.1） */
+export const AGENT_DEFAULTS = {
+  'claude-code': 'Claude Code',
+  codex: 'Codex',
+  cursor: 'Cursor',
+  windsurf: 'Windsurf',
+  'gemini-cli': 'Gemini CLI',
+};
+
+/** 简洁的 AI 工具几何辨识图标（F5-03：仅用于批注卡片与配置对话框区分不同 AI 来源） */
+export const AGENT_ICONS = {
+  'claude-code': '<svg viewBox="0 0 16 16"><path d="M8 1.5v13M1.5 8h13M3.4 3.4l9.2 9.2M12.6 3.4l-9.2 9.2"/></svg>',
+  codex: '<svg viewBox="0 0 16 16"><path d="M5.5 4.5L2 8l3.5 3.5M10.5 4.5L14 8l-3.5 3.5M9.2 3.2L6.8 12.8"/></svg>',
+  cursor: '<svg viewBox="0 0 16 16"><path d="M3 2.2l10 4.8-4.5 1.7L6.8 13.2z"/></svg>',
+  windsurf: '<svg viewBox="0 0 16 16"><path d="M2.2 6.2c2-2 4-2 5.8 0s3.8 2 5.8 0M2.2 10.6c2-2 4-2 5.8 0s3.8 2 5.8 0"/></svg>',
+  'gemini-cli': '<svg viewBox="0 0 16 16"><path d="M8 1.6c.7 3.8 2.6 5.7 6.4 6.4-3.8.7-5.7 2.6-6.4 6.4-.7-3.8-2.6-5.7-6.4-6.4 3.8-.7 5.7-2.6 6.4-6.4z"/></svg>',
+  ai: '<svg viewBox="0 0 16 16"><rect x="3" y="4.5" width="10" height="7.5" rx="2"/><path d="M8 2v2.5M6.2 8.2h.1M9.8 8.2h.1M6 10.2h4"/></svg>',
+};
+
+/** 识别作者对应的 AI 工具标识 */
+export function inferAgentClient(a) {
+  if (!a || a.kind !== 'agent') return null;
+  if (a.client && typeof a.client === 'string') return a.client.toLowerCase();
+  const low = String(a.name || '').trim().toLowerCase();
+  if (low.includes('claude')) return 'claude-code';
+  if (low.includes('codex')) return 'codex';
+  if (low.includes('cursor')) return 'cursor';
+  if (low.includes('windsurf') || low.includes('codeium')) return 'windsurf';
+  if (low.includes('gemini')) return 'gemini-cli';
+  return 'ai';
+}
+
+/** 获取作者显示名（AI 作者优先应用 settings.ai.agentNames 自定义名称） */
+export function displayAuthorName(a, fallback = '') {
+  if (!a) return fallback;
+  const raw = String(a.name || '').trim();
+  if (a.kind !== 'agent') return raw || fallback;
+  const client = inferAgentClient(a);
+  const map = settings.ai && settings.ai.agentNames;
+  if (map && typeof map === 'object') {
+    for (const [k, v] of Object.entries(map)) {
+      if (typeof v !== 'string' || !v.trim()) continue;
+      const kl = k.trim().toLowerCase();
+      if (kl === client || (raw && kl === raw.toLowerCase()) || (AGENT_DEFAULTS[client] && kl === AGENT_DEFAULTS[client].toLowerCase())) {
+        return v.trim();
+      }
+    }
+  }
+  return raw || AGENT_DEFAULTS[client] || 'AI';
+}
+
+/** 供卡片渲染缓存签名使用的 AI 名称映射指纹 */
+export function agentNamesSig() {
+  return JSON.stringify((settings.ai && settings.ai.agentNames) || {});
+}
 
 /** 卡片上的时间：今天只显示时分，今年显示月日时分，更早显示年月日 */
 export function fmtAt(iso) {
@@ -43,9 +100,24 @@ export function targetLabel(c) {
 }
 
 /** 作者名的类名：AI 带“AI”标记；名字本身就是“AI”（审阅文件同步来的）时不再重复标记 */
-function authorCls(a) {
+function authorCls(a, name) {
   if (!a || a.kind !== 'agent') return 'cmt-author';
-  return a.name === 'AI' ? 'cmt-author agent bare' : 'cmt-author agent';
+  return name === 'AI' ? 'cmt-author agent bare' : 'cmt-author agent';
+}
+
+/** 构建作者展示节点（AI 作者附带按工具区分的图标与自定义名称） */
+function authorEl(a, fallback = '') {
+  const name = displayAuthorName(a, fallback);
+  const client = inferAgentClient(a);
+  const attrs = client ? { 'data-agent-client': client } : {};
+  const span = el('span', authorCls(a, name), attrs);
+  if (client) {
+    const ico = el('span', `cmt-agent-ico agent-${AGENT_ICONS[client] ? client : 'ai'}`, { 'aria-hidden': 'true' });
+    ico.innerHTML = AGENT_ICONS[client] || AGENT_ICONS.ai;
+    span.append(ico);
+  }
+  span.append(document.createTextNode(name));
+  return span;
 }
 
 function lineLabel(c) {
@@ -64,7 +136,7 @@ export function cardText(c) {
   if (c.kind === 'suggestion' && c.suggestion) out.push(`改为：${c.suggestion.replace}`);
   (c.thread || []).forEach((m, i) => {
     if (!m.body && i === 0) return;
-    out.push(`${i ? '  ↳ ' : ''}${(m.author && m.author.name) || ''}：${m.body}`);
+    out.push(`${i ? '  ↳ ' : ''}${displayAuthorName(m.author, '')}：${m.body}`);
   });
   if (c.status === 'resolved') out.push(`（已解决${c.resolution && c.resolution.note ? '：' + c.resolution.note : ''}）`);
   return out.join('\n');
@@ -87,7 +159,7 @@ export function cardEl(cm, c, { variant = 'rail', active = false } = {}) {
   const head = el('div', 'cmt-head');
   const ico = el('span', 'cmt-ico', { title: KINDS[c.kind] || '评论' });
   ico.innerHTML = ICON[c.kind] || ICON.comment;
-  head.append(ico, el('span', authorCls(first.author), { text: (first.author && first.author.name) || '（未知）' }));
+  head.append(ico, authorEl(first.author, '（未知）'));
   if (c.priority) head.append(el('span', 'cmt-prio', { text: PRIORITIES[c.priority] || c.priority }));
   head.append(el('span', 'cmt-time', { text: fmtAt(c.createdAt || first.at), title: fullAt(c.createdAt || first.at) }));
   const more = el('button', 'cmt-more icon-btn', { type: 'button', 'data-act': 'more', title: '更多', 'aria-label': '更多' });
@@ -123,7 +195,7 @@ export function cardEl(cm, c, { variant = 'rail', active = false } = {}) {
     replies.forEach((m, i) => {
       const mm = el('div', i < replies.length - 1 ? 'cmt-msg older' : 'cmt-msg');
       const mh = el('div', 'cmt-msg-head');
-      mh.append(el('span', authorCls(m.author), { text: (m.author && m.author.name) || '' }), el('span', 'cmt-time', { text: fmtAt(m.at), title: fullAt(m.at) }));
+      mh.append(authorEl(m.author, ''), el('span', 'cmt-time', { text: fmtAt(m.at), title: fullAt(m.at) }));
       mm.append(mh);
       if (ed && ed.mode === 'edit' && ed.mid === m.id) mm.append(editor(cm, ed, m.body, '保存'));
       else mm.append(el('div', 'cmt-body', { text: m.body || '' }));
@@ -133,9 +205,16 @@ export function cardEl(cm, c, { variant = 'rail', active = false } = {}) {
   }
   if (c.status === 'resolved') {
     const res = c.resolution || {};
-    const by = res.by && res.by.name ? res.by.name : '';
+    const by = res.by ? displayAuthorName(res.by, '') : '';
     const line = el('div', 'cmt-resolved');
-    line.append(el('span', 'cmt-badge', { text: '已解决' }), el('span', '', { text: [by, fmtAt(res.at)].filter(Boolean).join(' · ') }));
+    line.append(el('span', 'cmt-badge', { text: '已解决' }));
+    if (res.by && res.by.kind === 'agent') {
+      const client = inferAgentClient(res.by);
+      const ico = el('span', `cmt-agent-ico agent-${AGENT_ICONS[client] ? client : 'ai'}`, { 'aria-hidden': 'true' });
+      ico.innerHTML = AGENT_ICONS[client] || AGENT_ICONS.ai;
+      line.append(ico);
+    }
+    line.append(el('span', '', { text: [by, fmtAt(res.at)].filter(Boolean).join(' · ') }));
     if (res.note) line.append(el('div', 'cmt-note', { text: res.note }));
     box.append(line);
   }

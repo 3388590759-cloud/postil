@@ -7,7 +7,7 @@ import { StartPage } from './startpage.js';
 import { showMenu } from './menu.js';
 import { confirmClose } from './save.js';
 
-const KNOWN = new Set(['id', 'path', 'mode', 'line', 'zoom', 'encoding', 'jump', 'seen']);
+const KNOWN = new Set(['id', 'path', 'mode', 'line', 'zoom', 'encoding', 'jump', 'seen', 'mcpHeading', 'mcpCommentId']);
 let seq = 0;
 const newId = () => 't' + Date.now().toString(36) + (++seq).toString(36);
 const key = (p) => String(p || '').replace(/\//g, '\\').toLowerCase();
@@ -101,8 +101,10 @@ export class TabManager {
       encoding: state.encoding || null,
       jump: state.jump ?? null,
       seen: state.seen || 0,
-      // 打开后要定位的锚点（跨文档链接 a.md#节），只在内存里，不上报
+      // 打开后要定位的锚点（跨文档链接 a.md#节），以及 MCP open_document 的标题 / 批注定位（仅在内存里，不上报）
       anchor: null,
+      mcpHeading: state.mcpHeading || null,
+      mcpCommentId: state.mcpCommentId || null,
       extra: {},
     };
     for (const [k, v] of Object.entries(state)) if (!KNOWN.has(k)) t.extra[k] = v;
@@ -131,7 +133,16 @@ export class TabManager {
     for (const s of states) {
       const hit = s.path ? this.byPath(s.path) : null;
       if (hit) {
+        if (s.mode && ['read', 'source', 'split'].includes(s.mode) && hit.view) hit.view.setMode(s.mode);
         if (s.jump != null) this.jumpTo(hit, s.jump);
+        if (s.mcpHeading) {
+          if (hit.view && hit.view.data) hit.view.jumpToHeading(s.mcpHeading);
+          else hit.mcpHeading = s.mcpHeading;
+        }
+        if (s.mcpCommentId) {
+          if (hit.view && hit.view.data) hit.view.jumpToComment(s.mcpCommentId);
+          else hit.mcpCommentId = s.mcpCommentId;
+        }
         last = hit;
         continue;
       }
@@ -329,11 +340,19 @@ export class TabManager {
     }
   }
 
-  activatePath(path, jump) {
+  activatePath(path, jump, { heading = null, commentId = null, mode = null } = {}) {
     const t = this.byPath(path);
     if (!t) return;
+    if (mode && ['read', 'source', 'split'].includes(mode)) {
+      if (t.view && t.view.data) t.view.setMode(mode);
+      else t.mode = mode;
+    }
     if (jump != null) this.jumpTo(t, jump);
+    if (heading && !(t.view && t.view.data)) t.mcpHeading = heading;
+    if (commentId && !(t.view && t.view.data)) t.mcpCommentId = commentId;
     this.activate(t.id);
+    if (heading && t.view && t.view.data) t.view.jumpToHeading(heading);
+    if (commentId && t.view && t.view.data) t.view.jumpToComment(commentId);
   }
 
   adopt({ tab, clientX }) {

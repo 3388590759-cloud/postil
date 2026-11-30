@@ -35,10 +35,11 @@
           "id": "m_welcome_01b",
           "author": {
             "name": "Claude Code",
-            "kind": "agent"
+            "kind": "agent",
+            "client": "claude-code"
           },
           "at": "2026-11-28T10:02:00+08:00",
-          "body": "AI 通过审阅文件（.review.md）或 0.6 的 MCP 处理完批注后，处理说明会像这样显示在线程里，并自动把批注标为已解决。"
+          "body": "AI 通过审阅文件（.review.md）或内置 MCP Server（postil mcp）处理完批注后，处理说明会像这样显示在线程里，并自动把批注标为已解决。"
         }
       ],
       "createdAt": "2026-11-28T10:00:00+08:00",

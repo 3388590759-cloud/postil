@@ -134,7 +134,7 @@ export function storageMenu(cm, at, opts) {
 }
 
 const TEMPLATE_HELP = [
-  '文档：{file} 文件路径 · {name} 文件名 · {dir} 所在文件夹 · {count} 批注条数 · {mcp} 能用 Postil MCP（0.6 起）',
+  '文档：{file} 文件路径 · {name} 文件名 · {dir} 所在文件夹 · {count} 批注条数 · {mcp} 本机已配置 Postil MCP（自动判断，可在配置 AI 工具中调整）',
   '分组：{each must}…{/each} 必改 · suggestions 修改建议 · questions 提问 · others 其他意见 · overall 全文意见 · all 全部',
   '每条（写在 each 里）：{n} 序号 · {id} 编号 · {where} 位置 · {lines} 行号 · {heading} 所属标题 · {target} 对象 · {quote} 原文 · ' +
     '{body} 意见 · {replace} 改为 · {prio} 优先级 · {kind} 类型 · {note} 注意事项 · {thread} 之前的讨论；' +

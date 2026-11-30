@@ -272,11 +272,17 @@ export class DocView {
     }
     // 已经显示过的文档（换编码重新读取）走增量渲染，保留阅读位置和画好的图
     if (had && this.data) this.update(); else this.render();
-    if (this.data) this.cmts.load();
+    let cmtsP = null;
+    if (this.data) cmtsP = this.cmts.load();
     this.loadMs = performance.now() - t0;
     this.loadedAt = Date.now();
     this.el.dataset.loaded = '1';
     this.hooks.status(this);
+    if (this.data && this.tab.mcpCommentId) {
+      const cid = this.tab.mcpCommentId;
+      this.tab.mcpCommentId = null;
+      Promise.resolve(cmtsP).then(() => { if (!this.disposed) this.jumpToComment(cid); });
+    }
     if (first) this.checkingBackup = this.checkBackup();
   }
 
@@ -624,6 +630,18 @@ export class DocView {
       if (anchorEl && openDetails(anchorEl)) this.map.invalidate();
       const ln = anchorEl && Number(anchorEl.closest('[data-line]')?.getAttribute('data-line'));
       if (Number.isFinite(ln)) this.tab.line = ln;
+    } else if (this.tab.mcpHeading) {
+      const h = this.tab.mcpHeading;
+      this.tab.mcpHeading = null;
+      anchorEl = this.findHeadingEl(h);
+      if (anchorEl) {
+        if (openDetails(anchorEl)) this.map.invalidate();
+        const ln = Number(anchorEl.closest('[data-line]')?.getAttribute('data-line'));
+        if (Number.isFinite(ln)) this.tab.line = ln;
+      } else {
+        const srcLn = this.findHeadingLine(h);
+        if (srcLn != null) this.tab.line = srcLn;
+      }
     }
     this.targetLine = this.tab.line || 0;
     this.userTouched = false;
@@ -1565,6 +1583,79 @@ export class DocView {
   flashAnchor(target) {
     const blk = target.closest(FLASH_BLOCK) || target;
     if (this.tab.mode !== 'source' && this.content.contains(blk)) flash(blk);
+  }
+
+  /** 按标题文字或 slug 查找渲染后的标题元素（MCP open_document 的 heading 参数） */
+  findHeadingEl(heading) {
+    const raw = String(heading || '').trim();
+    if (!raw) return null;
+    const low = raw.toLowerCase();
+    const slug = slugify(raw);
+    const hs = [...this.content.querySelectorAll('h1, h2, h3, h4, h5, h6')];
+    return hs.find((h) => h.textContent.trim() === raw)
+      || hs.find((h) => h.textContent.trim().toLowerCase() === low)
+      || hs.find((h) => slugify(h.textContent.trim()) === slug)
+      || this.findAnchor(raw);
+  }
+
+  /** 在源码中按标题文字查找 0 基行号（源码模式或未渲染大文档时回退） */
+  findHeadingLine(heading) {
+    const raw = String(heading || '').trim();
+    if (!raw || !this.data) return null;
+    const low = raw.toLowerCase();
+    const slug = slugify(raw);
+    const lines = this.text().replace(/\r\n?/g, '\n').split('\n');
+    let fence = null;
+    for (let i = 0; i < lines.length; i++) {
+      const t = lines[i].trimStart();
+      if (fence) { if (t.startsWith(fence)) fence = null; continue; }
+      if (t.startsWith('```') || t.startsWith('~~~')) { fence = t.slice(0, 3); continue; }
+      const m = /^#{1,6}[ \t]+(.+?)\s*$/.exec(t);
+      if (!m) continue;
+      const title = m[1].replace(/[ \t]+#+$/, '').trim();
+      if (title === raw || title.toLowerCase() === low || slugify(title) === slug) return i;
+    }
+    return null;
+  }
+
+  /** 跳转到指定标题（MCP open_document） */
+  jumpToHeading(heading) {
+    const target = !this.gated ? this.findHeadingEl(heading) : null;
+    if (target) {
+      this.goToElement(target, { smooth: false });
+      this.flashAnchor(target);
+      return true;
+    }
+    const ln = this.findHeadingLine(heading);
+    if (ln != null) {
+      this.touch();
+      this.scrollToLine(ln, 'instant');
+      if (this.tab.mode !== 'source') this.map.flashLine(ln);
+      if (this.editor && this.tab.mode !== 'read') this.editor.flashLine(ln);
+      return true;
+    }
+    return false;
+  }
+
+  /** 定位并高亮指定批注卡片（MCP open_document 的 comment_id 参数） */
+  async jumpToComment(commentId) {
+    if (!commentId || this.disposed) return false;
+    await this.cmts.busy;
+    if (this.disposed) return false;
+    if (!this.cmts.loaded || !this.cmts.byId(commentId)) {
+      await this.cmts.load({ detectRemoved: false });
+    }
+    if (this.disposed) return false;
+    const c = this.cmts.byId(commentId);
+    if (!c) return false;
+    if (c.status === 'resolved' && !this.cmts.shown(c)) {
+      this.hooks.showAllComments && this.hooks.showAllComments();
+    }
+    this.cmts.activate(commentId, { scroll: true, focus: true });
+    if (!this.cmts.rail.on) {
+      this.hooks.showComments && this.hooks.showComments(this);
+    }
+    return true;
   }
 
   dispose() {
