@@ -882,6 +882,8 @@ fn top_scope(doc: &Path, g: &Groups, mcp_on: bool) -> Scope {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Prompt {
+    #[serde(skip)]
+    pub ids: Vec<String>,
     pub text: String,
     /// 交给 AI 的批注条数（待处理的）
     pub count: usize,
@@ -912,10 +914,12 @@ pub fn prompt_with_mcp(
     mcp_on: bool,
 ) -> Result<Prompt, String> {
     let snap = comments::load_with(paths, doc, global_default, false)?;
-    let g = group(build(doc, &snap.comments, locs));
+    let items = build(doc, &snap.comments, locs);
+    let ids = items.iter().map(|item| item.id.clone()).collect();
+    let g = group(items);
     let count = g.len();
     if count == 0 {
-        return Ok(Prompt { text: String::new(), count, template_error: None });
+        return Ok(Prompt { ids, text: String::new(), count, template_error: None });
     }
     let (tpl, template_error) = if template.trim().is_empty() {
         (compile(DEFAULT_TEMPLATE).map_err(|e| format!("默认模板有误：{e}"))?, None)
@@ -925,7 +929,7 @@ pub fn prompt_with_mcp(
             Err(e) => (compile(DEFAULT_TEMPLATE).map_err(|e| format!("默认模板有误：{e}"))?, Some(e)),
         }
     };
-    Ok(Prompt { text: tpl.render(top_scope(doc, &g, mcp_on)), count, template_error })
+    Ok(Prompt { ids, text: tpl.render(top_scope(doc, &g, mcp_on)), count, template_error })
 }
 
 #[cfg(test)]

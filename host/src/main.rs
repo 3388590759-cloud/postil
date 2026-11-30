@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai_config;
+mod ai_cli;
 mod assoc;
 mod backup;
 mod cli;
@@ -181,6 +182,7 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(Arc::clone(&core))
+        .manage(ai_cli::Runs::default())
         .invoke_handler(tauri::generate_handler![
             commands::init_window,
             commands::show_window,
@@ -246,6 +248,9 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::ai_mcp_status,
             commands::ai_mcp_preview,
             commands::ai_mcp_apply,
+            ai_cli::ai_cli_prepare,
+            ai_cli::ai_cli_start,
+            ai_cli::ai_cli_stop,
             commands::debug_state,
         ])
         .on_window_event(wm::on_window_event)

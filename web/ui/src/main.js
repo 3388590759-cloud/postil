@@ -19,6 +19,7 @@ import { ui as cmtUi, onComments, authorName, useTextClipboard } from './comment
 import { clearPaint, setStatus, onStatus, WIDE_MIN } from './rail.js';
 import { Composer, elementAt } from './composer.js';
 import { reviewMenu, openReview, templateDialog, storageMenu } from './handoff.js';
+import { runAi, manageTemplates } from './ai_cli.js';
 import { useReveal } from './filetree.js';
 import {
   copyRich, buildExportHtml, exportHtml, exportLongImage, exportPdf, printDocument,
@@ -824,6 +825,8 @@ function mainMenu() {
     { label: '作者名…', note: authorName(), action: () => runCommand('author') },
     { sep: true },
     { title: '交给 AI' },
+    { label: '让 AI 处理…', disabled: !n?.open, action: () => runAi(v.cmts) },
+    { label: 'AI 命令行模板…', action: manageTemplates },
     { label: '复制为提示词', kbd: 'Ctrl+Shift+C', disabled: !n || !n.open, action: () => runCommand('copyPrompt') },
     { label: '审阅文件…', disabled: !doc, action: () => { const r = $('#menu-btn').getBoundingClientRect(); reviewMenu(v.cmts, { x: r.right - 240, y: r.bottom + 4 }); } },
     { label: '提示词模板…', action: () => runCommand('promptTemplate') },

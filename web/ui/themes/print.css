@@ -9,7 +9,7 @@
     display: block !important;
     background: #fff !important;
   }
-  body > #tabbar, body > #main > #sidebar, body > #statusbar,
+  body > #tabbar, body > #main > #sidebar, body > #statusbar, body > #ai-output,
   body > #main > #views > #findbar, body > #menu, body > #tab-ghost,
   body > #drop-overlay, body > #toast, body > #linktip,
   .lightbox, body > .postil-lightbox, body.exported > .postil-toc,

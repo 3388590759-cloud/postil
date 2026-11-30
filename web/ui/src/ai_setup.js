@@ -3,6 +3,7 @@
 // - 展示要写入或移除的行级差异（diff），用户确认后再备份原配置并原子写入
 // - 支持配置 settings.ai.agentNames（自定义 AI 作者显示名）与 settings.ai.promptMcpHint（提示词 {mcp} 开关）
 import { invoke } from './ipc.js';
+import { manageTemplates } from './ai_cli.js';
 import { el, toast } from './util.js';
 import { ask } from './dialog.js';
 import { settings, setSettings } from './settings.js';
@@ -334,7 +335,7 @@ export async function aiSetupDialog({ canCopyPrompt = false, onCopyPrompt, onPro
 
   const buttons = [];
   if (canCopyPrompt) buttons.push({ id: 'copy', label: '复制当前批注为提示词' });
-  buttons.push({ id: 'tpl', label: '编辑提示词模板…' });
+  buttons.push({ id: 'cli', label: '命令行模板与确认…' }, { id: 'tpl', label: '编辑提示词模板…' });
   buttons.push({ id: 'ok', label: '关闭', primary: true });
 
   const r = await ask({
@@ -348,5 +349,6 @@ export async function aiSetupDialog({ canCopyPrompt = false, onCopyPrompt, onPro
   alive = false;
   if (r.id === 'copy' && onCopyPrompt) onCopyPrompt();
   else if (r.id === 'tpl' && onPromptTemplate) onPromptTemplate();
+  else if (r.id === 'cli') await manageTemplates();
   return r.id;
 }

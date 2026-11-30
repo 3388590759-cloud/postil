@@ -4,6 +4,7 @@ import { invoke } from './ipc.js';
 import { el, toast, basename } from './util.js';
 import { showMenu } from './menu.js';
 import { ask } from './dialog.js';
+import { runAi } from './ai_cli.js';
 import { settings, setSettings } from './settings.js';
 import { writeClip, handOffLine, reviewPathOf, isReviewPath } from './comments.js';
 
@@ -11,7 +12,8 @@ import { writeClip, handOffLine, reviewPathOf, isReviewPath } from './comments.j
 export function aiBar() {
   const row = el('div', 'ai-bar');
   row.append(
-    el('button', 'ai-btn primary', {
+    el('button', 'ai-btn primary', { type: 'button', 'data-ai': 'run', text: '让 AI 处理', title: '选择命令行工具处理待办批注' }),
+    el('button', 'ai-btn', {
       type: 'button', 'data-ai': 'prompt', text: '复制为提示词',
       title: '把待处理的批注按优先级整理成一份修改意见，复制到剪贴板，粘贴给任何 AI 工具 (Ctrl+Shift+C)',
     }),
@@ -27,7 +29,8 @@ export function aiBar() {
 export function onAiBar(e, cm) {
   const b = e.target.closest('[data-ai]');
   if (!b || !cm) return false;
-  if (b.dataset.ai === 'prompt') cm.copyPrompt();
+  if (b.dataset.ai === 'run') runAi(cm);
+  else if (b.dataset.ai === 'prompt') cm.copyPrompt();
   else reviewMenu(cm, b.getBoundingClientRect());
   return true;
 }

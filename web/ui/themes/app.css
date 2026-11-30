@@ -699,7 +699,26 @@ html.freeze-col .content .table-wrap.frozen.sh-l :is(th, td).cmt-cell.cmt-done:f
 .rail-btn:hover { background: var(--hover); color: var(--fg); }
 .rail-btn.icon { width: 24px; padding: 0; font-size: 13px; }
 /* 交给 AI（F5.1）：复制为提示词、审阅文件 */
-.ai-bar { display: flex; gap: 6px; margin: 0 0 10px; }
+.ai-bar { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+body:has(> #ai-output) { grid-template-rows: var(--tabbar-h) minmax(0, 1fr) auto var(--status-h); }
+#ai-output { min-width: 0; border-top: 1px solid var(--border); background: var(--bg); font-size: 12px; }
+.cli-head { display: flex; align-items: center; gap: 10px; padding: 5px 12px; background: var(--chrome-bg); }
+.cli-head strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cli-state { flex: 1; color: var(--muted); }
+.cli-scroll { height: clamp(85px, 22vh, 240px); padding: 6px 12px; overflow: auto; user-select: text; }
+.cli-log, .cli-result pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.45 Consolas, monospace; }
+.cli-log.trimmed::before { content: '[仅显示最近输出]\\a'; color: var(--muted); }
+.cli-stderr, .cli-warning { color: var(--c-danger); }
+.cli-info, .cli-cwd { color: var(--muted); }
+.cli-result { color: var(--fg); }
+.cli-result p { margin: 4px 0; }
+.cli-fields, .cli-field { display: grid; gap: 5px; }
+.cli-fields { gap: 12px; user-select: text; }
+.cli-fields p { margin: 0; overflow-wrap: anywhere; }
+.cli-fields button { justify-self: start; }
+.cli-field .dlg-input { box-sizing: border-box; width: 100%; margin: 0; }
+.cli-mono { font: 12px/1.45 Consolas, monospace; resize: vertical; }
+.cli-remember { display: flex; align-items: center; gap: 6px; }
 .ai-bar[hidden] { display: none; }
 .ai-btn {
   flex: 1 1 auto; min-width: 0; height: 26px; padding: 0 8px; border: 1px solid var(--border); border-radius: 6px; background: none;

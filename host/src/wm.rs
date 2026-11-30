@@ -989,6 +989,7 @@ pub fn on_window_event<R: Runtime>(window: &tauri::Window<R>, event: &WindowEven
             sync_watch(app);
         }
         WindowEvent::Destroyed => {
+            app.state::<crate::ai_cli::Runs>().close(&label);
             let mut st = core.lock();
             if !st.quitting {
                 st.remove_win(&label);
