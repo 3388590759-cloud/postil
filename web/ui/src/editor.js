@@ -527,7 +527,13 @@ export class SourceEditor {
     const len = this.view.state.doc.length;
     from = Math.max(0, Math.min(len, from));
     to = Math.max(from, Math.min(len, to));
-    this.view.dispatch({ changes: { from, to, insert: String(insert).replace(/\r\n?/g, '\n') }, userEvent: 'input.replace' });
+    return this.applyChanges([{ from, to, insert: String(insert).replace(/\r\n?/g, '\n') }]);
+  }
+
+  /** 一次源码操作，共用一个撤销步骤。 */
+  applyChanges(changes) {
+    if (this.cfg.readOnly) return false;
+    this.view.dispatch({ changes, userEvent: 'input.replace' });
     return true;
   }
 

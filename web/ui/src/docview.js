@@ -5,7 +5,8 @@
 import { invoke, log } from './ipc.js';
 import { el, esc, basename, dirname, debounce, toast, visibleText, linkTip } from './util.js';
 import { markdownHeadings, renderDocument, toLocalPath, splitHash, slugify } from './render.js';
-import { renderMermaidBlocks } from './mermaid.js';
+import { renderMermaidBlocks, diagramActions } from './mermaid.js';
+import { diagramAction } from './health.js';
 import { LineMap, flash } from './linemap.js';
 import { openLightbox, closeLightboxOf, refreshLightbox } from './lightbox.js';
 import { SourceEditor, loadEditor, dominantEol } from './editor.js';
@@ -46,7 +47,7 @@ const DEFER_HIDDEN_RENDER = 512 * 1024;
 const CJK_RE = /[㐀-鿿豈-﫿\u{20000}-\u{2fa1f}]/gu;
 const WORD_RE = /[A-Za-z0-9À-ɏ]+(?:['’.\-][A-Za-z0-9À-ɏ]+)*/g;
 // 提示卡片的英文标题只在卡片标题里隐藏（主题 .callout-title .ct-en），正文里同名的元素照常统计
-const STATS_SKIP = '.katex-mathml, .mermaid-src, .ln, .code-head, .front-matter, .callout-title .ct-en, #views > .doc.is-welcome .welcome-actions';
+const STATS_SKIP = '.katex-mathml, .mermaid-src, .mermaid-action, .ln, .code-head, .front-matter, .callout-title .ct-en, #views > .doc.is-welcome .welcome-actions';
 /** 锚点跳转后闪一下的块：标题、段落、列表项（脚注）、表格行等 */
 const FLASH_BLOCK = 'h1, h2, h3, h4, h5, h6, p, li, tr, dt, dd, blockquote, pre, .code-block, .mermaid-block, .math-block, figure';
 /** 分屏时点击这些元素不跳源码（它们有自己的点击行为） */
@@ -74,7 +75,8 @@ function kindOfPath(p) {
 function keepNode(from, to) {
   if (from.nodeType !== 1) return true;
   const cl = from.classList;
-  if (cl.contains('mermaid-block') && from.dataset.rendered && from.dataset.hash === to.dataset.hash) {
+  if (cl.contains('mermaid-block') && from.dataset.rendered && from.dataset.hash === to.dataset.hash &&
+      from.querySelector('.mermaid-src')?.textContent === to.querySelector('.mermaid-src')?.textContent) {
     for (const a of ['data-line', 'data-line-end']) {
       const v = to.getAttribute(a);
       if (v == null) from.removeAttribute(a); else if (from.getAttribute(a) !== v) from.setAttribute(a, v);
@@ -1448,6 +1450,12 @@ export class DocView {
 
   // ---------- 链接、按钮、图片和图表 ----------
   onClick(e) {
+    const button = e.target.closest('.mermaid-action');
+    const action = diagramActions.get(button);
+    if (action && this.content.contains(button)) {
+      diagramAction(this, button, action).catch(err => toast(String(err), { error: true }));
+      return;
+    }
     const wact = e.target.closest('[data-welcome-act]');
     if (wact && this.content.contains(wact)) {
       if (this.isWelcome()) this.hooks.welcomeAction && this.hooks.welcomeAction(wact.dataset.welcomeAct, wact);

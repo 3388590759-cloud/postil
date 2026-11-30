@@ -28,6 +28,7 @@ import {
 import { shortcutsDialog, aiSetupDialog, aboutDialog, helpMenu } from './help.js';
 import { agentNamesSig } from './cards.js';
 import { handleMcpRequest, buildReaderContext } from './mcp_bridge.js';
+import { showHealth } from './health.js';
 
 const MODE_NAMES = { read: '阅读', source: '源码', split: '分屏' };
 let init = null;
@@ -747,6 +748,7 @@ function runCommand(name) {
     case 'save': return save();
     case 'saveAs': return save({ as: true });
     case 'reload': { const v = activeView(); return v ? manualReload(v) : null; }
+    case 'health': return showHealth(activeView());
     case 'autoReload': return toggleAutoReload();
     case 'sidebar': return sidebar.toggle();
     case 'fileTree': return sidebar.showPanel('files');
@@ -798,6 +800,7 @@ function mainMenu() {
     { label: '保存', kbd: 'Ctrl+S', disabled: !doc, action: () => runCommand('save') },
     { label: '另存为…', kbd: 'Ctrl+Shift+S', disabled: !doc, action: () => runCommand('saveAs') },
     { label: '重新加载', disabled: !doc, action: () => runCommand('reload') },
+    { label: '文档体检…', disabled: !doc, action: () => runCommand('health') },
     { label: '导出与打印…', disabled: !doc, action: () => exportMenu($('#menu-btn'), { align: 'right' }) },
     { label: '打印…', kbd: 'Ctrl+P', disabled: !doc, action: () => runCommand('print') },
     { sep: true },

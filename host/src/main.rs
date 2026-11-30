@@ -10,6 +10,7 @@ mod commands;
 mod comments;
 mod docs;
 mod export;
+mod headless;
 mod inline;
 mod ipc;
 mod mcp;
@@ -32,6 +33,9 @@ use std::sync::Arc;
 use tauri::{Manager, RunEvent};
 
 fn main() {
+    if std::env::args_os().skip(1).eq([std::ffi::OsString::from("--postil-render-stdio")]) {
+        std::process::exit(headless::worker());
+    }
     let cwd = std::env::current_dir().unwrap_or_default();
     let cmd = match cli::parse(std::env::args_os().skip(1), &cwd) {
         Ok(c) => c,
@@ -39,6 +43,8 @@ fn main() {
             let first = std::env::args_os().nth(1);
             let usage = if first.as_deref() == Some(std::ffi::OsStr::new("review")) {
                 cli::REVIEW_USAGE
+            } else if first.as_deref() == Some(std::ffi::OsStr::new("validate")) {
+                cli::VALIDATE_USAGE
             } else if first.as_deref() == Some(std::ffi::OsStr::new("mcp")) {
                 cli::MCP_USAGE
             } else {
@@ -51,6 +57,7 @@ fn main() {
     let req = match cmd {
         cli::Command::Review { path, format } => std::process::exit(run_review(&path, format)),
         cli::Command::Mcp => std::process::exit(run_mcp()),
+        cli::Command::Validate { path, json } => std::process::exit(headless::validate_cli(&path, json)),
         cli::Command::Help => return platform::print(cli::HELP, false),
         cli::Command::Version => return platform::print(&format!("Postil {}\n", commands::VERSION), false),
         cli::Command::Reserved(name, ver) => {
@@ -245,6 +252,7 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::export_capture_finish,
             commands::log_js,
             commands::mcp_reply,
+            validate::document_health,
             commands::ai_mcp_status,
             commands::ai_mcp_preview,
             commands::ai_mcp_apply,
@@ -291,7 +299,7 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             }
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(app_context())
         .unwrap_or_else(|e| {
             platform::error_box("Postil", &format!("无法启动：{e}\n\n请确认已安装 Microsoft Edge WebView2 Runtime。"));
             std::process::exit(1);
@@ -303,4 +311,8 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             core_exit.save_now();
         }
     });
+}
+
+fn app_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
 }

@@ -8,6 +8,8 @@ let configKey = '';
 let seq = 0;
 let chain = Promise.resolve();
 const cache = new Map();
+// 仅信任由本次渲染产生的操作按钮；文档 HTML 不能伪造可写回的修复。
+export const diagramActions = new WeakMap();
 
 const FONT = '"Microsoft YaHei UI","Microsoft YaHei","PingFang SC",sans-serif';
 /** 图里的文字字号（与正文一致，F12-04） */
@@ -113,6 +115,87 @@ function sourceOf(block) {
   return pre ? pre.textContent : '';
 }
 
+// 仅处理流程图节点和连线。跳过引号、注释、指令及有特殊形状的合法节点。
+function repairFlowLine(line) {
+  if (/^\s*(?:%%|style\b|classDef\b|click\b|linkStyle\b|subgraph\b|class\b)/.test(line)) return line;
+  if (/^\s*(?:graph|flowchart)\s*$/.test(line)) return line.trimEnd() + ' TD';
+  const tokens = /%%.*$|"[^"]*"|--\s*"([^"|]+)"\s*-->|——?>|-->\s*>|[\p{L}\p{N}_]+(?:-[\p{L}\p{N}_]+)*([[({])?/gu;
+  let out = '', start = 0, m;
+  while ((m = tokens.exec(line))) {
+    let replacement = m[0];
+    if (m[1] != null) replacement = '-->|"' + m[1] + '"|';
+    else if (m[2]) {
+      const open = m[2], close = { '[': ']', '(': ')', '{': '}' }[open];
+      const begin = tokens.lastIndex;
+      let end = begin, depth = 1, quoted = false;
+      while (end < line.length) {
+        const c = line[end];
+        if (c === '"') quoted = !quoted;
+        if (!quoted) {
+          if (c === open) depth++;
+          if (c === close && --depth === 0) break;
+          if (line.startsWith('-->', end) || line.startsWith('%%', end)) break;
+        }
+        end++;
+      }
+      const closed = line[end] === close;
+      const raw = line.slice(begin, end);
+      const label = closed ? raw : raw.trimEnd();
+      const specialShape = (open === '[' && /^(?:\[.*\]|\(.*\)|[/\\].*[/\\])$/.test(label))
+        || (open === '(' && /^(?:\(.*\)|\[.*\])$/.test(label))
+        || (open === '{' && /^\{.*\}$/.test(label));
+      const quote = !specialShape && !label.includes('"') && /[()[\]:;<>]/.test(label);
+      // 不能推断多重缺失的闭括号或引号。保留原文，由解析器给出错误。
+      replacement += quote ? '"' + label + '"' : label;
+      if (closed || (!quoted && depth === 1 && label)) replacement += close;
+      replacement += raw.slice(label.length);
+      tokens.lastIndex = closed ? end + 1 : end;
+    } else if (/^[—-]/.test(m[0])) replacement = '-->';
+    out += line.slice(start, m.index) + replacement;
+    start = tokens.lastIndex;
+  }
+  return out + line.slice(start);
+}
+
+function repairFlowchart(code) {
+  const lines = code.split('\n');
+  let i = lines.findIndex(line => line.trim());
+  if (i < 0) return null;
+  if (lines[i].trim() === '---') {
+    do { i++; } while (i < lines.length && lines[i].trim() !== '---');
+    i++;
+  }
+  while (i < lines.length && (!lines[i].trim() || lines[i].trimStart().startsWith('%%'))) i++;
+  if (!/^\s*(?:flowchart|graph)\b/.test(lines[i] || '')) return null;
+  let insideString = false;
+  for (; i < lines.length; i++) {
+    if (!insideString && lines[i].trimStart().startsWith('%%')) continue;
+    const quotes = (lines[i].match(/"/g) || []).length;
+    const multiline = insideString || quotes % 2 !== 0;
+    if (quotes % 2) insideString = !insideString;
+    if (!multiline) lines[i] = repairFlowLine(lines[i]);
+  }
+  const result = lines.join('\n');
+  return result === code ? null : result;
+}
+
+export async function diagnoseMermaid(mm, code) {
+  try {
+    if (!code.trim()) throw new Error('图表内容为空');
+    await mm.parse(code);
+    return null;
+  } catch (e) {
+    const detail = String(e?.message || e?.str || e).trim();
+    const relative = Number(/\b(?:on|at) line\s+(\d+)/i.exec(detail)?.[1]) || 1;
+    const offset = Math.min(code.trimEnd().split('\n').length - 1,
+      (code.match(/^\s*\n/)?.[0].split('\n').length || 1) - 1 + relative - 1);
+    let fixed = null;
+    const candidate = repairFlowchart(code);
+    if (candidate && await mm.parse(candidate, { suppressErrors: true })) fixed = candidate;
+    return { offset, fixed, message: 'Mermaid 语法错误：' + detail };
+  }
+}
+
 function errorHtml(e, syntax) {
   const msg = String((e && (e.message || e.str)) || e || '未知错误').trim();
   return `<div class="mermaid-error ${syntax ? 'mermaid-syntax' : 'mermaid-failed'}"><div class="mermaid-error-title">${syntax ? 'Mermaid 图表语法错误' : 'Mermaid 图表绘制失败'}</div><pre>${esc(msg)}</pre></div>`;
@@ -136,9 +219,19 @@ async function ganttAxis(mm, code) {
   return '%m-%d';
 }
 
-function showSvg(target, svg) {
-  target.innerHTML = svg;
+function action(target, label, data) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'mermaid-action';
+  button.textContent = label;
+  diagramActions.set(button, data);
+  target.append(button);
+}
+
+function showSvg(target, entry) {
+  target.innerHTML = entry.svg;
   fitSvg(target.querySelector('svg'));
+  if (entry.issue) action(target, '已自动修复 · 查看差异', { kind: 'diff', issue: entry.issue });
 }
 
 async function renderOne(block, key, scheme) {
@@ -148,10 +241,11 @@ async function renderOne(block, key, scheme) {
     block.dataset.hash === hash && pageKey() === key;
   if (!current()) return false;
   const code = sourceOf(block);
-  const ck = hash + '|' + key;
-  let svg = cache.get(ck);
+  const ck = key + '|' + code;
+  let entry = cache.get(ck);
   let error, syntax = false;
-  if (!svg) {
+  let issue = null;
+  if (!entry) {
     const id = 'postil-mm-' + (++seq);
     let mm;
     try {
@@ -166,20 +260,39 @@ async function renderOne(block, key, scheme) {
         mm.initialize(options);
         configKey = config;
       }
-      svg = (await mm.render(id, code)).svg;
-      cache.set(ck, svg);
+      let rendered;
+      try {
+        rendered = await mm.render(id, code);
+      } catch (e) {
+        issue = await diagnoseMermaid(mm, code);
+        syntax = !!issue;
+        if (!issue?.fixed) throw e;
+        rendered = await mm.render(id + '-fix', issue.fixed);
+      }
+      entry = { svg: rendered.svg, issue };
+      cache.set(ck, entry);
       if (cache.size > 300) cache.delete(cache.keys().next().value);
     } catch (e) {
       error = e;
-      if (mm && current()) syntax = !(await mm.parse(code, { suppressErrors: true }));
+      if (mm && !issue && current()) {
+        issue = await diagnoseMermaid(mm, code);
+        syntax = !!issue;
+      }
     } finally {
       document.getElementById(id)?.remove();
       document.getElementById('d' + id)?.remove();
+      document.getElementById('d' + id + '-fix')?.remove();
     }
   }
   if (!current()) return false;
-  if (svg) showSvg(target, svg);
-  else target.innerHTML = errorHtml(error, syntax);
+  if (entry) showSvg(target, entry);
+  else {
+    target.innerHTML = errorHtml(error, syntax);
+    const diagnosis = { offset: issue?.offset || 0, message: issue?.message || String(error) };
+    const panel = target.querySelector('.mermaid-error');
+    action(panel, '定位源码', { kind: 'source', issue: diagnosis });
+    action(panel, '复制错误给 AI', { kind: 'copy', issue: diagnosis });
+  }
   block.dataset.rendered = key;
   return true;
 }
@@ -198,7 +311,7 @@ export function renderMermaidBlocks(list, theme, scheme, retry = false) {
     for (const block of list) {
       if (!block.isConnected) continue;
       if (block.dataset.rendered === key && !(retry && block.querySelector('.mermaid-failed'))) continue;
-      const svg = cache.get(block.dataset.hash + '|' + key);
+      const svg = cache.get(key + '|' + sourceOf(block));
       const target = block.querySelector('.mermaid-svg');
       if (svg && target) {
         showSvg(target, svg);

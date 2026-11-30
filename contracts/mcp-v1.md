@@ -216,7 +216,7 @@ AI 主动在指定文档上新增一条批注（如向作者提问、指出遗�
     "path": "D:\\docs\\方案.md",
     "valid": false,
     "rendererChecked": true,
-    "summary": { "errors": 1, "warnings": 1 },
+    "summary": { "errors": 1, "warnings": 0 },
     "issues": [
       {
         "type": "mermaid",
@@ -230,7 +230,8 @@ AI 主动在指定文档上新增一条批注（如向作者提问、指出遗�
   }
   ```
   - `type` 取值：`mermaid`、`katex`、`broken-link`、`missing-image`、`undefined-footnote`、`heading-skip`、`syntax`。
-  - Postil 主窗口运行时复用内置 WebView2 里的 `mermaid.parse` 与 `katex.renderToString` 完成真渲染校验（`rendererChecked: true`）；未运行时执行静态规则与 Mermaid 保守语法启发式校验（`rendererChecked: false`）。
+  - 运行中的阅读器和独立后台 WebView 使用同一套 Mermaid 与 KaTeX 解析器。校验成功执行时返回 `rendererChecked: true`，执行失败时返回工具错误。
+  - `line` 从 1 开始。`autoFixable` 为 true 时，`fixSuggestion` 是已通过 Mermaid 解析的完整图表源码，不含 Markdown 围栏。校验只读。
 
 ---
 

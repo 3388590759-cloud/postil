@@ -1033,6 +1033,22 @@ html.export-prepare .content g.cmt-el { filter: none !important; }
 html.export-prepare .content .table-wrap::before,
 html.export-prepare .content .table-wrap::after,
 html.export-prepare .content .mermaid-block.mm-tall::before { display: none !important; }
+html.export-prepare .mermaid-action { display: none !important; }
+.mermaid-action, .health-location {
+  border: 1px solid var(--border); border-radius: 5px; padding: 3px 8px;
+  background: var(--ui-solid); color: var(--accent); font: inherit; font-size: 12px; cursor: pointer;
+}
+.mermaid-error .mermaid-action { margin: 6px 6px 0 0; }
+.mermaid-svg:has(> .mermaid-action) { display: flex; flex-direction: column; }
+.mermaid-svg > .mermaid-action { order: -1; align-self: flex-end; margin-bottom: 6px; }
+.health-item { padding: 10px 0; border-top: 1px solid var(--border); }
+.health-item pre, .repair-diff pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 5px 0; }
+.health-item summary { cursor: pointer; }
+.repair-line { margin-top: 10px; color: var(--muted); }
+.repair-diff pre { padding: 4px 8px; }
+.repair-old { background: var(--c-danger-bg); color: var(--c-danger); }
+.repair-new { background: var(--c-success-bg); color: var(--c-success); }
+@media print { .mermaid-action { display: none !important; } }
 html.export-prepare .content .table-wrap :is(th, td):first-child { box-shadow: none !important; }
 
 /* 长图截取：展开全篇高度（去掉应用外壳的 100% 视口裁切），供 WebView2 CDP captureBeyondViewport 分片截取 */

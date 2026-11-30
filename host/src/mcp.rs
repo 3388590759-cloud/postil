@@ -15,7 +15,7 @@ use crate::paths::Paths;
 use crate::review::{self, Loc};
 use crate::settings;
 use crate::util::{fnv64, now_iso, now_ms, path_key};
-use crate::validate::{self, RendererIssue};
+use crate::validate;
 use rmcp::{
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, JsonObject,
@@ -1501,20 +1501,22 @@ impl PostilMcp {
         let doc = validate_doc_path(raw_path, true)?;
         let data = docs::read_doc(&doc.to_string_lossy(), None)?;
 
-        let renderer_issues: Option<Vec<RendererIssue>> = self
-            .ipc_call(
-                &Request::ValidateRender { path: path_string(&doc), text: data.text.clone() },
+        let path = path_string(&doc);
+        // 命名管道单帧上限 16 MiB。大文档直接走后台渲染，给 JSON 转义留出余量。
+        let reply = if data.text.len() > 2 * 1024 * 1024 { None } else {
+            self.ipc_call(
+                &Request::ValidateRender { path: path.clone(), text: data.text.clone() },
                 Duration::from_secs(8),
             )?
-            .and_then(|r| r.data)
-            .and_then(|d| {
-                if d.get("checked").and_then(Value::as_bool) != Some(true) {
-                    return None;
-                }
-                serde_json::from_value(d.get("issues")?.clone()).ok()
-            });
-
-        let result = validate::validate_document(&doc, &data.text, renderer_issues);
+        };
+        let rendered = match reply.and_then(|r| r.data) {
+            // 旧阅读器缺少代码范围与新版修复规则，交给本版本的后台渲染器。
+            Some(report) if report.get("literalRanges").is_some_and(Value::is_array)
+                && report.get("checked").and_then(Value::as_bool) == Some(true) =>
+                serde_json::from_value::<crate::headless::RenderReport>(report).map_err(|e| e.to_string())?,
+            _ => crate::headless::render(&path, &data.text)?,
+        };
+        let result = rendered.finish(&doc, &data.text)?;
         serde_json::to_value(result).map_err(|e| e.to_string())
     }
 

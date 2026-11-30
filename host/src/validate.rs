@@ -1,15 +1,4 @@
-//! 文档静态校验与 Mermaid 保守自动修复（PRD F5-11、F2-12、§8.5 `validate_document`）
-//!
-//! 职责：
-//! - 静态校验（无界面、纯 Rust，Postil 未运行时也能执行）：
-//!   1. `broken-link`：失效的相对路径链接与站内/跨文档 `#锚点`；
-//!   2. `missing-image`：缺失的本地图片（Markdown 图片语法与 HTML `<img>`）；
-//!   3. `undefined-footnote`：未定义的脚注引用 `[^id]`；
-//!   4. `heading-skip`：标题层级跳跃（例如 H1 直接跳到 H3）；
-//!   5. `syntax`：未闭合的代码围栏（```` ``` ```` / `~~~`）或块级公式（`$$`）；
-//!   6. `mermaid`：未连接 WebView 渲染器时的保守语法启发式检测与自动修复建议。
-//! - 渲染器合并：Postil 主窗口运行时由 WebView 执行真实的 `mermaid.parse` 与 `katex.renderToString`，
-//!   再与静态校验问题合并，统一按行号排序返回。
+//! F5 文档体检：合并本地资源、Markdown 结构和真实 Mermaid / KaTeX 渲染器的诊断。
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -48,7 +37,7 @@ pub struct ValidateResult {
 }
 
 /// 渲染器（WebView2）返回的 Mermaid / KaTeX 校验条目
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RendererIssue {
     #[serde(rename = "type")]
@@ -96,19 +85,7 @@ fn collect_anchors(text: &str) -> HashSet<String> {
             i += 1;
             continue;
         }
-        let setext = lines.get(i + 1).is_some_and(|next| {
-            let bar = next.trim_end().trim_start_matches(' ');
-            next.len() - next.trim_start_matches(' ').len() <= 3 && !bar.is_empty()
-                && (bar.bytes().all(|b| b == b'=') || bar.bytes().all(|b| b == b'-'))
-        });
-        let paragraph = line.trim();
-        let can_be_title = !paragraph.is_empty() && !line.starts_with("    ")
-            && !line.starts_with('\t') && !paragraph.starts_with(['>', '<'])
-            && !["- ", "* ", "+ "].iter().any(|marker| paragraph.starts_with(marker))
-            && !paragraph.chars().all(|ch| ch == '-' || ch == '=');
-        let title = parse_atx_heading(line).map(|(_, t)| t)
-            .or_else(|| (setext && can_be_title).then_some(paragraph));
-        if let Some(title) = title {
+        if let Some((_, title)) = heading_at(line, lines.get(i + 1).copied()) {
             let clean = strip_inline_md(title);
             let base = slugify(&clean);
             if !base.is_empty() {
@@ -231,6 +208,20 @@ pub(crate) fn is_closing_fence(line: &str, ch: char, min_len: usize) -> bool {
     }
     let count = trimmed.chars().take_while(|&c| c == ch).count();
     count >= min_len && trimmed[count..].trim().is_empty()
+}
+
+fn heading_at<'a>(line: &'a str, next: Option<&str>) -> Option<(u8, &'a str)> {
+    if let Some(atx) = parse_atx_heading(line) { return Some(atx); }
+    let bar = next?.trim_end();
+    let marker = bar.trim_start_matches(' ');
+    let title = line.trim();
+    if bar.len() - marker.len() > 3 || marker.is_empty() || title.is_empty()
+        || line.starts_with("    ") || line.starts_with('\t') || title.starts_with(['>', '<'])
+        || ["- ", "* ", "+ "].iter().any(|prefix| title.starts_with(prefix))
+        || title.chars().all(|ch| matches!(ch, '-' | '=')) { return None; }
+    if marker.bytes().all(|b| b == b'=') { Some((1, title)) }
+    else if marker.bytes().all(|b| b == b'-') { Some((2, title)) }
+    else { None }
 }
 
 fn parse_atx_heading(line: &str) -> Option<(u8, &str)> {
@@ -521,268 +512,6 @@ fn scan_footnote_refs(line: &str) -> Vec<String> {
     out
 }
 
-/// 对 Mermaid 源码做保守自动修复（PRD F2-12）：
-/// 1. 把 `--"文字"-->` / `-- "文字" -->` 等不规范连线文字改成 `-->|"文字"|`；
-/// 2. 给 `A[含(括号)或:的标签]` 中含 `()`/`:`/`[]` 的未加引号节点标签加双引号；
-/// 3. 补齐行末明显缺少闭合的简单方括号 `A[文字`。
-/// 若有修复返回 `Some(fixed)`，否则返回 `None`。
-pub fn try_autofix_mermaid(code: &str) -> Option<String> {
-    let mut changed = false;
-    let mut out_lines: Vec<String> = Vec::new();
-
-    for raw_line in code.split('\n') {
-        let had_cr = raw_line.ends_with('\r');
-        let line = raw_line.trim_end_matches('\r');
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("%%") {
-            out_lines.push(raw_line.to_string());
-            continue;
-        }
-        let mut cur = fix_mermaid_edge_quotes(line);
-        cur = fix_mermaid_node_labels(&cur);
-        cur = fix_mermaid_unclosed_bracket(&cur);
-        if cur != line {
-            changed = true;
-        }
-        if had_cr {
-            cur.push('\r');
-        }
-        out_lines.push(cur);
-    }
-
-    if changed {
-        Some(out_lines.join("\n"))
-    } else {
-        None
-    }
-}
-
-/// 把 `--"文字"-->`、`-- "文字" -->`、`=="文字"==>`、`-. "文字" .->` 修复为标准写法
-fn fix_mermaid_edge_quotes(line: &str) -> String {
-    let mut out = line.to_string();
-    for (open, close, repl) in [
-        ("--\"", "\"-->", "-->|\""),
-        ("-- \"", "\" -->", "-->|\""),
-        ("==\"", "\"==>", "==>|\""),
-        ("== \"", "\" ==>", "==>|\""),
-        ("-.\"", "\".->", "-.->|\""),
-        ("-. \"", "\" .->", "-.->|\""),
-    ] {
-        while let Some(a) = out.find(open) {
-            let after_open = a + open.len();
-            let Some(b_rel) = out[after_open..].find(close) else { break };
-            let label = out[after_open..after_open + b_rel].to_string();
-            let end = after_open + b_rel + close.len();
-            let replacement = format!("{repl}{label}\"|");
-            out.replace_range(a..end, &replacement);
-        }
-    }
-    out
-}
-
-/// 给 `NodeId[含()或:的标签]` 自动加双引号（跳过已有引号、双层图形语法如 `[[...]]`/`[(...)]`/`[/.../]` 及链接/样式指令）
-fn fix_mermaid_node_labels(line: &str) -> String {
-    let t = line.trim_start();
-    if t.starts_with("style ")
-        || t.starts_with("classDef ")
-        || t.starts_with("class ")
-        || t.starts_with("click ")
-        || t.starts_with("linkStyle ")
-        || t.starts_with("subgraph ")
-        || t.starts_with("end")
-        || t.starts_with("%%")
-    {
-        return line.to_string();
-    }
-    let chars: Vec<char> = line.chars().collect();
-    let mut out = String::with_capacity(line.len() + 8);
-    let mut i = 0;
-    while i < chars.len() {
-        // 识别紧跟在节点标识符后的 `[`
-        let is_id_prev = i > 0 && (chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_');
-        if chars[i] == '[' && is_id_prev {
-            // 跳过 Mermaid 特殊多字符形状前缀 `[[`, `[(`, `[/`, `[\`
-            if matches!(chars.get(i + 1), Some('[' | '(' | '/' | '\\' | '"')) {
-                out.push(chars[i]);
-                i += 1;
-                continue;
-            }
-            // 找到与当前 `[` 匹配的 `]`（允许内部嵌套成对 `[...]`）
-            let mut depth = 1usize;
-            let mut j = i + 1;
-            let mut close = None;
-            while j < chars.len() {
-                if chars[j] == '[' {
-                    depth += 1;
-                } else if chars[j] == ']' {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = Some(j);
-                        break;
-                    }
-                }
-                j += 1;
-            }
-            if let Some(c) = close {
-                let inner: String = chars[i + 1..c].iter().collect();
-                let needs_quote = !inner.is_empty()
-                    && !inner.starts_with('"')
-                    && inner.chars().any(|ch| matches!(ch, '(' | ')' | ':' | '[' | ']' | '<' | '>'));
-                if needs_quote {
-                    let escaped = inner.replace('"', "&quot;");
-                    out.push('[');
-                    out.push('"');
-                    out.push_str(&escaped);
-                    out.push('"');
-                    out.push(']');
-                    i = c + 1;
-                    continue;
-                }
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
-}
-
-/// 补齐行末明显未闭合的单个 `[` 节点标签（如 `A --> B[完成` → `A --> B[完成]`）
-fn fix_mermaid_unclosed_bracket(line: &str) -> String {
-    let mut open = 0i32;
-    let mut in_quote = false;
-    for ch in line.chars() {
-        if ch == '"' {
-            in_quote = !in_quote;
-        } else if !in_quote {
-            if ch == '[' {
-                open += 1;
-            } else if ch == ']' {
-                open -= 1;
-            }
-        }
-    }
-    if open == 1 && !in_quote && !line.trim_end().ends_with('[') {
-        format!("{line}]")
-    } else {
-        line.to_string()
-    }
-}
-
-const MERMAID_KEYWORDS: &[&str] = &[
-    "graph",
-    "flowchart",
-    "sequencediagram",
-    "classdiagram",
-    "statediagram",
-    "statediagram-v2",
-    "erdiagram",
-    "journey",
-    "gantt",
-    "pie",
-    "quadrantchart",
-    "requirementdiagram",
-    "gitgraph",
-    "c4context",
-    "c4container",
-    "c4component",
-    "c4dynamic",
-    "c4deployment",
-    "mindmap",
-    "timeline",
-    "zenuml",
-    "sankey-beta",
-    "xychart-beta",
-    "block-beta",
-    "packet-beta",
-    "kanban",
-    "architecture-beta",
-    "radar-beta",
-    "treemap-beta",
-];
-
-/// 无渲染器时的保守 Mermaid 启发式校验（仅在未连接 WebView2 时启用）
-fn validate_mermaid_static(code: &str, base_line: u32) -> Vec<Issue> {
-    let mut issues = Vec::new();
-    let lines: Vec<&str> = code.lines().collect();
-    let mut start_idx = skip_front_matter(&lines);
-    while start_idx < lines.len() {
-        let t = lines[start_idx].trim();
-        if t.is_empty() || t.starts_with("%%") {
-            start_idx += 1;
-            continue;
-        }
-        break;
-    }
-    if start_idx >= lines.len() {
-        issues.push(Issue {
-            kind: "mermaid".into(),
-            severity: "error".into(),
-            line: base_line,
-            message: "Mermaid 图表内容为空".into(),
-            auto_fixable: false,
-            fix_suggestion: None,
-        });
-        return issues;
-    }
-    let header_word = lines[start_idx].trim().split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-    if !MERMAID_KEYWORDS.contains(&header_word.as_str()) {
-        issues.push(Issue {
-            kind: "mermaid".into(),
-            severity: "error".into(),
-            line: base_line + start_idx as u32,
-            message: format!("无法识别的 Mermaid 图表类型：{header_word}"),
-            auto_fixable: false,
-            fix_suggestion: None,
-        });
-        return issues;
-    }
-
-    let fixed_block = try_autofix_mermaid(code);
-    for (idx, raw) in lines.iter().enumerate().skip(start_idx + 1) {
-        let t = raw.trim();
-        if t.is_empty() || t.starts_with("%%") {
-            continue;
-        }
-        let ln = base_line + idx as u32;
-        if t.contains("--\"") && t.contains("\"-->") || t.contains("-- \"") && t.contains("\" -->") {
-            issues.push(Issue {
-                kind: "mermaid".into(),
-                severity: "error".into(),
-                line: ln,
-                message: "Mermaid 连线标签写法不规范（应使用 -->|\"文字\"| 而非 --\"文字\"-->）".into(),
-                auto_fixable: fixed_block.is_some(),
-                fix_suggestion: fixed_block.clone(),
-            });
-            continue;
-        }
-        let line_fixed = fix_mermaid_node_labels(raw);
-        if line_fixed != *raw {
-            issues.push(Issue {
-                kind: "mermaid".into(),
-                severity: "error".into(),
-                line: ln,
-                message: "Mermaid 节点标签包含未加引号的特殊字符（() / : / [] 等），可能导致渲染报错".into(),
-                auto_fixable: fixed_block.is_some(),
-                fix_suggestion: fixed_block.clone(),
-            });
-            continue;
-        }
-        let unclosed_fixed = fix_mermaid_unclosed_bracket(raw);
-        if unclosed_fixed != *raw {
-            issues.push(Issue {
-                kind: "mermaid".into(),
-                severity: "error".into(),
-                line: ln,
-                message: "Mermaid 节点方括号未闭合".into(),
-                auto_fixable: fixed_block.is_some(),
-                fix_suggestion: fixed_block.clone(),
-            });
-        }
-    }
-    issues
-}
-
-// 屏蔽 HTML 注释并保留换行和同行其余内容。代码围栏和行内代码由各自扫描器处理。
 fn visible_markdown(text: &str) -> String {
     let lf = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut out = String::with_capacity(lf.len());
@@ -827,30 +556,19 @@ fn ref_key(id: &str) -> String {
     id.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
-/// 静态校验整篇文档；`renderer_issues` 为 `Some` 时表示已由 WebView 渲染器执行真 Mermaid/KaTeX 校验
-pub fn validate_document(doc: &Path, text: &str, renderer_issues: Option<Vec<RendererIssue>>) -> ValidateResult {
-    let mut issues: Vec<Issue> = Vec::new();
+/// 面板使用当前编辑快照，与 CLI/MCP 共享合并、排序和严重度规则。
+#[tauri::command]
+pub async fn document_health(path: String, text: String, rendered: crate::headless::RenderReport) -> Result<ValidateResult, String> {
+    tauri::async_runtime::spawn_blocking(move || rendered.finish(Path::new(&path), &text))
+        .await.map_err(|e| e.to_string())?
+}
+
+pub fn validate_document(doc: &Path, text: &str, renderer_issues: Vec<RendererIssue>) -> ValidateResult {
+    let mut issues: Vec<Issue> = renderer_issues.into_iter().map(|r| Issue {
+        kind: r.kind, severity: "error".into(), line: r.line.max(1), message: r.message,
+        auto_fixable: r.auto_fixable, fix_suggestion: r.fix_suggestion,
+    }).collect();
     let (kind, _, _) = crate::docs::kind_of(doc);
-    let renderer_checked = renderer_issues.is_some();
-
-    if kind == "mermaid" {
-        if let Some(ri) = renderer_issues {
-            for r in ri {
-                issues.push(Issue {
-                    kind: r.kind,
-                    severity: "error".into(),
-                    line: r.line.max(1),
-                    message: r.message,
-                    auto_fixable: r.auto_fixable,
-                    fix_suggestion: r.fix_suggestion,
-                });
-            }
-        } else {
-            issues.extend(validate_mermaid_static(text, 1));
-        }
-        return finish(doc, issues, renderer_checked);
-    }
-
     if kind != "markdown" {
         // JSON / YAML / 代码文件：仅 JSON 做语法校验
         let ext = doc.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -867,7 +585,7 @@ pub fn validate_document(doc: &Path, text: &str, renderer_issues: Option<Vec<Ren
                 });
             }
         }
-        return finish(doc, issues, renderer_checked);
+        return finish(doc, issues);
     }
 
     // 屏蔽 Postil 原文批注 HTML 注释，避免批注里的引用被误判为文档正文链接/脚注
@@ -878,7 +596,7 @@ pub fn validate_document(doc: &Path, text: &str, renderer_issues: Option<Vec<Ren
 
     let lines: Vec<&str> = masked.lines().collect();
     let start_i = skip_front_matter(&lines);
-    let mut fence: Option<(char, usize, String, u32, Vec<&str>)> = None;
+    let mut fence: Option<(char, usize, u32)> = None;
     let mut math_open: Option<u32> = None;
     let mut prev_heading: u8 = 0;
     let mut footnote_defs: HashSet<String> = HashSet::new();
@@ -890,21 +608,13 @@ pub fn validate_document(doc: &Path, text: &str, renderer_issues: Option<Vec<Ren
         let line = raw.trim_end_matches('\r');
         let ln = (idx + 1) as u32;
 
-        if let Some((fc, fl, ref lang, start_ln, ref mut buf)) = fence {
-            if is_closing_fence(line, fc, fl) {
-                if !renderer_checked && (lang == "mermaid" || lang == "mmd") {
-                    let body = buf.join("\n");
-                    issues.extend(validate_mermaid_static(&body, start_ln + 1));
-                }
-                fence = None;
-            } else {
-                buf.push(line);
-            }
+        if let Some((fc, fl, _)) = fence {
+            if is_closing_fence(line, fc, fl) { fence = None; }
             continue;
         }
 
-        if let Some((fc, fl, lang)) = opening_fence(line) {
-            fence = Some((fc, fl, lang, ln, Vec::new()));
+        if let Some((fc, fl, _)) = opening_fence(line) {
+            fence = Some((fc, fl, ln));
             continue;
         }
 
@@ -928,7 +638,7 @@ pub fn validate_document(doc: &Path, text: &str, renderer_issues: Option<Vec<Ren
         }
 
         // 1. 标题层级跳跃
-        if let Some((level, _)) = parse_atx_heading(line) {
+        if let Some((level, _)) = heading_at(line, lines.get(idx + 1).copied()) {
             if prev_heading > 0 && level > prev_heading + 1 {
                 issues.push(Issue {
                     kind: "heading-skip".into(),
@@ -982,7 +692,7 @@ pub fn validate_document(doc: &Path, text: &str, renderer_issues: Option<Vec<Ren
         }
     }
 
-    if let Some((_, _, _, start_ln, _)) = fence {
+    if let Some((_, _, start_ln)) = fence {
         issues.push(Issue {
             kind: "syntax".into(),
             severity: "error".into(),
@@ -1021,21 +731,7 @@ pub fn validate_document(doc: &Path, text: &str, renderer_issues: Option<Vec<Ren
         }
     }
 
-    // 合并来自运行中 WebView 的真 Mermaid / KaTeX 校验结果
-    if let Some(ri) = renderer_issues {
-        for r in ri {
-            issues.push(Issue {
-                kind: r.kind,
-                severity: "error".into(),
-                line: r.line.max(1),
-                message: r.message,
-                auto_fixable: r.auto_fixable,
-                fix_suggestion: r.fix_suggestion,
-            });
-        }
-    }
-
-    finish(doc, issues, renderer_checked)
+    finish(doc, issues)
 }
 
 fn check_ref(
@@ -1116,14 +812,14 @@ fn check_ref(
     }
 }
 
-fn finish(doc: &Path, mut issues: Vec<Issue>, renderer_checked: bool) -> ValidateResult {
+fn finish(doc: &Path, mut issues: Vec<Issue>) -> ValidateResult {
     issues.sort_by_key(|i| (i.line, i.severity != "error", i.kind.clone()));
     let errors = issues.iter().filter(|i| i.severity == "error").count();
     let warnings = issues.iter().filter(|i| i.severity != "error").count();
     ValidateResult {
         path: crate::cli::path_string(doc),
         valid: errors == 0,
-        renderer_checked,
+        renderer_checked: true,
         summary: ValidateSummary { errors, warnings },
         issues,
     }
@@ -1171,15 +867,14 @@ flowchart LR
 
 [^1]: 这是已定义的脚注
 ";
-        let res = validate_document(&doc, md, None);
+        let res = validate_document(&doc, md, vec![]);
         assert!(!res.valid);
-        assert!(!res.renderer_checked);
+        assert!(res.renderer_checked);
         let kinds: Vec<&str> = res.issues.iter().map(|i| i.kind.as_str()).collect();
         assert!(kinds.contains(&"heading-skip"), "{:?}", res.issues);
         assert!(kinds.contains(&"broken-link"), "{:?}", res.issues);
         assert!(kinds.contains(&"missing-image"), "{:?}", res.issues);
         assert!(kinds.contains(&"undefined-footnote"), "{:?}", res.issues);
-        assert!(kinds.contains(&"mermaid"), "{:?}", res.issues);
         // 确认未误报有效链接/图片/外链/行内代码/已定义脚注
         assert!(!res.issues.iter().any(|i| i.message.contains("ok.png")), "{:?}", res.issues);
         assert!(!res.issues.iter().any(|i| i.message.contains("目标节")), "{:?}", res.issues);
@@ -1187,12 +882,6 @@ flowchart LR
         assert!(!res.issues.iter().any(|i| i.message.contains("not-a-footnote")), "{:?}", res.issues);
         assert!(!res.issues.iter().any(|i| i.message.contains("nope.md")), "{:?}", res.issues);
         assert!(!res.issues.iter().any(|i| i.message.contains("[^1]")), "{:?}", res.issues);
-        let mm = res.issues.iter().find(|i| i.kind == "mermaid").unwrap();
-        assert!(mm.auto_fixable, "{mm:?}");
-        let fix = mm.fix_suggestion.as_deref().unwrap();
-        assert!(fix.contains("A[\"节点(说明)\"]"), "{fix}");
-        assert!(fix.contains("-->|\"旧写法\"|"), "{fix}");
-        assert!(fix.contains("B[完成]"), "{fix}");
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -1201,7 +890,7 @@ flowchart LR
         let d = tmpdir("clean");
         let doc = d.join("clean.md");
         let md = "# 标题\n\n## 第二节\n\n跳到 [第二节](#第二节)，公式 $E=mc^2$。\n\n```mermaid\nflowchart LR\n  A[开始] --> B[结束]\n```\n";
-        let res = validate_document(&doc, md, None);
+        let res = validate_document(&doc, md, vec![]);
         assert!(res.valid, "{:?}", res.issues);
         assert!(res.issues.is_empty(), "{:?}", res.issues);
         let _ = fs::remove_dir_all(&d);
@@ -1211,11 +900,11 @@ flowchart LR
     fn unclosed_fence_and_math_reported() {
         let d = tmpdir("unclosed");
         let doc = d.join("u.md");
-        let res = validate_document(&doc, "# A\n\n$$\nx+1\n", None);
+        let res = validate_document(&doc, "# A\n\n$$\nx+1\n", vec![]);
         assert!(!res.valid);
         assert!(res.issues.iter().any(|i| i.kind == "katex" && i.line == 3), "{:?}", res.issues);
 
-        let res2 = validate_document(&doc, "# A\n\n```rust\nfn main() {}\n", None);
+        let res2 = validate_document(&doc, "# A\n\n```rust\nfn main() {}\n", vec![]);
         assert!(!res2.valid);
         assert!(res2.issues.iter().any(|i| i.kind == "syntax" && i.line == 3), "{:?}", res2.issues);
         let _ = fs::remove_dir_all(&d);

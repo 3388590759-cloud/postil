@@ -164,6 +164,10 @@ function imgLines(state) {
     let ln = t.map[0];
     for (const c of t.children) {
       if (c.type === 'softbreak' || c.type === 'hardbreak') ln++;
+      else if (c.type === 'math_inline' || c.type === 'math_block') {
+        c.meta = { ...c.meta, sourceLine: ln };
+        ln += (c.content.match(/\n/g) || []).length;
+      }
       else if (c.type === 'image') c.attrSet('data-src-line', String(ln));
       else if (c.type === 'html_inline') {
         c.content = markHtmlImgs(c.content, ln);
@@ -260,7 +264,7 @@ function createMd() {
 
   md.use(cjkFriendly);
   md.use(frontMatter, () => {});
-  md.use(katexPlugin, { throwOnError: false, strict: 'ignore', output: 'htmlAndMathml' });
+  md.use(katexPlugin, { katex, throwOnError: false, strict: 'ignore', output: 'htmlAndMathml' });
   md.use(anchor, { slugify, tabIndex: false });
   md.use(taskLists, { label: true });
   md.use(footnote);

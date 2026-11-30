@@ -27,7 +27,7 @@ Postil —— Markdown 阅读、页边批注与 AI 协作
                               把文件的待处理批注交给 AI：prompt（默认）输出提示词；
                               review-md 在同目录生成审阅文件 <文件名>.review.md 并输出它的路径
   postil mcp                  启动 stdio MCP 服务（供 Claude Code / Codex / Cursor 等 AI 工具接入）
-  postil validate <文件>      渲染校验（0.7 提供）
+  postil validate <文件> [--json]  渲染校验，发现错误时返回 1，参数或执行失败时返回 2
   postil export <文件>        无界面导出（0.8 提供）
 ";
 
@@ -62,6 +62,7 @@ pub enum Command {
     Review { path: String, format: ReviewFormat },
     /// `postil mcp`（PRD F5-01、§8.6）：启动 stdio MCP 服务
     Mcp,
+    Validate { path: String, json: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,7 +73,26 @@ pub enum ReviewFormat {
     ReviewMd,
 }
 
-const RESERVED: &[(&str, &str)] = &[("validate", "0.7"), ("export", "0.8")];
+const RESERVED: &[(&str, &str)] = &[("export", "0.8")];
+
+pub const VALIDATE_USAGE: &str = "用法：postil validate <文件> [--json]\n";
+
+fn parse_validate(args: &[OsString], cwd: &Path) -> Result<Command, String> {
+    let mut path = None;
+    let mut json = false;
+    let mut positional = false;
+    for arg in args {
+        match arg.to_str() {
+            Some("--") if !positional => positional = true,
+            Some("--json") if !positional => json = true,
+            Some("-h" | "--help") if !positional => return Ok(Command::Help),
+            Some(s) if !positional && s.starts_with('-') => return Err(format!("未知选项：{s}")),
+            _ if path.is_some() => return Err("一次只能校验一个文件".into()),
+            _ => path = Some(absolutize(Path::new(arg), cwd)),
+        }
+    }
+    Ok(Command::Validate { path: path_string(&path.ok_or("缺少要校验的文件")?), json })
+}
 
 pub const REVIEW_USAGE: &str = "用法：postil review <文件> [--format prompt | review-md]\n";
 pub const MCP_USAGE: &str = "用法：postil mcp\n\n启动 stdio MCP 服务（供 Claude Code、Codex、Cursor、Windsurf、Gemini CLI 等 AI 工具接入）。\n";
@@ -127,6 +147,9 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I, cwd: &Path) -> Result<Co
             }
             if first == "mcp" {
                 return parse_mcp(&args[1..]);
+            }
+            if first == "validate" {
+                return parse_validate(&args[1..], cwd);
             }
             if first == "review" {
                 return parse_review(&args[1..], cwd);
@@ -252,7 +275,10 @@ mod tests {
         assert_eq!(parse(os(&["--help"]), &d).unwrap(), Command::Help);
         assert_eq!(parse(os(&["mcp"]), &d).unwrap(), Command::Mcp);
         assert!(parse(os(&["mcp", "--bogus"]), &d).is_err());
-        assert_eq!(parse(os(&["validate"]), &d).unwrap(), Command::Reserved("validate", "0.7"));
+        assert!(parse(os(&["validate"]), &d).is_err());
+        assert!(parse(os(&["validate", "a.md", "b.md"]), &d).is_err());
+        assert_eq!(parse(os(&["validate", "--json", "--", "-a.md"]), &d).unwrap(),
+            Command::Validate { path: path_string(&d.join("-a.md")), json: true });
         // review 子命令：默认输出提示词；--format review-md 生成审阅文件；路径相对当前目录
         let want = path_string(&absolutize(Path::new("a.md"), &d));
         assert_eq!(parse(os(&["review", "a.md"]), &d).unwrap(), Command::Review { path: want.clone(), format: ReviewFormat::Prompt });
