@@ -216,6 +216,10 @@ function renderKatexBlock(tex) {
   }
 }
 
+export function isMathFence(lang, code) {
+  return lang === 'math' || lang === 'katex' || (lang === 'tex' && /\\\w/.test(code));
+}
+
 function fenceRenderer(tokens, idx, options, env) {
   const t = tokens[idx];
   const info = (t.info || '').trim();
@@ -232,7 +236,7 @@ function fenceRenderer(tokens, idx, options, env) {
     seen.set(h, k + 1);
     return `<div class="mermaid-block" data-line="${line}" data-line-end="${end}" data-hash="${h}" data-key="mm-${h}-${k}"><pre class="mermaid-src">${esc(code)}</pre><div class="mermaid-svg"></div></div>\n`;
   }
-  if (lang === 'math' || lang === 'katex' || (lang === 'tex' && /\\\w/.test(code))) {
+  if (isMathFence(lang, code)) {
     return `<div class="math-block" data-line="${line}" data-line-end="${end}" data-tex="${esc(code.trim())}">${renderKatexBlock(code)}</div>\n`;
   }
   if (code.endsWith('\n')) code = code.slice(0, -1);
@@ -319,6 +323,18 @@ const PURIFY = {
 const PURIFY_FRAGMENT = { ...PURIFY, RETURN_DOM_FRAGMENT: true };
 
 let md = null;
+
+export function parseMarkdown(text) {
+  if (!md) md = createMd();
+  return md.parse(String(text || ''), {});
+}
+
+export function markdownHeadings(text) {
+  const tokens = parseMarkdown(text);
+  return tokens.flatMap((t, i) => t.type === 'heading_open' && t.map
+    ? [{ level: Number(t.tag.slice(1)), line: t.map[0] + 1, text: tokens[i + 1].content, slug: t.attrGet('id') }]
+    : []);
+}
 
 /** @param fragment true 时返回 DocumentFragment（直接插入或拿去做增量比对，省一次 HTML 解析） */
 export function renderMarkdown(text, baseDir, fragment = false) {

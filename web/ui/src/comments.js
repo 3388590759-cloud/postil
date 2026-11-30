@@ -604,9 +604,18 @@ export class Comments {
     if (!ed || v.disposed) return false;
     const from = s ? s.line : 0;
     const to = e ? e.end : from + 1;
+    if (c.thread?.[0]?.author?.client && (r.exact === false || c.anchor?.quote !== quote)) {
+      toast('建议原文已变化，请重新选择目标文字后应用', { error: true }); return false;
+    }
     const span = sourceSpan(ed.text(), from, to, quote);
     if (span.error) { toast(`无法自动应用：${span.error}。可以在源码里手动修改`, { error: true, ms: 6000 }); return false; }
     const insert = String(c.suggestion.replace ?? '').replace(/\r\n?/g, '\n');
+    if (this.storage === 'sidecar' && c.thread?.[0]?.author?.client && c.anchor?.line) {
+      const currentLine = ed.doc.lineAt(span.from).number;
+      if (currentLine < c.anchor.line || currentLine > (c.anchor.endLine || c.anchor.line)) {
+        toast('建议位置已变化，请重新指定位置后再应用', { error: true }); return false;
+      }
+    }
     const old = ed.text().slice(span.from, span.to);
     const ver0 = ed.version;
     const at = nowIso();

@@ -9,7 +9,7 @@
 //!
 //! 测试隔离：设置环境变量 `POSTIL_AI_HOME` 后，所有配置路径均解析到该目录下，不触碰用户真实配置。
 use crate::cli::path_string;
-use crate::util::{create_atomic, now_iso, path_key, write_atomic};
+use crate::util::{create_atomic, now_iso, path_key};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::env;
@@ -265,7 +265,7 @@ fn same_cmd_and_args(cmd: &str, args: &[String], exe: &str) -> bool {
     a == b || a == "postil" || a == "postil.exe"
 }
 
-fn inspect_json_entry(text: &str) -> Result<Option<(String, Vec<String>)>, String> {
+fn inspect_json_entry(text: &str) -> Result<Option<(String, Vec<String>, bool)>, String> {
     let body = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     if body.trim().is_empty() {
         return Ok(None);
@@ -295,10 +295,10 @@ fn inspect_json_entry(text: &str) -> Result<Option<(String, Vec<String>)>, Strin
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default();
-    Ok(Some((cmd, args)))
+    Ok(Some((cmd, args, true)))
 }
 
-fn inspect_toml_entry(text: &str) -> Result<Option<(String, Vec<String>)>, String> {
+fn inspect_toml_entry(text: &str) -> Result<Option<(String, Vec<String>, bool)>, String> {
     let body = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     if body.trim().is_empty() {
         return Ok(None);
@@ -322,7 +322,11 @@ fn inspect_toml_entry(text: &str) -> Result<Option<(String, Vec<String>)>, Strin
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().filter_map(|v| v.as_str()).map(str::to_string).collect())
         .unwrap_or_default();
-    Ok(Some((cmd, args)))
+    let enabled = match et.get("enabled") {
+        Some(v) => v.as_bool().ok_or("mcp_servers.postil.enabled 必须为布尔值")?,
+        None => true,
+    };
+    Ok(Some((cmd, args, enabled)))
 }
 
 fn inspect_tool(home: &Path, spec: &ToolSpec, exe: &str) -> ToolStatus {
@@ -360,8 +364,13 @@ fn inspect_tool(home: &Path, spec: &ToolSpec, exe: &str) -> ToolStatus {
                     cli_command,
                     error: None,
                 },
-                Ok(Some((cmd, args))) => {
-                    let st = if same_cmd_and_args(&cmd, &args, exe) { "configured" } else { "stale" };
+                Ok(Some((cmd, args, enabled))) => {
+                    let st = match (same_cmd_and_args(&cmd, &args, exe), enabled) {
+                        (true, true) => "configured",
+                        (true, false) => "disabled",
+                        (false, true) => "stale",
+                        (false, false) => "disabled_stale",
+                    };
                     let cur = if args.is_empty() { cmd.clone() } else { format!("{cmd} {}", args.join(" ")) };
                     ToolStatus {
                         id: spec.id.into(),
@@ -451,19 +460,16 @@ fn transform_json(before: &str, format: ConfigFormat, exe: &str, install: bool) 
                 slot
             }
         };
-        let entry = match format {
-            ConfigFormat::JsonWithType => json!({
-                "type": "stdio",
-                "command": exe,
-                "args": ["mcp"]
-            }),
-            ConfigFormat::JsonStandard => json!({
-                "command": exe,
-                "args": ["mcp"]
-            }),
-            ConfigFormat::TomlCodex => unreachable!(),
-        };
-        servers.as_object_mut().unwrap().insert("postil".into(), entry);
+        let slot = servers.as_object_mut().unwrap().entry("postil").or_insert_with(|| json!({}));
+        let entry = slot.as_object_mut().ok_or("mcpServers.postil 必须是对象")?;
+        if entry.contains_key("url") {
+            return Err("已有 Postil 网络服务配置，请先明确移除后再安装本地服务".into());
+        }
+        entry.insert("command".into(), json!(exe));
+        entry.insert("args".into(), json!(["mcp"]));
+        if matches!(format, ConfigFormat::JsonWithType) {
+            entry.insert("type".into(), json!("stdio"));
+        }
     } else if let Some(Value::Object(servers)) = root.get_mut("mcpServers") {
         servers.shift_remove("postil");
     }
@@ -495,12 +501,28 @@ fn transform_toml(before: &str, exe: &str, install: bool) -> Result<String, Stri
         let Some(servers) = doc["mcp_servers"].as_table_like_mut() else {
             return Err("配置中的 mcp_servers 不是 TOML 表，无法写入".into());
         };
-        let mut entry = toml_edit::Table::new();
-        entry["command"] = toml_edit::value(exe);
-        let mut arr = toml_edit::Array::new();
-        arr.push("mcp");
-        entry["args"] = toml_edit::value(arr);
-        servers.insert("postil", toml_edit::Item::Table(entry));
+        if !servers.contains_key("postil") {
+            servers.insert("postil", toml_edit::Item::Table(toml_edit::Table::new()));
+        }
+        let entry = servers.get_mut("postil").and_then(|e| e.as_table_like_mut())
+            .ok_or("mcp_servers.postil 必须是表")?;
+        if entry.contains_key("url") {
+            return Err("已有 Postil 网络服务配置，请先明确移除后再安装本地服务".into());
+        }
+        let mut args = toml_edit::Array::new();
+        args.push("mcp");
+        for (key, mut value) in [("command", toml_edit::Value::from(exe)), ("args", toml_edit::Value::Array(args))] {
+            if let Some(old) = entry.get_mut(key).and_then(|v| v.as_value_mut()) {
+                if key == "args" && old.as_array().is_some_and(|a| a.len() == 1 && a.get(0).and_then(|x| x.as_str()) == Some("mcp")) {
+                    continue;
+                }
+                if key == "command" && old.as_str() == Some(exe) { continue; }
+                *value.decor_mut() = old.decor().clone();
+                *old = value;
+            } else {
+                entry.insert(key, toml_edit::Item::Value(value));
+            }
+        }
     } else if let Some(servers) = doc.get_mut("mcp_servers").and_then(|i| i.as_table_like_mut()) {
         servers.remove("postil");
         if servers.is_empty() {
@@ -657,6 +679,84 @@ fn backup_file(path: &Path, orig_bytes: &[u8]) -> Result<PathBuf, String> {
     Err("无法创建配置备份文件".into())
 }
 
+const CONFIG_CONFLICT: &str = "配置文件已经变化，请重新查看差异后再确认写入";
+
+#[cfg(windows)]
+fn swap_config(path: &Path, candidate: &Path, backup: &Path, expected: &[u8], on_commit: &mut impl FnMut()) -> Result<(), String> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{ReplaceFileW, FILE_SHARE_DELETE, FILE_SHARE_READ};
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let (dst, src, bak) = (wide(path), wide(candidate), wide(backup));
+    for _ in 0..12 {
+        let mut attempt = || -> std::io::Result<bool> {
+            let mut file = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE).open(path)?;
+            let mut actual = Vec::new();
+            file.read_to_end(&mut actual)?;
+            if actual != expected { return Ok(false); }
+            on_commit();
+            if unsafe { ReplaceFileW(dst.as_ptr(), src.as_ptr(), bak.as_ptr(), 0, std::ptr::null(), std::ptr::null()) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(true)
+        };
+        match attempt() {
+            Ok(true) => return Ok(()),
+            Ok(false) => return Err(CONFIG_CONFLICT.into()),
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => std::thread::sleep(std::time::Duration::from_millis(30)),
+            Err(e) => return Err(format!("替换配置失败：{e}。备份：{}", backup.display())),
+        }
+    }
+    Err("配置正在被其他程序占用，请稍后重新预览".into())
+}
+
+#[cfg(windows)]
+fn update_config(path: &Path, before: &[u8], after: &[u8]) -> Result<PathBuf, String> {
+    update_config_with(path, before, after, &mut || {})
+}
+
+#[cfg(windows)]
+fn update_config_with(path: &Path, before: &[u8], after: &[u8], on_commit: &mut impl FnMut()) -> Result<PathBuf, String> {
+    let backup = backup_file(path, before)?;
+    let candidate = backup.with_extension(format!("{}.tmp", backup.extension().unwrap_or_default().to_string_lossy()));
+    create_atomic(&candidate, after).map_err(|e| format!("写入候选配置失败：{e}"))?;
+    if let Err(err) = swap_config(path, &candidate, &backup, before, on_commit) {
+        if path.is_file() { let _ = fs::remove_file(&candidate); }
+        return Err(err);
+    }
+    // 整文件更名可以与读句柄并存。核对 Windows 实际换下的文件，保留每一份并发版本。
+    let displaced = fs::read(&backup).map_err(|e| format!("无法核对被替换的配置：{e}，备份：{}", backup.display()))?;
+    if displaced == before { return Ok(backup); }
+    let mut external = displaced;
+    let mut active = after.to_vec();
+    let mut external_path = backup;
+    for _ in 0..3 {
+        let recovery = backup_file(path, &external)?;
+        let intervening = backup_file(path, &active)?;
+        if let Err(e) = swap_config(path, &recovery, &intervening, &active, on_commit) {
+            return Err(format!("{CONFIG_CONFLICT}。外部版本：{}。{e}", external_path.display()));
+        }
+        let replaced = fs::read(&intervening).map_err(|e| format!("无法核对恢复时换下的配置：{e}，备份：{}", intervening.display()))?;
+        if replaced == active {
+            return Err(format!("{CONFIG_CONFLICT}。已恢复外部配置，备份：{}", external_path.display()));
+        }
+        active = external;
+        external = replaced;
+        external_path = intervening;
+    }
+    Err(format!("配置持续被其他程序替换，请核对当前文件。最近换下的外部内容保存在 {}", external_path.display()))
+}
+
+#[cfg(not(windows))]
+fn update_config(path: &Path, before: &[u8], after: &[u8]) -> Result<PathBuf, String> {
+    let backup = backup_file(path, before)?;
+    if !crate::docs::write_version(path, after, Some(&crate::docs::hash_bytes(before)))? {
+        return Err(CONFIG_CONFLICT.into());
+    }
+    Ok(backup)
+}
+
 pub fn apply_with(home: &Path, exe: &str, tool_id: &str, action: &str, expect_hash: Option<&str>) -> Result<ApplyResult, String> {
     let spec = spec_of(tool_id)?;
     let install = match action {
@@ -682,14 +782,16 @@ pub fn apply_with(home: &Path, exe: &str, tool_id: &str, action: &str, expect_ha
     };
     let mut backup_path = None;
     if before != after {
-        if let Some((orig_bytes, _)) = &existing {
-            let bak = backup_file(&cfg_path, orig_bytes)?;
-            backup_path = Some(path_string(&bak));
-        }
         if let Some(parent) = cfg_path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("无法创建配置目录：{e}"))?;
         }
-        write_atomic(&cfg_path, after.as_bytes()).map_err(|e| format!("写入配置失败：{e}"))?;
+        if let Some((orig_bytes, _)) = &existing {
+            backup_path = Some(path_string(&update_config(&cfg_path, orig_bytes, after.as_bytes())?));
+        } else {
+            create_atomic(&cfg_path, after.as_bytes()).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists { CONFIG_CONFLICT.into() } else { format!("创建配置失败：{e}") }
+            })?;
+        }
     }
     let tool = inspect_tool(home, spec, exe);
     Ok(ApplyResult {
@@ -784,6 +886,26 @@ mod tests {
         assert!(codex_after.contains("# 用户的 Codex 注释") && codex_after.contains("[mcp_servers.keep]") && !codex_after.contains("postil"));
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preserves_versions_replaced_at_commit_and_during_recovery() {
+        let home = tmp_home("compare-swap");
+        let path = home.join("config.toml");
+        fs::write(&path, b"original").unwrap();
+        let mut versions = [b"second".as_slice(), b"third".as_slice()].into_iter();
+        let err = update_config_with(&path, b"original", b"candidate", &mut || {
+            if let Some(next) = versions.next() {
+                let tmp = home.join("editor-save");
+                fs::write(&tmp, next).unwrap();
+                fs::rename(tmp, &path).unwrap();
+            }
+        }).unwrap_err();
+        assert!(err.contains(CONFIG_CONFLICT), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), b"third");
+        assert!(fs::read_dir(&home).unwrap().flatten().any(|e| fs::read(e.path()).is_ok_and(|b| b == b"second")));
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

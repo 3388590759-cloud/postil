@@ -11,6 +11,8 @@ import { AGENT_ICONS, AGENT_DEFAULTS } from './cards.js';
 
 const STATUS_LABELS = {
   configured: '已配置',
+  disabled: '已禁用',
+  disabled_stale: '已禁用 · 路径已变更',
   stale: '路径已变更',
   not_configured: '未配置',
   error: '配置有误',
@@ -271,7 +273,7 @@ export async function aiSetupDialog({ canCopyPrompt = false, onCopyPrompt, onPro
       left.append(head, meta);
       if (t.error) {
         left.append(el('div', 'ai-tool-err', { text: `${t.error}（为免覆盖已禁止写入）` }));
-      } else if (t.status === 'stale' && t.currentCommand) {
+      } else if (['stale', 'disabled_stale'].includes(t.status) && t.currentCommand) {
         left.append(el('div', 'ai-tool-warn', { text: `当前指向旧路径：${t.currentCommand}` }));
       }
       if (t.cliCommand) {
@@ -291,11 +293,11 @@ export async function aiSetupDialog({ canCopyPrompt = false, onCopyPrompt, onPro
         const b = el('button', 'ai-mini-btn', { type: 'button', text: '无法写入', disabled: 'true' });
         b.disabled = true;
         acts.append(b);
-      } else if (t.status === 'configured') {
+      } else if (['configured', 'disabled'].includes(t.status)) {
         const rm = el('button', 'ai-mini-btn', { type: 'button', 'data-ai-act': 'preview-remove', text: '移除配置' });
         rm.addEventListener('click', () => openPreview(t.id, 'remove'));
         acts.append(rm);
-      } else if (t.status === 'stale') {
+      } else if (['stale', 'disabled_stale'].includes(t.status)) {
         const up = el('button', 'ai-mini-btn primary', { type: 'button', 'data-ai-act': 'preview-install', text: '更新路径' });
         up.addEventListener('click', () => openPreview(t.id, 'install'));
         const rm = el('button', 'ai-mini-btn', { type: 'button', 'data-ai-act': 'preview-remove', text: '移除' });

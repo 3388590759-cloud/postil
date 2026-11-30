@@ -225,7 +225,7 @@ fn find_near(text: &str, needle: &str, near: Option<u32>) -> Option<(u32, u32)> 
 
 /// 源码第 line 行（从 1 开始）所属的标题：这一行及以上最近的 `#` 标题（跳过代码块里的）
 pub(crate) fn heading_at(text: &str, line: u32) -> Option<String> {
-    let mut fence: Option<&str> = None;
+    let mut fence = None;
     let mut last = None;
     let normalized;
     let text = if text.contains('\r') {
@@ -233,15 +233,14 @@ pub(crate) fn heading_at(text: &str, line: u32) -> Option<String> {
         normalized.as_str()
     } else { text };
     for l in text.lines().take(line as usize) {
-        let t = l.trim_start();
-        if let Some(f) = fence {
-            if t.starts_with(f) {
+        if let Some((ch, n)) = fence {
+            if crate::validate::is_closing_fence(l, ch, n) {
                 fence = None;
             }
             continue;
         }
-        if t.starts_with("```") || t.starts_with("~~~") {
-            fence = Some(&t[..3]);
+        if let Some((ch, n, _)) = crate::validate::opening_fence(l) {
+            fence = Some((ch, n));
             continue;
         }
         if is_heading(l) {
@@ -1373,8 +1372,7 @@ pub fn sync_with(paths: &crate::paths::Paths, doc: &Path, global_default: crate:
             _ => return Ok(None),
         }
         let _lock = crate::inline::acquire_doc_lock(paths, doc)?;
-        let Some(text2) = read_text(&rp)? else { return Ok(None) };
-        return sync_parsed_inline(paths, doc, &rp, &parse(&text2), global_default);
+        return sync_locked_inline(paths, doc, global_default);
     }
     // 先不加锁看一眼：没有要做的（绝大多数情况）就到此为止
     match comments::load_sidecar(doc) {
@@ -1420,6 +1418,12 @@ fn sync_parsed_sidecar(doc: &Path, rp: &Path, p: &Parsed) -> Result<Option<Synce
 }
 
 /// 锁内（已持有文档本地锁）：按已经读好的审阅文件同步到原文批注
+pub(crate) fn sync_locked_inline(paths: &crate::paths::Paths, doc: &Path, global_default: crate::inline::StorageMode) -> Result<Option<Synced>, String> {
+    let Some(rp) = review_path(doc) else { return Ok(None) };
+    let Some(text) = read_text(&rp)? else { return Ok(None) };
+    sync_parsed_inline(paths, doc, &rp, &parse(&text), global_default)
+}
+
 fn sync_parsed_inline(
     paths: &crate::paths::Paths,
     doc: &Path,
@@ -1526,6 +1530,7 @@ pub(crate) fn mirror(doc: &Path, ch: &Changes) -> Result<bool, String> {
     }
     // 写之前再核对一次：读完之后 AI 又改了就不覆盖（它的改动会触发下一次同步）
     if crate::docs::read_retry(&rp).ok().as_deref() != Some(raw.as_slice()) {
+        if !ch.reopened.is_empty() { return Err("审阅文件在重新打开期间发生变化，请重试".into()); }
         return Ok(false);
     }
     let mut bytes = Vec::with_capacity(out.len() + 3);

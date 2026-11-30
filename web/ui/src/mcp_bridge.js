@@ -4,39 +4,9 @@
 // - validateRender：纯内存中调用 Mermaid / KaTeX 解析校验，不改动当前阅读视图 DOM
 import { invoke } from './ipc.js';
 import { ensureMermaid } from './mermaid.js';
+import { parseMarkdown, markdownHeadings, isMathFence } from './render.js';
 
 const MAX_SELECTION_CHARS = 4000;
-
-/** 收集源码中的全部 ATX 标题：[{ level, text, line }]（line 为 1 基） */
-function extractHeadings(text) {
-  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
-  const out = [];
-  let i = 0;
-  if (lines[0] && lines[0].trim() === '---') {
-    for (let j = 1; j < lines.length; j++) {
-      const t = lines[j].trim();
-      if (t === '---' || t === '...') { i = j + 1; break; }
-    }
-  }
-  let fence = null;
-  for (; i < lines.length; i++) {
-    const t = lines[i].trimStart();
-    if (fence) {
-      if (t.startsWith(fence)) fence = null;
-      continue;
-    }
-    if (t.startsWith('```') || t.startsWith('~~~')) {
-      fence = t.slice(0, 3);
-      continue;
-    }
-    const m = /^(#{1,6})[ \t]+(.+?)\s*$/.exec(t);
-    if (m) {
-      const raw = m[2].replace(/[ \t]+#+$/, '').trim();
-      out.push({ level: m[1].length, text: raw, line: i + 1 });
-    }
-  }
-  return out;
-}
 
 /** 计算当前焦点窗口的阅读器上下文（供 MCP get_reader_context 返回） */
 export function buildReaderContext(mgr, v) {
@@ -121,7 +91,7 @@ export function buildReaderContext(mgr, v) {
       ? Math.max(startLine, Math.min(endLine, Math.floor(v.map.yToLine(v.read.scrollTop + 40)) + 1))
       : startLine;
 
-  const headings = extractHeadings(text);
+  const headings = markdownHeadings(text);
   let heading = null;
   const visibleHeadings = [];
   for (const h of headings) {
@@ -148,48 +118,32 @@ export function buildReaderContext(mgr, v) {
 // ---------------------------------------------------------------------------
 // 纯内存 Mermaid / KaTeX 渲染校验（MCP validate_document，不修改阅读视图 DOM）
 
-/** 从文档正文提取所有 Mermaid 块（与 Rust validate.rs 的行号一致） */
-function extractMermaidBlocks(path, text) {
-  const lf = String(text || '').replace(/\r\n?/g, '\n');
-  if (/\.(mmd|mermaid)$/i.test(String(path || ''))) {
-    return lf.trim() ? [{ line: 1, code: lf }] : [];
-  }
-  const lines = lf.split('\n');
-  const out = [];
-  let inBlock = false;
-  let fenceCh = '';
-  let fenceLen = 0;
-  let startLine = 0;
-  let buf = [];
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const t = line.trimStart();
-    if (!inBlock) {
-      const m = /^(`{3,}|~{3,})\s*(.*)$/.exec(t);
-      if (m) {
-        const lang = m[2].trim().split(/\s+/)[0].toLowerCase();
-        fenceCh = m[1][0];
-        fenceLen = m[1].length;
-        if (lang === 'mermaid') {
-          inBlock = true;
-          startLine = i + 1;
-          buf = [];
-        } else {
-          // 跳过其他语言代码围栏
-          for (i = i + 1; i < lines.length; i++) {
-            const close = lines[i].trimStart();
-            if (close.startsWith(fenceCh.repeat(fenceLen)) && close.slice(fenceLen).trim() === '') break;
+// 从阅读器的同一棵 token 树提取可见公式和图，沿用插件解析出的语法边界。
+function renderInputs(path, text) {
+  const diagrams = [], maths = [];
+  if (/\.(mmd|mermaid)$/i.test(path)) {
+    diagrams.push({ line: 1, code: text });
+  } else if (/\.(md|markdown|mdown|mkd|mkdn|mdx)$/i.test(path)) {
+    for (const t of parseMarkdown(text)) {
+      let line = (t.map?.[0] ?? 0) + 1;
+      if (t.type === 'fence') {
+        const lang = t.info.trim().split(/\s+/)[0].toLowerCase();
+        if (lang === 'mermaid') diagrams.push({ line, code: t.content });
+        else if (isMathFence(lang, t.content)) maths.push({ line, tex: t.content, display: true });
+      } else if (t.type === 'math_block') {
+        maths.push({ line, tex: t.content, display: true });
+      } else if (t.type === 'inline') {
+        for (const child of t.children || []) {
+          if (child.type === 'math_inline' || child.type === 'math_block') {
+            maths.push({ line, tex: child.content, display: child.type === 'math_block' });
           }
+          if (child.type === 'softbreak' || child.type === 'hardbreak') line++;
+          else line += (child.content.match(/\n/g) || []).length;
         }
       }
-    } else if (t.startsWith(fenceCh.repeat(fenceLen)) && t.slice(fenceLen).trim() === '') {
-      out.push({ line: startLine, code: buf.join('\n') });
-      inBlock = false;
-    } else {
-      buf.push(line);
     }
   }
-  return out;
+  return { diagrams, maths };
 }
 
 /** 保守的 Mermaid 自动修复（仅修复高置信度语法问题，修复后必须通过 mermaid.parse 验证才返回） */
@@ -216,99 +170,9 @@ function tryAutofixMermaid(code) {
   return changed ? fixedLines.join('\n') : null;
 }
 
-/** 提取 Markdown 中的块级 $$...$$ 与行内 $...$ 公式（跳过代码块和行内代码） */
-function extractMathExpressions(path, text) {
-  if (!/\.(md|markdown|mdown|mkd|mkdn|mdx)$/i.test(String(path || ''))) return [];
-  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
-  const out = [];
-  let i = 0;
-  if (lines[0] && lines[0].trim() === '---') {
-    for (let j = 1; j < lines.length; j++) {
-      const t = lines[j].trim();
-      if (t === '---' || t === '...') { i = j + 1; break; }
-    }
-  }
-  let fence = null;
-  let inBlockMath = false;
-  let mathStart = 0;
-  let mathBuf = [];
-
-  for (; i < lines.length; i++) {
-    const raw = lines[i];
-    const t = raw.trim();
-    if (fence) {
-      if (t.startsWith(fence) && t.replace(new RegExp(`^${fence[0]}+`), '').trim() === '') fence = null;
-      continue;
-    }
-    if (!inBlockMath) {
-      const fm = /^(`{3,}|~{3,})/.exec(raw.trimStart());
-      if (fm) { fence = fm[1]; continue; }
-    }
-    if (inBlockMath) {
-      if (t === '$$') {
-        out.push({ line: mathStart, display: true, tex: mathBuf.join('\n') });
-        inBlockMath = false;
-      } else if (t.endsWith('$$') && !t.endsWith('\\$$')) {
-        mathBuf.push(raw.slice(0, raw.lastIndexOf('$$')));
-        out.push({ line: mathStart, display: true, tex: mathBuf.join('\n') });
-        inBlockMath = false;
-      } else {
-        mathBuf.push(raw);
-      }
-      continue;
-    }
-    // 单行块级 $$...$$
-    if (t.startsWith('$$')) {
-      if (t.length > 4 && t.endsWith('$$') && !t.endsWith('\\$$')) {
-        out.push({ line: i + 1, display: true, tex: t.slice(2, -2).trim() });
-      } else {
-        inBlockMath = true;
-        mathStart = i + 1;
-        const rest = t.slice(2).trim();
-        mathBuf = rest ? [rest] : [];
-      }
-      continue;
-    }
-    // 行内 $...$（跳过反引号代码片段）
-    let idx = 0;
-    while (idx < raw.length) {
-      const ch = raw[idx];
-      if (ch === '\\') { idx += 2; continue; }
-      if (ch === '`') {
-        let ticks = 1;
-        while (idx + ticks < raw.length && raw[idx + ticks] === '`') ticks++;
-        const close = raw.indexOf('`'.repeat(ticks), idx + ticks);
-        idx = close >= 0 ? close + ticks : raw.length;
-        continue;
-      }
-      if (ch === '$' && raw[idx + 1] !== '$') {
-        const nextCh = raw[idx + 1];
-        if (!nextCh || /\s/.test(nextCh)) { idx++; continue; }
-        let end = idx + 1;
-        while (end < raw.length) {
-          if (raw[end] === '\\') { end += 2; continue; }
-          if (raw[end] === '$' && raw[end + 1] !== '$' && !/\s/.test(raw[end - 1])) break;
-          end++;
-        }
-        if (end < raw.length && raw[end] === '$') {
-          const tex = raw.slice(idx + 1, end);
-          // 排除货币金额：$100 ... $200（开头纯数字且紧接非公式词时避免误报）
-          if (tex.trim() && !/^\d+(?:[.,]\d+)?\s/.test(tex)) {
-            out.push({ line: i + 1, display: false, tex });
-          }
-          idx = end + 1;
-          continue;
-        }
-      }
-      idx++;
-    }
-  }
-  return out;
-}
-
 async function validateRenderInMemory(path, text) {
   const issues = [];
-  const mmBlocks = extractMermaidBlocks(path, text);
+  const { diagrams: mmBlocks, maths } = renderInputs(path, text);
   if (mmBlocks.length) {
     try {
       const mm = await ensureMermaid();
@@ -343,8 +207,8 @@ async function validateRenderInMemory(path, text) {
   }
 
   const katex = window.PostilV && window.PostilV.katex;
+  if (maths.length && !katex) return { checked: false, issues };
   if (katex) {
-    const maths = extractMathExpressions(path, text);
     for (const m of maths) {
       try {
         katex.renderToString(m.tex, { displayMode: m.display, throwOnError: true });
@@ -370,11 +234,26 @@ export async function handleMcpRequest(req, { mgr, activeView }) {
   try {
     if (req.kind === 'readerContext') {
       result = buildReaderContext(mgr, activeView());
+    } else if (req.kind === 'locate') {
+      const t = req.target;
+      const deadline = performance.now() + 3500;
+      let tab;
+      while (!(tab = mgr.byPath(t.path))?.view?.data) {
+        if (tab?.view?.error || performance.now() >= deadline) throw Error('文档尚未加载');
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      if (tab !== mgr.active()) throw Error('目标标签已切换');
+      const v = tab.view;
+      if (t.mode) v.setMode(t.mode);
+      if (t.line != null) mgr.jumpTo(tab, t.line);
+      if (t.heading && !v.jumpToHeading(t.heading)) throw Error('找不到指定标题');
+      if (t.commentId && !await v.jumpToComment(t.commentId)) throw Error('找不到指定批注');
+      result = { located: true };
     } else if (req.kind === 'commentLocs') {
       const tab = req.path ? mgr.byPath(req.path) : null;
       const v = tab && tab.view;
-      if (v && v.data && !v.gated && v.cmts && v.cmts.loaded) {
-        result = v.cmts.aiLocs();
+      if (v && v.data && !v.gated && v.cmts && v.cmts.loaded && !v.dirty) {
+        result = { hash: v.data.hash, locs: v.cmts.aiLocs() };
       } else {
         result = {};
       }

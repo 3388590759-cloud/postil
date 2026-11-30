@@ -76,20 +76,16 @@ impl PostilMcp {
         resolve_agent_author(&raw, &self.settings())
     }
 
-    fn ipc_call(&self, req: &Request, timeout: Duration) -> Option<ipc::Response> {
-        match ipc::call(&self.ipc_key, req, timeout) {
-            Ok(Some(r)) => Some(r),
-            Ok(None) => None,
-            Err(e) => {
-                crate::log_err!("MCP IPC 调用失败：{e}");
-                None
-            }
+    fn ipc_call(&self, req: &Request, timeout: Duration) -> Result<Option<ipc::Response>, String> {
+        match ipc::call(&self.ipc_key, req, timeout)? {
+            Some(r) if !r.ok => Err(r.error.unwrap_or_else(|| "主窗口请求失败".into())),
+            response => Ok(response),
         }
     }
 
     fn notify_gui(&self, path: &Path, updated_doc: bool, author: &Value, action: &str) {
         let name = author.get("name").and_then(Value::as_str).map(str::to_string);
-        let _ = self.ipc_call(
+        if let Err(e) = self.ipc_call(
             &Request::NotifyComments {
                 path: path_string(path),
                 updated_doc,
@@ -97,7 +93,7 @@ impl PostilMcp {
                 action: Some(action.to_string()),
             },
             Duration::from_secs(2),
-        );
+        ) { crate::log_err!("批注已提交，通知窗口失败：{e}"); }
     }
 }
 
@@ -254,8 +250,7 @@ fn is_inside_postil_sidecar(path: &Path) -> bool {
 /// - 必须是 Postil 受支持的文档类型（.md / .markdown / .mmd / .json / .yaml / .csv 等）；
 /// - 禁止操作 `.postil/` 内文件与 `*.comments.json`；
 /// - `allow_review_doc = false` 时禁止直接把 `*.review.md` 当文档写入批注。
-pub fn validate_doc_path(raw: &str, allow_review_doc: bool) -> Result<PathBuf, String> {
-    let p = absolutize_user_path(raw)?;
+fn check_doc_name(p: &Path, allow_review_doc: bool) -> Result<(), String> {
     if is_inside_postil_sidecar(&p) {
         return Err("不允许直接将 .postil 目录或 .comments.json 批注文件作为目标文档操作（F5-05）".into());
     }
@@ -268,6 +263,15 @@ pub fn validate_doc_path(raw: &str, allow_review_doc: bool) -> Result<PathBuf, S
     if !allow_review_doc && review::is_review_doc(&p) {
         return Err("审阅文件（.review.md）不能再附加批注，请针对原文档调用批注工具".into());
     }
+    Ok(())
+}
+
+fn validate_doc_path(raw: &str, allow_review_doc: bool) -> Result<crate::mcp_path::Document, String> {
+    let requested = absolutize_user_path(raw)?;
+    check_doc_name(&requested, allow_review_doc)?;
+    let p = fs::canonicalize(&requested).map_err(|e| format!("无法访问文件：{raw}（{e}）"))?;
+    check_doc_name(&p, allow_review_doc)?;
+    let p = PathBuf::from(path_string(&p));
     let meta = fs::metadata(&p).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             format!("找不到文件：{}", path_string(&p))
@@ -278,7 +282,7 @@ pub fn validate_doc_path(raw: &str, allow_review_doc: bool) -> Result<PathBuf, S
     if !meta.is_file() {
         return Err(format!("路径不是普通文件：{}", path_string(&p)));
     }
-    Ok(p)
+    crate::mcp_path::Document::open(p).map_err(|e| format!("文档目标不可用：{e}"))
 }
 
 fn validate_root_dir(raw: &str) -> Result<PathBuf, String> {
@@ -287,7 +291,9 @@ fn validate_root_dir(raw: &str) -> Result<PathBuf, String> {
     if !meta.is_dir() {
         return Err(format!("路径不是文件夹：{}", path_string(&p)));
     }
-    Ok(p)
+    let root = fs::canonicalize(&p).map_err(|e| e.to_string())?;
+    if is_inside_postil_sidecar(&p) || is_inside_postil_sidecar(&root) { return Err("不能扫描批注存储目录".into()); }
+    Ok(PathBuf::from(path_string(&root)))
 }
 
 // ---------------------------------------------------------------------------
@@ -310,7 +316,7 @@ pub fn encode_comments_uri(doc: &Path) -> String {
     out
 }
 
-pub fn decode_comments_uri(uri: &str) -> Result<PathBuf, String> {
+fn decode_comments_uri(uri: &str) -> Result<crate::mcp_path::Document, String> {
     let Some(rest) = uri.strip_prefix(RESOURCE_PREFIX) else {
         return Err(format!("不支持的资源 URI：{uri}（应以 {RESOURCE_PREFIX} 开头）"));
     };
@@ -405,7 +411,7 @@ fn dice_similarity(a: &str, b: &str) -> f64 {
 /// 在已屏蔽原文批注的文本中查找全部 ATX 标题：(1基行号, 标题文字)
 fn collect_headings(text: &str) -> Vec<(u32, String)> {
     let mut out = Vec::new();
-    let mut fence: Option<&str> = None;
+    let mut fence = None;
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0;
     if lines.first().is_some_and(|l| l.trim() == "---") {
@@ -420,15 +426,15 @@ fn collect_headings(text: &str) -> Vec<(u32, String)> {
     while i < lines.len() {
         let l = lines[i].trim_end_matches('\r');
         let t = l.trim_start();
-        if let Some(f) = fence {
-            if t.starts_with(f) {
+        if let Some((ch, n)) = fence {
+            if crate::validate::is_closing_fence(l, ch, n) {
                 fence = None;
             }
             i += 1;
             continue;
         }
-        if t.starts_with("```") || t.starts_with("~~~") {
-            fence = Some(&t[..3]);
+        if let Some((ch, n, _)) = crate::validate::opening_fence(l) {
+            fence = Some((ch, n));
             i += 1;
             continue;
         }
@@ -529,7 +535,7 @@ fn fuzzy_find_line(text: &str, quote: &str, near_line: Option<u32>) -> Option<(u
 }
 
 /// Rust 侧对单条批注做重新定位（F4.4）；若已有运行中前端给出的 `live_loc` 则直接采纳
-fn relocate_comment(text_lf: &str, masked_lf: &str, c: &Map<String, Value>, live_loc: Option<&Loc>) -> Relocated {
+fn relocate_comment(masked_lf: &str, c: &Map<String, Value>, live_loc: Option<&Loc>) -> Relocated {
     let scope = c.get("scope").and_then(Value::as_str).unwrap_or("range");
     let an = c.get("anchor").and_then(Value::as_object);
     let orig_quote = an
@@ -572,7 +578,6 @@ fn relocate_comment(text_lf: &str, masked_lf: &str, c: &Map<String, Value>, live
         let quote = loc
             .quote
             .as_deref()
-            .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| orig_quote.clone());
@@ -644,7 +649,7 @@ fn relocate_comment(text_lf: &str, masked_lf: &str, c: &Map<String, Value>, live
         if let Some((a, b, _)) = find_quote_with_context(masked_lf, &orig_quote, prefix, suffix, saved_line) {
             let ln = line_of_byte(masked_lf, a);
             let end = line_of_byte(masked_lf, b.saturating_sub(1).max(a));
-            let cur = text_lf.get(a..b).unwrap_or(&orig_quote).to_string();
+            let cur = masked_lf[a..b].to_string();
             return Relocated {
                 line: Some(ln),
                 end_line: Some(end),
@@ -772,12 +777,11 @@ fn format_mtime(meta: &fs::Metadata) -> Option<String> {
 
 fn scan_supported_docs(root: &Path, out: &mut Vec<PathBuf>, truncated: &mut bool, depth: usize) {
     if depth > MAX_SCAN_DEPTH || out.len() >= MAX_LIST_DOCS {
-        if out.len() >= MAX_LIST_DOCS {
-            *truncated = true;
-        }
+        *truncated = true;
         return;
     }
-    let Ok(rd) = fs::read_dir(root) else { return };
+    let Ok(_pins) = crate::mcp_path::pin_dirs(root) else { *truncated = true; return };
+    let Ok(rd) = fs::read_dir(root) else { *truncated = true; return };
     let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
     entries.sort();
     for p in entries {
@@ -789,7 +793,9 @@ fn scan_supported_docs(root: &Path, out: &mut Vec<PathBuf>, truncated: &mut bool
         if name.starts_with('.') || SKIP_DIRS.iter().any(|d| d.eq_ignore_ascii_case(name)) {
             continue;
         }
-        if p.is_dir() {
+        let Ok(meta) = fs::symlink_metadata(&p) else { *truncated = true; continue };
+        if crate::mcp_path::is_link(&meta) { continue; }
+        if meta.is_dir() {
             scan_supported_docs(&p, out, truncated, depth + 1);
         } else if p.is_file() && docs::is_supported(&p) && !review::is_review_doc(&p) {
             out.push(p);
@@ -798,6 +804,8 @@ fn scan_supported_docs(root: &Path, out: &mut Vec<PathBuf>, truncated: &mut bool
 }
 
 fn doc_summary(paths: &Paths, global_mode: crate::inline::StorageMode, p: &Path, is_open: bool) -> Option<Value> {
+    let target = validate_doc_path(&p.to_string_lossy(), true).ok()?;
+    let p: &Path = &target;
     let meta = fs::metadata(p).ok()?;
     if !meta.is_file() {
         return None;
@@ -837,7 +845,7 @@ impl PostilMcp {
         if let Some(root_raw) = args.get("root").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
             let root = validate_root_dir(root_raw)?;
             let open_set: HashSet<String> = self
-                .ipc_call(&Request::ListState, Duration::from_secs(2))
+                .ipc_call(&Request::ListState, Duration::from_secs(2))?
                 .and_then(|r| r.data)
                 .and_then(|d| d.get("openFiles").and_then(Value::as_array).cloned())
                 .unwrap_or_default()
@@ -863,7 +871,7 @@ impl PostilMcp {
         }
 
         // 未指定 root：优先读取运行中 Postil 的已打开文档与工作区
-        if let Some(resp) = self.ipc_call(&Request::ListState, Duration::from_secs(2)).filter(|r| r.ok) {
+        if let Some(resp) = self.ipc_call(&Request::ListState, Duration::from_secs(2))? {
             if let Some(data) = resp.data {
                 let open_files: Vec<String> = data
                     .get("openFiles")
@@ -983,20 +991,18 @@ impl PostilMcp {
 
         let cfg = self.settings();
         let global_mode = settings::comment_storage(&cfg);
-        let _ = review::sync_with(&self.paths, &doc, global_mode);
+        review::sync_with(&self.paths, &doc, global_mode)?;
         let snap = comments::load_with(&self.paths, &doc, global_mode, false)?;
 
         // 如果主进程开着且已打开这份文档，优先获取阅读视图的实时重定位结果
+        let disk = docs::read_doc(&doc.to_string_lossy(), None)?;
         let live_locs: HashMap<String, Loc> = self
-            .ipc_call(&Request::GetCommentLocs { path: path_string(&doc) }, Duration::from_secs(2))
-            .filter(|r| r.ok)
+            .ipc_call(&Request::GetCommentLocs { path: path_string(&doc) }, Duration::from_secs(3))?
             .and_then(|r| r.data)
-            .and_then(|d| serde_json::from_value(d).ok())
+            .filter(|d| d["hash"].as_str() == Some(disk.hash.as_str()))
+            .and_then(|d| serde_json::from_value(d["locs"].clone()).ok())
             .unwrap_or_default();
-
-        let doc_text_lf = docs::read_doc(&doc.to_string_lossy(), None)
-            .map(|d| d.text.replace("\r\n", "\n").replace('\r', "\n"))
-            .unwrap_or_default();
+        let doc_text_lf = disk.text.replace("\r\n", "\n").replace('\r', "\n");
         let masked_lf = crate::inline::mask_postil_comments(&doc_text_lf);
 
         let mut open_count = 0usize;
@@ -1024,7 +1030,7 @@ impl PostilMcp {
                 }
             }
             let id = c.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-            let rel = relocate_comment(&doc_text_lf, &masked_lf, c, live_locs.get(&id));
+            let rel = relocate_comment(&masked_lf, c, live_locs.get(&id));
             if rel.lost {
                 lost_items.push(json!({
                     "id": id,
@@ -1099,13 +1105,35 @@ impl PostilMcp {
         let lines: Vec<&str> = masked_lf.lines().collect();
 
         let anchor_obj = args.get("anchor").and_then(Value::as_object);
-        let q_arg = anchor_obj.and_then(|a| a.get("quote")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let q_arg = anchor_obj.and_then(|a| a.get("quote")).and_then(Value::as_str).filter(|s| !s.is_empty());
         let l_arg = anchor_obj.and_then(|a| a.get("line")).and_then(Value::as_u64).map(|x| x as u32);
         let end_l_arg = anchor_obj.and_then(|a| a.get("endLine")).and_then(Value::as_u64).map(|x| x as u32);
         let h_arg = anchor_obj.and_then(|a| a.get("heading")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
 
+        if kind == "suggestion" && q_arg.is_none() {
+            return Err("修改建议需要精确的 anchor.quote，请提供要替换的原文片段".into());
+        }
         let (scope, anchor_val, resolved_line, resolved_heading) = if let Some(q) = q_arg {
-            let Some((a, b, _)) = find_quote_with_context(&masked_lf, q, "", "", l_arg) else {
+            let hit = if kind == "suggestion" {
+                let start_line = l_arg.unwrap_or(1);
+                let end_line = end_l_arg.unwrap_or_else(|| l_arg.map_or(u32::MAX, |l| l.saturating_add(q.matches('\n').count() as u32)));
+                let mut counted = 0;
+                let mut line = 1u32;
+                let span = q.bytes().take(q.len() - 1).filter(|&b| b == b'\n').count() as u32;
+                let mut hits = masked_lf.match_indices(q).filter(|(at, _)| {
+                    line += masked_lf[counted..*at].bytes().filter(|&b| b == b'\n').count() as u32;
+                    counted = *at;
+                    line >= start_line && line.saturating_add(span) <= end_line
+                });
+                let first = hits.next();
+                if first.is_none() || hits.next().is_some() {
+                    return Err("无法在指定范围唯一确定建议原文，请核对引用和行号".into());
+                }
+                first.map(|(a, _)| (a, a + q.len(), true))
+            } else {
+                find_quote_with_context(&masked_lf, q, "", "", l_arg)
+            };
+            let Some((a, b, _)) = hit else {
                 return Err(format!("在文档中找不到原文片段「{q}」，请检查文本或改用 line / heading 定位"));
             };
             let ln = line_of_byte(&masked_lf, a);
@@ -1210,7 +1238,8 @@ impl PostilMcp {
 
         let cfg = self.settings();
         let global_mode = settings::comment_storage(&cfg);
-        let res = comments::apply_with(
+        let res = comments::apply_guarded(
+            &|| doc.verify(),
             &self.paths,
             &doc,
             global_mode,
@@ -1248,7 +1277,8 @@ impl PostilMcp {
         });
         let cfg = self.settings();
         let global_mode = settings::comment_storage(&cfg);
-        let res = comments::apply_with(
+        let res = comments::apply_guarded(
+            &|| doc.verify(),
             &self.paths,
             &doc,
             global_mode,
@@ -1280,17 +1310,16 @@ impl PostilMcp {
         if let Some(n) = note {
             resolution.insert("note".into(), json!(n));
         }
-        let mut set = Map::new();
-        set.insert("status".into(), json!("resolved"));
-        set.insert("resolution".into(), Value::Object(resolution));
+
 
         let cfg = self.settings();
         let global_mode = settings::comment_storage(&cfg);
-        let res = comments::apply_with(
+        let res = comments::apply_guarded(
+            &|| doc.verify(),
             &self.paths,
             &doc,
             global_mode,
-            &[Op::Patch { id: id.to_string(), set, at: now }],
+            &[Op::SetStatus { id: id.to_string(), resolved: true, resolution: Value::Object(resolution), at: now }],
             None,
             None,
         )?;
@@ -1311,17 +1340,16 @@ impl PostilMcp {
         let id = args.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or("缺少必填参数 id")?;
         let doc = validate_doc_path(raw_path, false)?;
         let now = now_iso();
-        let mut set = Map::new();
-        set.insert("status".into(), json!("open"));
-        set.insert("resolution".into(), Value::Null);
+
 
         let cfg = self.settings();
         let global_mode = settings::comment_storage(&cfg);
-        let res = comments::apply_with(
+        let res = comments::apply_guarded(
+            &|| doc.verify(),
             &self.paths,
             &doc,
             global_mode,
-            &[Op::Patch { id: id.to_string(), set, at: now }],
+            &[Op::SetStatus { id: id.to_string(), resolved: false, resolution: Value::Null, at: now }],
             None,
             None,
         )?;
@@ -1344,7 +1372,8 @@ impl PostilMcp {
 
         let cfg = self.settings();
         let global_mode = settings::comment_storage(&cfg);
-        let res = comments::apply_with(
+        let res = comments::apply_guarded(
+            &|| doc.verify(),
             &self.paths,
             &doc,
             global_mode,
@@ -1423,17 +1452,14 @@ impl PostilMcp {
         cmd.spawn().map_err(|e| format!("启动 Postil 失败：{e}"))?;
 
         // 等待主进程命名管道就绪（最多 10 秒），就绪后补发精确定位（heading / comment_id / mode）
-        let need_extra = heading.is_some() || comment_id.is_some() || mode.is_some();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(120));
-            if let Ok(Some(r)) = ipc::call(&self.ipc_key, &Request::Ping, Duration::from_millis(400)) {
-                if r.ok {
-                    if need_extra {
-                        let _ = ipc::call(&self.ipc_key, &Request::OpenDocument(req.clone()), Duration::from_secs(5));
-                    }
-                    break;
-                }
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() { return Err("已启动 Postil，但未收到打开文件的回执".into()); }
+            match ipc::call(&self.ipc_key, &Request::OpenDocument(req.clone()), remaining)? {
+                Some(r) if r.ok => break,
+                Some(r) => return Err(r.error.unwrap_or_else(|| "打开或定位失败".into())),
+                None => std::thread::sleep(Duration::from_millis(80)),
             }
         }
 
@@ -1479,8 +1505,7 @@ impl PostilMcp {
             .ipc_call(
                 &Request::ValidateRender { path: path_string(&doc), text: data.text.clone() },
                 Duration::from_secs(8),
-            )
-            .filter(|r| r.ok)
+            )?
             .and_then(|r| r.data)
             .and_then(|d| {
                 if d.get("checked").and_then(Value::as_bool) != Some(true) {
@@ -1497,7 +1522,7 @@ impl PostilMcp {
         let doc = decode_comments_uri(uri)?;
         let cfg = self.settings();
         let global_mode = settings::comment_storage(&cfg);
-        let _ = review::sync_with(&self.paths, &doc, global_mode);
+        review::sync_with(&self.paths, &doc, global_mode)?;
         let snap = comments::load_with(&self.paths, &doc, global_mode, false)?;
         let payload = json!({
             "schema": comments::SCHEMA,
@@ -1513,13 +1538,13 @@ impl PostilMcp {
         serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
     }
 
-    fn list_comment_resources(&self) -> Vec<Resource> {
+    fn list_comment_resources(&self) -> Result<Vec<Resource>, String> {
         let cfg = self.settings();
         let global_mode = settings::comment_storage(&cfg);
         let mut paths = Vec::new();
         let mut seen = HashSet::new();
 
-        if let Some(resp) = self.ipc_call(&Request::ListState, Duration::from_secs(2)).filter(|r| r.ok) {
+        if let Some(resp) = self.ipc_call(&Request::ListState, Duration::from_secs(2))? {
             if let Some(arr) = resp.data.as_ref().and_then(|d| d.get("openFiles")).and_then(Value::as_array) {
                 for v in arr {
                     if let Some(f) = v.as_str() {
@@ -1548,9 +1573,12 @@ impl PostilMcp {
             if !p.is_file() || !docs::is_supported(&p) || is_inside_postil_sidecar(&p) {
                 continue;
             }
-            let cnt = comments::load_with(&self.paths, &p, global_mode, false)
-                .map(|s| s.comments.len())
-                .unwrap_or(0);
+            let Ok(p) = validate_doc_path(&p.to_string_lossy(), true) else { continue };
+            let cnt = match comments::load_with(&self.paths, &p, global_mode, false) {
+                Ok(s) if !s.comments.is_empty() => s.comments.len(),
+                Ok(_) => continue,
+                Err(e) => { crate::log_err!("资源列表读取批注失败：{e}"); continue; }
+            };
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path_string(&p));
             out.push(
                 Resource::new(encode_comments_uri(&p), format!("{name} 批注"))
@@ -1558,7 +1586,7 @@ impl PostilMcp {
                     .with_mime_type("application/json"),
             );
         }
-        out
+        Ok(out)
     }
 }
 
@@ -1588,7 +1616,7 @@ pub fn tool_definitions() -> Vec<Tool> {
         .with_annotations(ToolAnnotations::new().read_only(true).open_world(false)),
         Tool::new(
             "get_comments",
-            "读取指定文档的批注列表（含重新定位后的当前行号、标题和原文片段；失去定位的批注单独标出）。",
+            "先同步审阅文件进度（可能写回批注），再读取批注列表（含重新定位后的当前行号、标题和原文片段；失去定位的批注单独标出）。",
             schema(json!({
                 "type": "object",
                 "required": ["path"],
@@ -1600,7 +1628,7 @@ pub fn tool_definitions() -> Vec<Tool> {
                 "additionalProperties": false
             })),
         )
-        .with_annotations(ToolAnnotations::new().read_only(true).open_world(false)),
+        .with_annotations(ToolAnnotations::new().read_only(false).open_world(false)),
         Tool::new(
             "add_comment",
             "在指定文档上新增一条批注（AI 主动发起批注，如向作者提问、指出问题或给出修改建议）。anchor 支持 quote / line / heading 三选一，省略时作为全文意见。",
@@ -1819,7 +1847,8 @@ impl ServerHandler for PostilMcp {
         let me = self.clone();
         let list = tokio::task::spawn_blocking(move || me.list_comment_resources())
             .await
-            .map_err(|e| McpError::internal_error(format!("列出资源失败：{e}"), None))?;
+            .map_err(|e| McpError::internal_error(format!("列出资源失败：{e}"), None))?
+            .map_err(|e| McpError::internal_error(e, None))?;
         Ok(ListResourcesResult::with_all_items(list))
     }
 

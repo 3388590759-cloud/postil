@@ -155,46 +155,36 @@ mod imp {
     /// 主进程未运行时返回 `Ok(None)`，由调用方平滑回退到独立磁盘模式。
     pub fn call(key: &str, req: &Request, timeout: Duration) -> Result<Option<Response>, String> {
         let name = pipe_name(key);
-        let wname = crate::platform::wide(&name);
         let msg = serde_json::to_string(req).map_err(|e| e.to_string())? + "\n";
         let allow_fg = matches!(req, Request::Open(_) | Request::OpenDocument(_));
-        let deadline = Instant::now() + timeout;
-        loop {
-            match OpenOptions::new().read(true).write(true).open(&name) {
-                Ok(mut f) => {
-                    if allow_fg {
-                        unsafe {
-                            let mut pid = 0u32;
-                            if GetNamedPipeServerProcessId(f.as_raw_handle() as HANDLE, &mut pid) != 0 {
-                                AllowSetForegroundWindow(pid);
-                            }
-                        }
-                    }
-                    f.write_all(msg.as_bytes()).map_err(|e| e.to_string())?;
-                    let _ = f.flush();
-                    let mut line = String::new();
-                    BufReader::new(&f).read_line(&mut line).map_err(|e| e.to_string())?;
-                    if line.trim().is_empty() {
-                        return Err("主进程未返回回复".into());
-                    }
-                    let resp: Response = serde_json::from_str(line.trim()).map_err(|e| format!("无法解析回复：{e}"))?;
-                    return Ok(Some(resp));
+        let exchange = async {
+            let mut pipe = loop {
+                match tokio::net::windows::named_pipe::ClientOptions::new().open(&name) {
+                    Ok(pipe) => break pipe,
+                    Err(e) if e.raw_os_error() == Some(2) => return Ok(None),
+                    Err(e) if e.raw_os_error() == Some(231) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    Err(e) => return Err(format!("连接 Postil 主进程失败：{e}")),
                 }
-                Err(e) if e.raw_os_error() == Some(2) => {
-                    // ERROR_FILE_NOT_FOUND：主进程未运行
-                    return Ok(None);
-                }
-                Err(e) if e.raw_os_error() == Some(231) => {
-                    // ERROR_PIPE_BUSY：等待空闲管道实例
-                    if Instant::now() >= deadline {
-                        return Err("等待主进程响应超时".into());
-                    }
-                    unsafe {
-                        WaitNamedPipeW(wname.as_ptr(), 200);
+            };
+            if allow_fg {
+                unsafe {
+                    let mut pid = 0;
+                    if GetNamedPipeServerProcessId(pipe.as_raw_handle() as HANDLE, &mut pid) != 0 {
+                        AllowSetForegroundWindow(pid);
                     }
                 }
-                Err(e) => return Err(format!("连接 Postil 主进程失败：{e}")),
             }
+            pipe.write_all(msg.as_bytes()).await.map_err(|e| e.to_string())?;
+            let mut line = String::new();
+            tokio::io::BufReader::new(pipe).read_line(&mut line).await.map_err(|e| e.to_string())?;
+            serde_json::from_str(line.trim()).map(Some).map_err(|e| format!("无法解析主进程回执：{e}"))
+        };
+        // MCP 工具在 spawn_blocking 中调用此入口。独立的同步调用方也可以使用同一截止时间。
+        let timed = async { tokio::time::timeout(timeout, exchange).await.map_err(|_| "等待主进程响应超时，执行结果待核实".to_string())? };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.block_on(timed)
+        } else {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?.block_on(timed)
         }
     }
 
@@ -280,7 +270,7 @@ mod imp {
                 Err(e) => Response::err(e),
             },
             Ok(Request::Ping) => Response::ok(None),
-            Ok(Request::OpenDocument(req)) => match crate::wm::mcp_open_document(&app, req) {
+            Ok(Request::OpenDocument(req)) => match crate::wm::mcp_open_document(&app, req).await {
                 Ok(data) => Response::ok(Some(data)),
                 Err(e) => Response::err(e),
             },

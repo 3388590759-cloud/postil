@@ -12,6 +12,7 @@ mod export;
 mod inline;
 mod ipc;
 mod mcp;
+mod mcp_path;
 mod merge;
 mod model;
 mod paths;

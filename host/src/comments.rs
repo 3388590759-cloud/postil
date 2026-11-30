@@ -104,6 +104,8 @@ pub enum Op {
     Reply { id: String, message: Value },
     /// 仅重开由本次应用建议产生的解决记录。在批注文件锁内比较。
     ReopenApplied { id: String, #[serde(rename = "resolvedAt")] resolved_at: String, at: String },
+    /// MCP 状态转换在最新快照上执行，重复请求保留首个处理记录。
+    SetStatus { id: String, resolved: bool, resolution: Value, at: String },
     /// 修改字段：kind、priority、status、scope、anchor、suggestion、resolution（值为 null 表示清空）
     Patch { id: String, set: Map<String, Value>, at: String },
     /// 修改线程里一条消息的正文
@@ -238,6 +240,7 @@ pub fn load_with(
 pub(crate) fn lock(doc: &Path) -> Result<DirLock, String> {
     let dir = sidecar_dir(doc);
     ensure_dir(&dir)?;
+    crate::mcp_path::guard_side_directory(&dir).map_err(|e| e.to_string())?;
     DirLock::acquire(&dir)
 }
 
@@ -276,14 +279,31 @@ pub fn apply_with(
     expect_hash: Option<&str>,
     encoding: Option<&str>,
 ) -> Result<crate::inline::InlineApplyResult, String> {
+    apply_guarded(&|| Ok(()), paths, doc, global_default, ops, expect_hash, encoding)
+}
+
+pub(crate) fn apply_guarded(
+    verify: &dyn Fn() -> Result<(), String>,
+    paths: &crate::paths::Paths,
+    doc: &Path,
+    global_default: crate::inline::StorageMode,
+    ops: &[Op],
+    expect_hash: Option<&str>,
+    encoding: Option<&str>,
+) -> Result<crate::inline::InlineApplyResult, String> {
+    verify()?;
     let resolved = crate::inline::resolve_storage(paths, doc, global_default);
     if resolved.mode == crate::inline::StorageMode::Inline {
-        return crate::inline::apply_to_disk(paths, doc, ops, expect_hash, encoding);
+        return crate::inline::apply_to_disk_guarded(verify, paths, doc, ops, expect_hash, encoding);
     }
     let side_lock = lock(doc)?;
+    verify()?;
     if crate::inline::resolve_storage(paths, doc, global_default).mode == crate::inline::StorageMode::Inline {
         drop(side_lock);
-        return crate::inline::apply_to_disk(paths, doc, ops, expect_hash, encoding);
+        return crate::inline::apply_to_disk_guarded(verify, paths, doc, ops, expect_hash, encoding);
+    }
+    if ops.iter().any(|op| matches!(op, Op::SetStatus { .. })) {
+        crate::review::sync_locked_sidecar(doc)?;
     }
     let mut snap = apply_locked(doc, ops)?;
     snap.storage = crate::inline::StorageMode::Sidecar;
@@ -514,6 +534,18 @@ pub(crate) fn apply_op(list: &mut Vec<Map<String, Value>>, op: &Op, missing: &mu
                 thread.push(Value::Object(m));
             }
             bump(c, &at);
+        }
+        Op::SetStatus { id, resolved, resolution, at } => {
+            let Some(c) = list.iter_mut().find(|c| id_of(c) == id) else {
+                missing.push(id.clone());
+                return Ok(());
+            };
+            let current = c.get("status").and_then(Value::as_str) == Some("resolved");
+            if current != *resolved {
+                c.insert("status".into(), json!(if *resolved { "resolved" } else { "open" }));
+                c.insert("resolution".into(), resolution.clone());
+                bump(c, at);
+            }
         }
         Op::ReopenApplied { id, resolved_at, at } => {
             if let Some(c) = list.iter_mut().find(|c| id_of(c) == id) {

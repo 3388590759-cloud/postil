@@ -2255,12 +2255,20 @@ pub(crate) fn relocate_anchor(text: &str, comment: &mut Value) -> Result<(), Str
 
 /// 在磁盘文档上执行一组原文批注操作（加本地锁、按最新磁盘内容修改、保留编码/BOM/换行原子写出）
 pub fn apply_to_disk(paths: &Paths, doc: &Path, ops: &[Op], expect_hash: Option<&str>, encoding: Option<&str>) -> Result<InlineApplyResult, String> {
+    apply_to_disk_guarded(&|| Ok(()), paths, doc, ops, expect_hash, encoding)
+}
+
+pub(crate) fn apply_to_disk_guarded(verify: &dyn Fn() -> Result<(), String>, paths: &Paths, doc: &Path, ops: &[Op], expect_hash: Option<&str>, encoding: Option<&str>) -> Result<InlineApplyResult, String> {
     if !can_use_inline(doc) {
         return Err("只有可编辑的 Markdown 文件支持原文模式（HTML 注释）".into());
     }
     let _lock = acquire_doc_lock(paths, doc)?;
+    verify()?;
     if !get_file_pref(paths, doc).is_some_and(|p| p.confirmed) {
         return Err("请先确认写入 Markdown 原文".into());
+    }
+    if ops.iter().any(|op| matches!(op, Op::SetStatus { .. })) {
+        crate::review::sync_locked_inline(paths, doc, StorageMode::Inline)?;
     }
     apply_to_disk_locked(paths, doc, ops, expect_hash, encoding)
 }
@@ -2288,10 +2296,9 @@ pub(crate) fn apply_to_disk_locked(paths: &Paths, doc: &Path, ops: &[Op], expect
         // 重新打开要先写回审阅文件：写不进去时整次失败、文档不动
         let reopen_first = !applied.changes.reopened.is_empty();
         if reopen_first {
-            if let Ok(_slock) = comments::try_lock_if_review_exists(doc) {
-                crate::review::mirror(doc, &applied.changes)
-                    .map_err(|e| format!("{e}。审阅文件里这条还勾着，为免下次同步又被标为已解决，这次没有重新打开"))?;
-            }
+            let _slock = comments::try_lock_if_review_exists(doc)?;
+            crate::review::mirror(doc, &applied.changes)
+                .map_err(|e| format!("{e}。审阅未能同步，这次没有重新打开"))?;
         }
         let mut final_doc = d;
         if applied.changed {

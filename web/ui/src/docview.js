@@ -4,7 +4,7 @@
 // 批注（F4）：每个视图一个 Comments（comments.js），批注栏放在阅读视图里
 import { invoke, log } from './ipc.js';
 import { el, esc, basename, dirname, debounce, toast, visibleText, linkTip } from './util.js';
-import { renderDocument, toLocalPath, splitHash, slugify } from './render.js';
+import { markdownHeadings, renderDocument, toLocalPath, splitHash, slugify } from './render.js';
 import { renderMermaidBlocks } from './mermaid.js';
 import { LineMap, flash } from './linemap.js';
 import { openLightbox, closeLightboxOf, refreshLightbox } from './lightbox.js';
@@ -1604,18 +1604,8 @@ export class DocView {
     if (!raw || !this.data) return null;
     const low = raw.toLowerCase();
     const slug = slugify(raw);
-    const lines = this.text().replace(/\r\n?/g, '\n').split('\n');
-    let fence = null;
-    for (let i = 0; i < lines.length; i++) {
-      const t = lines[i].trimStart();
-      if (fence) { if (t.startsWith(fence)) fence = null; continue; }
-      if (t.startsWith('```') || t.startsWith('~~~')) { fence = t.slice(0, 3); continue; }
-      const m = /^#{1,6}[ \t]+(.+?)\s*$/.exec(t);
-      if (!m) continue;
-      const title = m[1].replace(/[ \t]+#+$/, '').trim();
-      if (title === raw || title.toLowerCase() === low || slugify(title) === slug) return i;
-    }
-    return null;
+    const hit = markdownHeadings(this.text()).find(h => h.text === raw || h.text.toLowerCase() === low || h.slug === raw || slugify(h.text) === slug);
+    return hit ? hit.line - 1 : null;
   }
 
   /** 跳转到指定标题（MCP open_document） */

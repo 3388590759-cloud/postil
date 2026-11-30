@@ -24,6 +24,8 @@
 
 ---
 
+文件操作以规范化后的实际文档为准。目录枚举跳过重解析目录，超过深度或数量限制时返回 `truncated: true`。资源列表仅包含成功读取且有批注的文档。
+
 ## 3. 作者身份（F5-03、F4.1）
 
 从 MCP `initialize` 握手的 `clientInfo.name` 识别调用方 AI 工具，按以下默认映射归类并生成 `author = { "name": <显示名>, "kind": "agent", "client": <工具标识> }`：
@@ -118,6 +120,8 @@
   - `anchorStatus` 取值：`"exact"`（精确命中）、`"changed"`（模糊或按块回退命中，原文已变化）、`"lost"`（失去定位）、`"document"`（全文意见）。
   - `lostComments` 单独列出本次结果中所有 `lost === true` 的批注摘要（`id`、`originalQuote`、`line`、`heading`）。
 
+页面位置只在保存版本与当前磁盘指纹一致时使用。有未保存草稿时，行号和引用按磁盘正文计算。读取前同步可能写回批注，因此 `readOnlyHint` 为 `false`。同步失败时，工具和对应资源返回可重试错误。
+
 ### 4.3 `add_comment`
 
 AI 主动在指定文档上新增一条批注（如向作者提问、指出遗漏或给出修改建议）。
@@ -133,6 +137,8 @@ AI 主动在指定文档上新增一条批注（如向作者提问、指出遗�
   - `priority?: "must" | "should" | "could"`（可选）
   - `replace?: string`（`kind = "suggestion"` 时的替换文字）
 - **返回 JSON**：`{ "ok": true, "id": "c_...", "path": "...", "storage": "sidecar", "scope": "range", "line": 42, "heading": "..." }`
+
+修改建议必须给出精确的 `anchor.quote`，首尾空白参与匹配。用 `line` 和可选的 `endLine` 限定目标行。目标不唯一或引用与指定行不符时返回错误，客户端可补充原文后重试。普通意见仍可只给行号或标题。
 
 ### 4.4 `reply_comment`
 
@@ -173,6 +179,8 @@ AI 主动在指定文档上新增一条批注（如向作者提问、指出遗�
   - `comment_id?: string`（批注 ID；若该批注已解决，界面自动展开已解决视图并激活该卡片）
   - `mode?: "read" | "source" | "split"`（切换显示模式）
 - **返回 JSON**：`{ "ok": true, "path": "...", "launched": false, "mode": "read", "line": 42, "heading": null, "commentId": null }`
+
+指定位置时，以目标页面的定位回执判断成功。标题或批注不存在、窗口关闭或超时均返回错误。重复解决已解决批注会保留原处理人、时间和说明。
 
 ### 4.9 `get_reader_context`
 
@@ -244,3 +252,5 @@ AI 主动在指定文档上新增一条批注（如向作者提问、指出遗�
 | Cursor | `~/.cursor/mcp.json` | JSON `mcpServers.postil = { "command": "<exe>", "args": ["mcp"] }` | 同上 |
 | Windsurf | `~/.codeium/windsurf/mcp_config.json` | JSON `mcpServers.postil = { "command": "<exe>", "args": ["mcp"] }` | 同上 |
 | Gemini CLI | `~/.gemini/settings.json` | JSON `mcpServers.postil = { "command": "<exe>", "args": ["mcp"] }` | 同上 |
+
+更新服务路径时保留其他配置字段。Codex 的 `enabled=false` 显示为已禁用，自动 MCP 提醒只计入已启用且启动参数有效的条目。

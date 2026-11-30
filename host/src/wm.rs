@@ -566,7 +566,27 @@ fn deliver_activate_ext<R: Runtime>(
 // MCP IPC 桥接（PRD F5-01、§8.5）
 
 /// MCP `open_document`：在主进程中打开或切换到指定文档，并定位到行号 / 标题 / 批注 / 视图模式
-pub fn mcp_open_document<R: Runtime>(app: &AppHandle<R>, req: crate::ipc::OpenDocReq) -> Result<serde_json::Value, String> {
+pub async fn mcp_open_document<R: Runtime>(app: &AppHandle<R>, req: crate::ipc::OpenDocReq) -> Result<serde_json::Value, String> {
+    let needs_location = req.heading.is_some() || req.comment_id.is_some() || req.line.is_some() || req.mode.is_some();
+    let (label, existing) = open_mcp_tab(app, &req)?;
+    if needs_location {
+        let c = core(app);
+        let ready = || c.lock().win(&label).is_some_and(|w| w.ready);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        while !ready() {
+            if tokio::time::Instant::now() >= deadline { return Err("文件已打开，目标窗口尚未就绪".into()); }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let result = mcp_rpc(app, &label, json!({"kind":"locate", "target": req}), remaining).await?;
+        if result["located"] != true {
+            return Err(format!("文件已打开，定位失败：{}", result["error"].as_str().unwrap_or("目标不可用")));
+        }
+    }
+    Ok(json!({ "window": label, "alreadyOpen": existing }))
+}
+
+fn open_mcp_tab<R: Runtime>(app: &AppHandle<R>, req: &crate::ipc::OpenDocReq) -> Result<(String, bool), String> {
     let p = Path::new(&req.path);
     if !p.is_file() {
         return Err(format!("找不到文件：{}", req.path));
@@ -577,23 +597,17 @@ pub fn mcp_open_document<R: Runtime>(app: &AppHandle<R>, req: crate::ipc::OpenDo
     let core = core(app);
     let hit = core.lock().find_open(&req.path);
     if let Some((label, _)) = hit {
-        deliver_activate_ext(app, &label, &req.path, req.line, req.heading, req.comment_id, req.mode);
+        deliver_activate(app, &label, &req.path, req.line);
         if let Some(w) = app.get_webview_window(&label) {
             platform::bring_to_front(&w);
         }
-        return Ok(json!({ "window": label, "alreadyOpen": true }));
+        return Ok((label, true));
     }
     let mut tab = make_tab(&core, &req.path, req.line);
     if let Some(ref m) = req.mode {
         if MODES.contains(&m.as_str()) {
             tab.mode = m.clone();
         }
-    }
-    if let Some(ref h) = req.heading {
-        tab.extra.insert("mcpHeading".into(), json!(h));
-    }
-    if let Some(ref cid) = req.comment_id {
-        tab.extra.insert("mcpCommentId".into(), json!(cid));
     }
     let target = {
         let st = core.lock();
@@ -608,7 +622,7 @@ pub fn mcp_open_document<R: Runtime>(app: &AppHandle<R>, req: crate::ipc::OpenDo
     } else {
         create_window(app, WinInit { tabs: vec![tab], active: Some(0), ..WinInit::empty(true) })?
     };
-    Ok(json!({ "window": label, "alreadyOpen": false }))
+    Ok((label, false))
 }
 
 /// MCP `list_documents` / `resources/list`：返回所有窗口中已打开的文档与工作区（当前焦点窗口与激活标签排最前）

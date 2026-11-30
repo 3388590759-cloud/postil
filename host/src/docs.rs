@@ -194,7 +194,7 @@ fn metadata_retry(p: &Path) -> io::Result<fs::Metadata> {
 pub(crate) fn read_retry(p: &Path) -> std::io::Result<Vec<u8>> {
     let mut last = None;
     for _ in 0..12 {
-        match fs::read(p) {
+        match crate::mcp_path::read(p) {
             Ok(b) => return Ok(b),
             Err(e) if read_busy(&e) => {
                 last = Some(e);
@@ -518,6 +518,7 @@ pub fn save_doc(req: &SaveReq) -> Result<SaveRes, String> {
         Err(Fail::Refused(s)) => return Ok(refused(s)),
         Err(Fail::Io(m)) => return Err(m),
     }
+    crate::mcp_path::committed(p, &bytes).map_err(|e| io_msg(&e))?;
     let mtime = fs::metadata(p).map(|m| mtime_of(&m)).unwrap_or(0);
     Ok(SaveRes { status: "saved", hash: hash_bytes(&bytes), mtime, size: bytes.len() as u64, encoding, bom, notice: None, notice_error: false })
 }
@@ -542,7 +543,7 @@ enum Fail {
 /// 磁盘上的文件是否仍是编辑所基于的版本；expect 为 None（新文件、另存为、确认覆盖）时不核对
 fn check(p: &Path, expect: Option<&str>) -> Check {
     let Some(expect) = expect else { return Check::Go };
-    match fs::read(p) {
+    match crate::mcp_path::read(p) {
         Ok(b) if hash_bytes(&b) == expect => Check::Go,
         Ok(_) => Check::Refuse("modified"),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Check::Refuse("deleted"),
@@ -581,6 +582,7 @@ fn write_doc_file(path: &Path, data: &[u8]) -> Result<(), String> {
 /// 每次替换（包括重试）之前调用 check，拒绝时删掉临时文件，原文件不动
 fn write_checked(path: &Path, data: &[u8], check: &dyn Fn() -> Check) -> Result<(), Fail> {
     let target = match fs::symlink_metadata(path) {
+        Ok(m) if crate::mcp_path::guards_document(path) && crate::mcp_path::is_link(&m) => return Err(Fail::Refused("modified")),
         Ok(m) if m.file_type().is_symlink() => fs::canonicalize(path).map_err(|e| Fail::Io(io_msg(&e)))?,
         _ => path.to_path_buf(),
     };
@@ -597,11 +599,18 @@ fn write_checked(path: &Path, data: &[u8], check: &dyn Fn() -> Check) -> Result<
     }
     let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     // 以点开头、带 .postil- 和 .tmp：文件监视（F6）据此忽略
-    let tmp = dir.join(format!(".{name}.postil-{}.tmp", crate::util::now_ms() % 1_000_000));
-    let written = File::create(&tmp).and_then(|mut f| {
-        f.write_all(data)?;
-        f.sync_all()
-    });
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let (tmp, mut f) = loop {
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!(".{name}.postil-{}-{seq}.tmp", std::process::id()));
+        match File::create_new(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(Fail::Io(save_io_msg(&e))),
+        }
+    };
+    let written = f.write_all(data).and_then(|_| f.sync_all());
+    drop(f);
     if let Err(e) = written {
         let _ = fs::remove_file(&tmp);
         return Err(Fail::Io(save_io_msg(&e)));

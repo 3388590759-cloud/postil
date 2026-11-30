@@ -96,7 +96,19 @@ fn collect_anchors(text: &str) -> HashSet<String> {
             i += 1;
             continue;
         }
-        if let Some((_, title)) = parse_atx_heading(line) {
+        let setext = lines.get(i + 1).is_some_and(|next| {
+            let bar = next.trim_end().trim_start_matches(' ');
+            next.len() - next.trim_start_matches(' ').len() <= 3 && !bar.is_empty()
+                && (bar.bytes().all(|b| b == b'=') || bar.bytes().all(|b| b == b'-'))
+        });
+        let paragraph = line.trim();
+        let can_be_title = !paragraph.is_empty() && !line.starts_with("    ")
+            && !line.starts_with('\t') && !paragraph.starts_with(['>', '<'])
+            && !["- ", "* ", "+ "].iter().any(|marker| paragraph.starts_with(marker))
+            && !paragraph.chars().all(|ch| ch == '-' || ch == '=');
+        let title = parse_atx_heading(line).map(|(_, t)| t)
+            .or_else(|| (setext && can_be_title).then_some(paragraph));
+        if let Some(title) = title {
             let clean = strip_inline_md(title);
             let base = slugify(&clean);
             if !base.is_empty() {
@@ -188,7 +200,7 @@ fn skip_front_matter(lines: &[&str]) -> usize {
     0
 }
 
-fn opening_fence(line: &str) -> Option<(char, usize, String)> {
+pub(crate) fn opening_fence(line: &str) -> Option<(char, usize, String)> {
     let trimmed = line.trim_start_matches(' ');
     let indent = line.len() - trimmed.len();
     if indent > 3 {
@@ -211,7 +223,7 @@ fn opening_fence(line: &str) -> Option<(char, usize, String)> {
     Some((ch, count, lang))
 }
 
-fn is_closing_fence(line: &str, ch: char, min_len: usize) -> bool {
+pub(crate) fn is_closing_fence(line: &str, ch: char, min_len: usize) -> bool {
     let trimmed = line.trim_start_matches(' ');
     let indent = line.len() - trimmed.len();
     if indent > 3 {
@@ -371,7 +383,7 @@ fn mask_inline_code(line: &str) -> String {
 }
 
 /// 从单行提取 Markdown 链接与图片：(is_image, target)
-fn scan_md_links_and_images(line: &str) -> Vec<(bool, String)> {
+fn scan_md_links_and_images(line: &str, ln: u32, references: &mut Vec<(bool, String, u32)>) -> Vec<(bool, String)> {
     let clean = mask_inline_code(line);
     let chars: Vec<char> = clean.chars().collect();
     let mut out = Vec::new();
@@ -434,6 +446,19 @@ fn scan_md_links_and_images(line: &str) -> Vec<(bool, String)> {
                         i = rp + 1;
                         continue;
                     }
+                } else {
+                    let label: String = chars[lb + 1..rb].iter().collect();
+                    let mut id = label.clone();
+                    let mut end = rb;
+                    if chars.get(rb + 1) == Some(&'[') {
+                        if let Some(n) = chars[rb + 2..].iter().position(|&c| c == ']') {
+                            end = rb + 2 + n;
+                            if n > 0 { id = chars[rb + 2..end].iter().collect(); }
+                        }
+                    }
+                    if !id.starts_with('^') && !id.is_empty() { references.push((is_img, ref_key(&id), ln)); }
+                    i = end + 1;
+                    continue;
                 }
             }
         }
@@ -757,6 +782,51 @@ fn validate_mermaid_static(code: &str, base_line: u32) -> Vec<Issue> {
     issues
 }
 
+// 屏蔽 HTML 注释并保留换行和同行其余内容。代码围栏和行内代码由各自扫描器处理。
+fn visible_markdown(text: &str) -> String {
+    let lf = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(lf.len());
+    let mut comment = false;
+    let mut fence = None;
+    for line in lf.split_inclusive('\n') {
+        if let Some((ch, n)) = fence {
+            if is_closing_fence(line, ch, n) { fence = None; }
+            out.push_str(line);
+            continue;
+        }
+        if !comment {
+            if let Some((ch, n, _)) = opening_fence(line) {
+                fence = Some((ch, n));
+                out.push_str(line);
+                continue;
+            }
+        }
+        let code_mask = mask_inline_code(line);
+        let mut pos = 0;
+        while pos < line.len() {
+            if comment {
+                let end = line[pos..].find("-->").map(|n| pos + n + 3);
+                let stop = end.unwrap_or(line.len());
+                for ch in line[pos..stop].chars() { out.push(if ch == '\n' { '\n' } else { ' ' }); }
+                pos = stop;
+                comment = end.is_none();
+            } else if let Some(open) = code_mask[pos..].find("<!--") {
+                out.push_str(&line[pos..pos + open]);
+                pos += open;
+                comment = true;
+            } else {
+                out.push_str(&line[pos..]);
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn ref_key(id: &str) -> String {
+    id.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
 /// 静态校验整篇文档；`renderer_issues` 为 `Some` 时表示已由 WebView 渲染器执行真 Mermaid/KaTeX 校验
 pub fn validate_document(doc: &Path, text: &str, renderer_issues: Option<Vec<RendererIssue>>) -> ValidateResult {
     let mut issues: Vec<Issue> = Vec::new();
@@ -801,7 +871,7 @@ pub fn validate_document(doc: &Path, text: &str, renderer_issues: Option<Vec<Ren
     }
 
     // 屏蔽 Postil 原文批注 HTML 注释，避免批注里的引用被误判为文档正文链接/脚注
-    let masked = crate::inline::mask_postil_comments(text);
+    let masked = visible_markdown(text);
     let base_dir = doc.parent().unwrap_or(Path::new("."));
     let self_anchors = collect_anchors(&masked);
     let mut ext_anchor_cache: HashMap<PathBuf, HashSet<String>> = HashMap::new();
@@ -813,7 +883,8 @@ pub fn validate_document(doc: &Path, text: &str, renderer_issues: Option<Vec<Ren
     let mut prev_heading: u8 = 0;
     let mut footnote_defs: HashSet<String> = HashSet::new();
     let mut footnote_refs: Vec<(String, u32)> = Vec::new();
-    let mut in_html_comment = false;
+    let mut definitions = HashMap::new();
+    let mut references = Vec::new();
 
     for (idx, raw) in lines.iter().enumerate().skip(start_i) {
         let line = raw.trim_end_matches('\r');
@@ -837,30 +908,23 @@ pub fn validate_document(doc: &Path, text: &str, renderer_issues: Option<Vec<Ren
             continue;
         }
 
-        // 跳过普通多行 HTML 注释
         let trimmed = line.trim();
-        if in_html_comment {
-            if trimmed.contains("-->") {
-                in_html_comment = false;
-            }
-            continue;
-        }
-        if trimmed.starts_with("<!--") && !trimmed.contains("-->") {
-            in_html_comment = true;
-            continue;
-        }
-
-        // 块级公式 $$ 边界
-        if trimmed == "$$" {
-            if math_open.is_some() {
-                math_open = None;
-            } else {
-                math_open = Some(ln);
-            }
-            continue;
-        }
         if math_open.is_some() {
+            if trimmed.ends_with("$$") && !trimmed.ends_with("\\$$") { math_open = None; }
             continue;
+        }
+        if let Some(body) = trimmed.strip_prefix("$$") {
+            if !body.ends_with("$$") || body.ends_with("\\$$") { math_open = Some(ln); }
+            continue;
+        }
+        if let Some((id, raw)) = trimmed.strip_prefix('[').and_then(|s| s.split_once("]:")) {
+            if !id.starts_with('^') && !id.is_empty() && !id.contains(']') {
+                let target = extract_md_target(raw);
+                if !target.is_empty() {
+                    definitions.entry(ref_key(id)).or_insert(target);
+                    continue;
+                }
+            }
         }
 
         // 1. 标题层级跳跃
@@ -894,7 +958,7 @@ pub fn validate_document(doc: &Path, text: &str, renderer_issues: Option<Vec<Ren
         }
 
         // 4. 相对链接与本地图片
-        for (is_img, target) in scan_md_links_and_images(line) {
+        for (is_img, target) in scan_md_links_and_images(line, ln, &mut references) {
             check_ref(
                 is_img,
                 &target,
@@ -939,6 +1003,11 @@ pub fn validate_document(doc: &Path, text: &str, renderer_issues: Option<Vec<Ren
         });
     }
 
+    for (is_img, id, ln) in references {
+        if let Some(target) = definitions.get(&id) {
+            check_ref(is_img, target, ln, base_dir, &self_anchors, &mut ext_anchor_cache, &mut issues);
+        }
+    }
     for (id, ln) in footnote_refs {
         if !footnote_defs.contains(&id) {
             issues.push(Issue {
@@ -1027,7 +1096,7 @@ fn check_ref(
             if k == "markdown" && local.is_file() {
                 let anchors = ext_anchor_cache.entry(local.clone()).or_insert_with(|| {
                     crate::docs::read_doc(&local.to_string_lossy(), None)
-                        .map(|d| collect_anchors(&d.text))
+                        .map(|d| collect_anchors(&visible_markdown(&d.text)))
                         .unwrap_or_default()
                 });
                 let decoded = percent_decode(frag);
