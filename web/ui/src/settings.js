@@ -6,7 +6,7 @@ export const settings = {
   general: { language: 'system' },
   editor: { wordWrap: true, autoSave: 'off', autoSaveDelay: 1000 },
   comments: { storage: 'sidecar', author: '', promptTemplate: '' },
-  follow: { autoReload: true },
+  follow: { autoReload: true, newFile: 'notify', jumpToFirst: false, snapshotCount: 50, snapshotDays: 30 },
   // 外观（F12，appearance.js）
   appearance: { theme: 'postil', scheme: 'system', contentWidth: 860, freezeFirstColumn: false },
   // AI 与 MCP（F5-03、F5-04）

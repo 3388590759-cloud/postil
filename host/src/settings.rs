@@ -27,7 +27,11 @@ pub fn defaults() -> Value {
         },
         "follow": {
             // 文件被外部修改时静默自动重载（F6-02）
-            "autoReload": true
+            "autoReload": true,
+            "newFile": "notify",
+            "jumpToFirst": false,
+            "snapshotCount": 50,
+            "snapshotDays": 30
         },
         "appearance": {
             // 主题（F12-01、F12-05）：postil 默认主题 · report 正式报告；更新版本加的主题名原样保留，页面不认识时按默认主题显示
@@ -146,6 +150,17 @@ pub fn sanitize(v: &mut Value) {
     let fl = out["follow"].as_object_mut().expect("follow 是对象");
     if !fl.get("autoReload").is_some_and(Value::is_boolean) {
         fl.insert("autoReload".into(), def["follow"]["autoReload"].clone());
+    }
+    if !matches!(fl["newFile"].as_str(), Some("notify" | "background" | "recent")) {
+        fl.insert("newFile".into(), def["follow"]["newFile"].clone());
+    }
+    if !fl["jumpToFirst"].is_boolean() {
+        fl.insert("jumpToFirst".into(), false.into());
+    }
+    for (key, max) in [("snapshotCount", 1000), ("snapshotDays", 3650)] {
+        if !fl[key].as_u64().is_some_and(|v| (1..=max).contains(&v)) {
+            fl.insert(key.into(), def["follow"][key].clone());
+        }
     }
     if !out["appearance"].is_object() {
         out["appearance"] = def["appearance"].clone();

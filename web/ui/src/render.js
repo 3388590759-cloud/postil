@@ -202,6 +202,36 @@ function cellLong(src) {
   return src.length > CELL_SHORT / 2 && cellUnits(src) > CELL_SHORT;
 }
 
+// 外部写入只改动普通表格单元格时，按现有行映射更新文本，保留其余行和阅读位置。
+// 带 Markdown 语法、HTML、增删行、列数变化或已有 DOM 与原文不符，交还完整渲染器。
+export function updatePlainTableRows(content, before, after) {
+  if (!before || !before.includes('|') || before.includes('<')) return false;
+  const old = before.split(/\r\n?|\n/), next = after.split(/\r\n?|\n/);
+  if (old.length !== next.length) return false;
+  const edits = [];
+  const literalRow = /^\|[\p{L}\p{N} |]*\|$/u;
+  for (let i = 0; i < old.length; i++) {
+    if (old[i] === next[i]) continue;
+    if (!literalRow.test(old[i]) || !literalRow.test(next[i]) || edits.length > 128) return false;
+    const row = content.querySelector(`table.cells > tbody > tr[data-line="${i}"]`);
+    if (!row) return false;
+    const a = old[i].slice(1,-1).split('|'), b = next[i].slice(1,-1).split('|');
+    if (a.length !== b.length || a.length !== row.cells.length) return false;
+    for (let col = 0; col < a.length; col++) {
+      if (a[col] === b[col]) continue;
+      const cell = row.cells[col];
+      if (cell.childElementCount || cell.textContent !== a[col].trim()) return false;
+      edits.push([cell, b[col].trim()]);
+    }
+  }
+  if (!edits.length) return false;
+  for (const [cell, text] of edits) {
+    cell.textContent = text;
+    cell.classList.toggle('wr', cellLong(text));
+  }
+  return true;
+}
+
 function tableCells(state) {
   const toks = state.tokens;
   for (let i = 0; i + 1 < toks.length; i++) {

@@ -4,7 +4,7 @@
 // 批注（F4）：每个视图一个 Comments（comments.js），批注栏放在阅读视图里
 import { invoke, log } from './ipc.js';
 import { el, esc, basename, dirname, debounce, toast, visibleText, linkTip } from './util.js';
-import { markdownHeadings, renderDocument, toLocalPath, splitHash, slugify } from './render.js';
+import { markdownHeadings, renderDocument, updatePlainTableRows, toLocalPath, splitHash, slugify } from './render.js';
 import { renderMermaidBlocks, diagramActions } from './mermaid.js';
 import { diagramAction } from './health.js';
 import { LineMap, flash } from './linemap.js';
@@ -16,6 +16,7 @@ import { settings } from './settings.js';
 import { Comments } from './comments.js';
 import { choose } from './dialog.js';
 import { captureAnchor, restoreAnchor, captureSourceAnchor, restoreSourceAnchor } from './follow.js';
+import { ChangeMarks } from './changes.js';
 import { appearance } from './appearance.js';
 
 const { morphdom } = window.PostilV;
@@ -119,6 +120,7 @@ export class DocView {
     this.banner = el('div', 'doc-banner', { role: 'alert' });
     this.banner.hidden = true;
     this.el.append(this.src, this.read, this.banner);
+    this.marks = new ChangeMarks(this);
     this.map = new LineMap(this.read, this.content);
     this.data = null;
     this.error = null;
@@ -285,6 +287,7 @@ export class DocView {
       this.tab.mcpCommentId = null;
       Promise.resolve(cmtsP).then(() => { if (!this.disposed) this.jumpToComment(cid); });
     }
+    if (this.data) this.marks.apply(first ? this.data.changes : null, true);
     if (first) this.checkingBackup = this.checkBackup();
   }
 
@@ -359,6 +362,7 @@ export class DocView {
     const autoOn = !settings.follow || settings.follow.autoReload !== false;
     const canReload = force || (!this.dirty && autoOn);
     // 丢弃本地修改时不带指纹：磁盘没变也要读回全文，才能把编辑器恢复成磁盘内容
+    const displayedText = this.baseText;
     const expectHash = discard || !this.data ? null : (this.dirty ? this.baseHash : this.data.hash);
     let updated = false;
     try {
@@ -367,7 +371,11 @@ export class DocView {
         expectHash,
         encoding: this.tab.encoding || null,
         includeDoc: canReload,
+        displayedHash: this.data?.hash,
       });
+      if (res.doc && displayedText != null && (!res.doc.changes || res.doc.changes.needsBase)) {
+        res.doc.changes = { edits: await invoke('follow_diff', { before: displayedText, after: res.doc.text }) };
+      }
       if (this.disposed || this.tab.path !== path || mySeq !== this.reloadSeq) return false;
       // 读取期间用户开始保存：放弃本轮结果，保存完成后再核对
       if (this.saving) {
@@ -450,6 +458,7 @@ export class DocView {
   /** 应用外部新版本：无未保存修改时静默增量更新，按锚点块保持阅读位置（F6-02） */
   applyExternalDoc(doc, { detectRemoved = true } = {}) {
     const hadData = !!this.data && !this.error;
+    const previous = hadData && !this.dirty && !this.editor && !this.stale ? this.baseText : null;
     const vis = this.visible();
     // 传入新全文：视口顶部块在改动范围之外时按行号换算找回，不必遍历全部正文块
     const anchor = vis && hadData && this.tab.mode !== 'source' && !this.gated ? captureAnchor(this, doc.text) : null;
@@ -493,7 +502,7 @@ export class DocView {
       this.computeStats();
       this.hooks.rendered && this.hooks.rendered(this);
     } else {
-      this.update({ anchor });
+      this.update({ anchor, previous });
     }
 
     // 原文模式（或外部新写入了 @postil 注释）：重新加载原文批注并检测 AI 删除的注释
@@ -506,6 +515,7 @@ export class DocView {
       this.hidePos = null;
       this.pendingAnchorRestore = true;
     }
+    this.marks.apply(doc.changes);
     this.reloadCount++;
     this.reloadedAt = Date.now();
     this.el.dataset.loaded = '1';
@@ -532,6 +542,7 @@ export class DocView {
       this.updateDirty();
       this.hooks.cursor && this.hooks.cursor(this);
     }
+    this.marks.clear();
     this.data = doc;
     this.error = null;
     this.baseHash = doc.hash;
@@ -654,7 +665,7 @@ export class DocView {
   }
 
   /** 增量渲染：新内容和页面逐节点比对（morphdom），只改变化的部分；anchor 存在时按锚点块保持阅读位置（F6-02） */
-  update({ anchor = null } = {}) {
+  update({ anchor = null, previous = null } = {}) {
     this.cancelRefresh();
     if (!this.data || this.error) { this.render(); return; }
     // 大文档没有渲染：只更新字数统计，不要因为编辑重新定位
@@ -662,12 +673,14 @@ export class DocView {
     if (!this.content.firstChild) { this.render(); return; }
     const d = this.data;
     const t0 = performance.now();
-    const box = document.createElement('article');
-    box.append(renderDocument(this.text(), { kind: d.kind, lang: d.lang, baseDir: dirname(d.path), fragment: true }));
     // 光标所在块的高亮类、批注的标记不参与比对，渲染完再加回来
     this.sync.clearCursor();
     this.cmts.beforeMorph();
-    morphdom(this.content, box, { childrenOnly: true, getNodeKey: nodeKey, onBeforeElUpdated: keepNode });
+    if (d.kind !== 'markdown' || !updatePlainTableRows(this.content, previous, this.text())) {
+      const box = document.createElement('article');
+      box.append(renderDocument(this.text(), { kind: d.kind, lang: d.lang, baseDir: dirname(d.path), fragment: true }));
+      morphdom(this.content, box, { childrenOnly: true, getNodeKey: nodeKey, onBeforeElUpdated: keepNode });
+    }
     this.stale = false;
     this.renderMs = performance.now() - t0;
     this.afterContent();
@@ -693,6 +706,7 @@ export class DocView {
     this.computeStats();
     this.renderSeq++;
     this.cmts.rendered();
+    if (this.marks.items.length && !this.reloading) this.marks.paint();
     if (this.dirty && this.data && (this.cmts.storage === 'inline' || /@postil/i.test(this.text()))) {
       this.cmts.syncLiveDraft();
     }
@@ -883,6 +897,7 @@ export class DocView {
     const d = this.stagedReopens != null || !!(this.editor && (this.editor.isDirty() || (this.editor.rawBase != null && this.outputText(true) !== this.baseText))) || !!this.eolOverride || (!!this.data && this.data.hash == null);
     if (d === this.dirty) return;
     this.dirty = d;
+    this.marks.paint();
     if (!d) this.dropBackup();
     this.hooks.dirty && this.hooks.dirty(this);
     // 撤销全部修改回到干净状态后，如果之前记录过外部修改，立刻重新核对：
@@ -949,6 +964,7 @@ export class DocView {
     d.lossy = false;
     if (this.eolOverride) d.eol = this.eolOverride;
     this.eolOverride = null;
+    this.marks.clear();
     this.baseHash = res.hash;
     this.baseText = text;
     this.autoPaused = false;
@@ -1348,6 +1364,8 @@ export class DocView {
 
   /** 切换标签时：隐藏前记住位置和锚点块，显示后原样恢复（后台被外部修改过则按锚点恢复） */
   beforeHide() {
+    if (this.data && !this.dirty) this.marks.remember();
+    this.marks.detach(true);
     // 切走标签：还没弹出的大图不再弹出，已经打开的一起关闭
     clearTimeout(this.lbTimer);
     closeLightboxOf(this);
@@ -1389,10 +1407,13 @@ export class DocView {
     this.sync.cursorMoved();
     // 后台时窗口宽度可能变了：重新判断批注栏，重画高亮（一个窗口共用一套）
     this.cmts.shownAgain();
+    this.marks.paint();
+    this.marks.jumpIfVisible();
+    if (this.data && !this.dirty && !document.hidden) this.marks.remember();
   }
 
   // ---------- 模式与缩放 ----------
-  applyMode() { this.el.dataset.mode = this.tab.mode; }
+  applyMode() { this.el.dataset.mode = this.tab.mode; this.marks.paint(); }
 
   setMode(mode) {
     if (mode === this.tab.mode) return;
@@ -1657,6 +1678,7 @@ export class DocView {
   }
 
   dispose() {
+    this.marks.dispose();
     this.disposed = true;
     this.reloadSeq++;
     this.reloadQueued = null;

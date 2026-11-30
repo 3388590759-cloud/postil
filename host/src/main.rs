@@ -9,6 +9,8 @@ mod cli;
 mod commands;
 mod comments;
 mod docs;
+mod discovery;
+mod snapshots;
 mod export;
 mod headless;
 mod inline;
@@ -197,6 +199,8 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::read_doc,
             commands::check_doc,
             commands::watch_status,
+            commands::follow_read,
+            commands::follow_diff,
             commands::list_dir,
             commands::tree_list,
             commands::tree_watch,
@@ -292,6 +296,42 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             let h3 = handle.clone();
             app.manage(tree::TreeWatch::start(move |dirs, limits| {
                 wm::broadcast(&h3, wm::EV_TREE, serde_json::json!({ "dirs": dirs, "limits": limits }), None);
+            }));
+            let history_core = std::sync::Arc::downgrade(&wm::core(&handle));
+            std::thread::spawn(move || loop {
+                {
+                    let Some(c) = history_core.upgrade() else { break };
+                    let limits = snapshots::limits(&c.settings.lock().unwrap_or_else(|e| e.into_inner()));
+                    snapshots::prune_all(&c.paths.data_dir, limits);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(24 * 3600));
+            });
+            let notify_app = handle.clone();
+            let observer = wm::core(&handle);
+            app.manage(discovery::Discovery::new(observer.paths.data_dir.clone(), move |scope, files| {
+                let labels = notify_app.state::<discovery::Discovery>().labels(scope);
+                let c = wm::core(&notify_app);
+                let mut st = c.lock();
+                let files: Vec<_> = files.into_iter().filter(|p| st.find_open(p).is_none()).collect();
+                if files.is_empty() || labels.is_empty() { return; }
+                for path in &files {
+                    let k = util::path_key(path);
+                    let f = st.files.entry(k).or_insert_with(|| model::FileState {
+                        path: path.clone(), mode: "read".into(), zoom: 1.0, line: 0.0, encoding: None, at: 0,
+                    });
+                    f.at = util::now_ms();
+                }
+                // 重叠的窗口范围只通知最近使用的那个窗口。
+                let target = st.focus.iter().find(|l| labels.contains(l)).unwrap_or(&labels[0]).clone();
+                drop(st);
+                c.touch();
+                wm::emit_to(&notify_app, &target, "postil://new-files", files);
+            }, move |path| {
+                let _guard = snapshots::lock(path);
+                let encoding = observer.lock().file_state(path).and_then(|f| f.encoding.clone());
+                if let Ok(doc) = docs::read_doc(path, encoding.as_deref()) {
+                    commands::record_follow(&observer, &doc, None, false, false);
+                }
             }));
             ipc::serve(handle.clone(), key.clone());
             if let Err(e) = wm::startup(&handle, req.clone()) {

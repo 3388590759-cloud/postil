@@ -100,15 +100,27 @@ pub fn dominant_eol(s: &str) -> &'static str {
 
 /// 相对 base 的一段连续改动：base[base_start..base_end] 被替换成 side[side_start..side_end]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Edit {
-    base_start: usize,
-    base_end: usize,
-    side_start: usize,
-    side_end: usize,
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Edit {
+    pub base_start: usize,
+    pub base_end: usize,
+    pub side_start: usize,
+    pub side_end: usize,
+}
+
+/// 供快照复用的整行切片，保留混合行尾，拼接可还原原文。
+pub(crate) fn exact_lines(s: &str) -> Vec<&str> {
+    let mut pos = 0;
+    split_lines(s).into_iter().map(|line| {
+        let start = pos;
+        pos += line.text.len() + line.eol.len();
+        &s[start..pos]
+    }).collect()
 }
 
 /// Myers O(ND) 行级差异（按行正文比对，忽略纯换行符差异）：返回按 base 顺序排列的改动区间
-fn diff_lines(a: &[&str], b: &[&str]) -> Vec<Edit> {
+pub(crate) fn diff_lines(a: &[&str], b: &[&str]) -> Vec<Edit> {
     let n = a.len();
     let m = b.len();
     let mut pre = 0;

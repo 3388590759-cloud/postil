@@ -35,7 +35,10 @@ export class TabManager {
     viewsEl.append(this.start.el);
     this.hooks = {
       changed: (view, structural) => this.changed(structural),
-      status: (view) => { if (view.tab.id === this.activeId) this.onActive(this.active()); },
+      status: (view) => {
+        view.tab.el.classList.toggle('follow-pending', ['pending', 'modified'].includes(view.externalState));
+        if (view.tab.id === this.activeId) this.onActive(this.active());
+      },
       openDoc: (path, anchor) => this.openDoc(path, anchor),
       rendered: (view) => { if (view.tab.id === this.activeId) this.onRendered(view); },
       dirty: (view) => this.onDirty(view),

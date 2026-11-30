@@ -24,6 +24,7 @@ tokio = { version = "1", features = ["net", "io-util", "time", "rt", "sync"] }
 encoding_rs = "0.8"
 chardetng = "0.1"
 # 监视批注文件（F4.3），之后 F6 的文件跟随也用它
+ignore = "0.4"
 notify = { version = "8.2", default-features = false }
 # 导出（F8）：CDP 返回的 PDF / 截图 Base64 解码，长图分片拼接与剪贴板 DIB 转换（均已在依赖树内）
 base64 = "0.23"

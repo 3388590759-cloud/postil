@@ -281,6 +281,7 @@ async function prepareForExport(v, hooks = {}) {
   }
 
   // 锁定到发起导出时的文档视图：准备期间切到别的标签也不混入另一份文档
+  v.marks.detach(true);
   v.el.classList.add('export-target');
   docEl.classList.add('export-prepare');
   docEl.dataset.scheme = 'light';
@@ -304,6 +305,7 @@ async function prepareForExport(v, hooks = {}) {
         v.hidePos.read = origReadTop;
       }
       v.map.invalidate();
+      v.marks.paint();
       v.cmts.rail.update();
     }
     const cur = hooks.activeView && hooks.activeView();

@@ -137,12 +137,32 @@ pub async fn read_doc<R: Runtime>(app: AppHandle<R>, path: String, encoding: Opt
     }
     let paths = core(&app).paths.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let data = crate::docs::read_doc(&path, encoding.as_deref())?;
+        let _guard = crate::snapshots::lock(&path);
+        let mut data = crate::docs::read_doc(&path, encoding.as_deref())?;
+        data.changes = record_follow(&core(&app), &data, None, true, false);
         crate::inline::remember_encoding(&paths, Path::new(&path), encoding.as_deref())?;
         Ok(data)
     })
         .await
         .map_err(|e| e.to_string())?
+}
+
+pub(crate) fn record_follow(c: &crate::store::Core, doc: &crate::docs::DocData, previous: Option<&str>, opening: bool, own: bool) -> Option<crate::snapshots::Changes> {
+    let limits = crate::snapshots::limits(&c.settings.lock().unwrap_or_else(|e| e.into_inner()));
+    crate::snapshots::observe(&c.paths.data_dir, &doc.path, &doc.hash, &doc.text, previous, opening, own, limits)
+        .map_err(|e| crate::log_err!("记录快照失败（{}）：{e}", doc.path)).ok()
+}
+
+// 另一个窗口读过更新版本且当前标签的基准已超过保留上限时，仍按该标签实际显示的版本比较。
+#[tauri::command]
+pub(crate) async fn follow_diff(before: String, after: String) -> Result<Vec<crate::merge::Edit>, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::snapshots::edits(&before, &after)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn follow_read<R: Runtime>(app: AppHandle<R>, path: String, hash: String) -> Result<(), String> {
+    let dir = core(&app).paths.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::snapshots::mark_read(&dir, &path, &hash)).await.map_err(|e| e.to_string())?
 }
 
 /// F6 外部变化检查：按路径重新读取并重试占用；指纹未变时直接返回 unchanged，不传全文
@@ -153,12 +173,21 @@ pub async fn check_doc<R: Runtime>(
     expect_hash: Option<String>,
     encoding: Option<String>,
     include_doc: Option<bool>,
+    displayed_hash: Option<String>,
 ) -> Result<crate::docs::CheckRes, String> {
     if let Some(dir) = Path::new(&path).parent() {
         let _ = app.asset_protocol_scope().allow_directory(dir, true);
     }
     let inc = include_doc.unwrap_or(true);
-    tauri::async_runtime::spawn_blocking(move || crate::docs::check_doc(&path, expect_hash.as_deref(), encoding.as_deref(), inc))
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = crate::snapshots::lock(&path);
+        let mut res = crate::docs::check_doc(&path, expect_hash.as_deref(), encoding.as_deref(), true)?;
+        if let Some(doc) = &mut res.doc {
+            doc.changes = record_follow(&core(&app), doc, if inc { displayed_hash.as_deref().or(expect_hash.as_deref()) } else { None }, false, false);
+        }
+        if !inc { res.doc = None; }
+        Ok(res)
+    })
         .await
         .map_err(|e| e.to_string())?
 }
@@ -211,6 +240,7 @@ pub async fn set_workspace<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<
         w.workspace = ws.clone();
     }
     c.touch();
+    wm::sync_watch(&app);
     Ok(ws)
 }
 
@@ -308,9 +338,16 @@ pub async fn save_doc<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, r
     let writer = app.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
         let c = core(&writer);
+        let _follow_guard = crate::snapshots::lock(&req.path);
         let config = crate::util::path_key(&req.path) == crate::util::path_key(&path_string(&c.paths.settings_file()));
         let _guard = config.then(|| c.settings_io.lock().unwrap_or_else(|e| e.into_inner()));
         let mut res = if config { crate::docs::save_doc(&req)? } else { crate::inline::save_with_history(&c.paths, &req)? };
+        if res.status == "saved" {
+            let limits = crate::snapshots::limits(&c.settings.lock().unwrap_or_else(|e| e.into_inner()));
+            if let Err(e) = crate::snapshots::observe(&c.paths.data_dir, &req.path, &res.hash, &req.text, None, false, true, limits) {
+                crate::log_err!("更新保存后的跟随基准失败：{e}");
+            }
+        }
         if res.status == "saved" && !config {
             let doc = Path::new(&req.path);
             if crate::inline::get_file_pref(&c.paths, doc).is_some_and(|p| p.encoding.is_some()) {
@@ -775,11 +812,14 @@ pub async fn comments_apply<R: Runtime>(
     let global_mode = crate::settings::comment_storage(&c.settings.lock().unwrap_or_else(|e| e.into_inner()));
     let p = path.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = crate::snapshots::lock(&p);
         let doc = Path::new(&p);
         if confirm_inline == Some(true) {
             crate::inline::set_file_pref(&paths, doc, None, Some(true))?;
         }
-        crate::comments::apply_with(&paths, doc, global_mode, &ops, expect_hash.as_deref(), encoding.as_deref())
+        let res = crate::comments::apply_with(&paths, doc, global_mode, &ops, expect_hash.as_deref(), encoding.as_deref())?;
+        if let Some(d) = &res.doc { record_follow(&c, d, None, false, true); }
+        Ok::<_,String>(res)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -804,10 +844,15 @@ pub async fn comments_switch_storage<R: Runtime>(
     locs: Option<HashMap<String, crate::review::Loc>>,
     encoding: Option<String>,
 ) -> Result<crate::inline::SwitchResult, String> {
-    let paths = core(&app).paths.clone();
+    let c = core(&app);
     let p = path.clone();
     let locs = locs.unwrap_or_default();
-    let res = tauri::async_runtime::spawn_blocking(move || crate::inline::switch_storage(&paths, Path::new(&p), mode, &locs, encoding.as_deref()))
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = crate::snapshots::lock(&p);
+        let res = crate::inline::switch_storage(&c.paths, Path::new(&p), mode, &locs, encoding.as_deref())?;
+        if let Some(d) = &res.doc { record_follow(&c, d, None, false, true); }
+        Ok::<_,String>(res)
+    })
         .await
         .map_err(|e| e.to_string())??;
     app.state::<Arc<Watch>>().resync();
@@ -868,7 +913,12 @@ pub async fn comments_history_restore<R: Runtime>(
     let paths = c.paths.clone();
     let global_mode = crate::settings::comment_storage(&c.settings.lock().unwrap_or_else(|e| e.into_inner()));
     let p = path.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || crate::inline::restore_history_entry(&paths, Path::new(&p), &id, global_mode, encoding.as_deref()))
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = crate::snapshots::lock(&p);
+        let res = crate::inline::restore_history_entry(&paths, Path::new(&p), &id, global_mode, encoding.as_deref())?;
+        if let Some(d) = &res.doc { record_follow(&c, d, None, false, true); }
+        Ok::<_,String>(res)
+    })
         .await
         .map_err(|e| e.to_string())??;
     if let Some(d) = &res.doc {

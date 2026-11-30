@@ -212,7 +212,7 @@ pub(crate) fn dir_matches_prefix(dir: &Path, prefix_key: &str) -> bool {
         return true;
     }
     let sep = if cfg!(windows) { '\\' } else { '/' };
-    k.strip_prefix(prefix_key).is_some_and(|rest| rest.starts_with(sep))
+    k.strip_prefix(prefix_key).is_some_and(|rest| prefix_key.ends_with(sep) || rest.starts_with(sep))
 }
 
 fn mtime_nanos(meta: &fs::Metadata) -> u128 {

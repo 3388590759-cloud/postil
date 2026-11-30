@@ -27,6 +27,8 @@ pub struct DocData {
     /// kind = code 时的高亮语言
     pub lang: String,
     pub readonly: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<crate::snapshots::Changes>,
     /// 文件内容的指纹（字节数 + FNV-1a）：保存前据此判断磁盘上的文件有没有被外部修改
     pub hash: String,
 }
@@ -118,6 +120,7 @@ fn build_doc(path: &str, bytes: &[u8], mtime: u64, forced: Option<&str>) -> DocD
         lossy: d.lossy,
         size: bytes.len() as u64,
         mtime,
+        changes: None,
         kind: kind.into(),
         lang: lang.into(),
         readonly,

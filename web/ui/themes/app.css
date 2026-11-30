@@ -228,6 +228,33 @@ body.side-resizing, body.side-resizing * { cursor: col-resize !important; user-s
 .tab.dirty .tab-close:hover svg, .tab.dirty:hover .tab-close svg { display: block; }
 .tab.dirty:hover .tab-close::before { display: none; }
 
+/* AI 跟随标记位于阅读视图，导出时不带入。 */
+@media screen {
+  html:not(.export-prepare) .pane-read [data-follow-kind] {
+    --follow-edge: transparent;
+    --follow-cut: transparent;
+    box-shadow: inset 1.5px 0 var(--follow-cut), inset 3px 0 var(--follow-edge);
+    transition: box-shadow .45s ease;
+  }
+  .pane-read [data-follow-kind~="add"] { --follow-edge: #24935a !important; }
+  .pane-read [data-follow-kind~="modify"] { --follow-edge: #3683cf !important; }
+  .pane-read [data-follow-kind~="delete"] { --follow-cut: #cb4646 !important; }
+  html:not(.export-prepare) .pane-read [data-follow-seen] { box-shadow: inset 1.5px 0 transparent, inset 3px 0 transparent; }
+}
+.tab:is(.follow-unread, .follow-pending) .tab-title::before {
+  content: ""; display: inline-block; vertical-align: middle; width: 6px; height: 6px;
+  margin-right: 5px; border-radius: 50%; background: var(--accent);
+}
+#follow-notice {
+  position: fixed; z-index: 80; bottom: 35px; right: 16px; max-width: min(85vw, 460px);
+  display: flex; align-items: center; gap: 10px; padding: 8px 10px 8px 14px;
+  background: var(--ui-solid); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow);
+}
+#follow-notice span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#follow-notice[hidden], .follow-summary[hidden], .doc-banner:not([hidden]) ~ .follow-summary { display: none; }
+#statusbar.empty #sb-notices:not(:empty) { display: block; }
+.doc .follow-summary { border-color: var(--accent); }
+
 /* ---------- 文档顶部的提示条（恢复未保存的修改） ---------- */
 .doc-banner {
   position: absolute; top: 10px; left: 16px; right: 16px; margin: 0 auto; width: fit-content; z-index: 40;

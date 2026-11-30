@@ -30,6 +30,9 @@ import { agentNamesSig } from './cards.js';
 import { handleMcpRequest, buildReaderContext } from './mcp_bridge.js';
 import { showHealth } from './health.js';
 
+const foundFiles = new Map();
+let noticePath = null;
+let noticeTimer = 0;
 const MODE_NAMES = { read: '阅读', source: '源码', split: '分屏' };
 let init = null;
 let readyResolve;
@@ -40,6 +43,10 @@ const mgr = new TabManager({
   tabsEl: $('#tabs'),
   viewsEl: $('#views'),
   onActive: (t) => {
+    if (t?.path && foundFiles.delete(pathKey(t.path))) {
+      if (pathKey(noticePath) === pathKey(t.path)) $('#follow-notice').hidden = true;
+      noticeCount();
+    }
     updateChrome(t);
     sidebar.setView(t && t.view);
     find.retarget();
@@ -260,6 +267,7 @@ function docsChanged({ paths, welcomeReset }) {
   for (const t of mgr.tabs) {
     if (!t.view || !t.path || !keys.has(pathKey(t.path))) continue;
     if (welcomeReset && t.view.isWelcome()) t.view.cmts.clearHistory();
+    if (!t.view.data && !t.view.visible()) t.el.classList.add('follow-unread');
     t.view.checkExternal({ reason: 'watch' });
   }
 }
@@ -334,6 +342,57 @@ async function manualReload(v) {
   return changed;
 }
 
+
+function noticeCount() {
+  $('#sb-notices').textContent = foundFiles.size ? '新文件 · ' + foundFiles.size : '';
+}
+
+function openNotice(path) {
+  foundFiles.delete(pathKey(path));
+  if (noticePath === path) $('#follow-notice').hidden = true;
+  noticeCount();
+  mgr.openFile(path);
+}
+
+function newFiles(paths) {
+  if (!mgr.active()?.view) mgr.start.refresh();
+  for (const path of paths) {
+    if (mgr.byPath(path) || settings.follow.newFile === 'recent') continue;
+    if (settings.follow.newFile === 'background') {
+      const tab = mgr.add([{ path }], { activate: false });
+      tab.el.classList.add('follow-unread');
+      continue;
+    }
+    const key = pathKey(path);
+    if (foundFiles.has(key)) continue;
+    foundFiles.set(key, path);
+    noticePath = path;
+    const card = $('#follow-notice');
+    card.querySelector('span').textContent = '新增 ' + basename(path) + ' ·';
+    card.title = path;
+    card.hidden = false;
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => { card.hidden = true; }, 8000);
+  }
+  noticeCount();
+}
+
+$('#follow-notice button').onclick = () => openNotice(noticePath);
+$('#sb-notices').onclick = () => showMenu([...foundFiles.values()].reverse().map(path => ({
+  label: basename(path), note: path, action: () => openNotice(path),
+})), $('#sb-notices'));
+
+function followOptions() {
+  return [
+    { label: '刷新后跳到第一处改动', checked: settings.follow.jumpToFirst,
+      action: () => setSettings({ follow: { jumpToFirst: !settings.follow.jumpToFirst } }).catch(report) },
+    { title: '发现新的 Markdown 文件时' },
+    ...[['notify', '提示并提供打开按钮'], ['background', '自动在后台打开'], ['recent', '只出现在最近文件里']].map(([id, label]) => ({
+      label, checked: settings.follow.newFile === id, action: () => setSettings({ follow: { newFile: id } }).catch(report),
+    })),
+  ];
+}
+
 function followMenu() {
   const v = activeView();
   if (!v || !v.data) return;
@@ -350,6 +409,7 @@ function followMenu() {
     { title },
     { label: '自动重载', checked: on, action: () => toggleAutoReload() },
     { label: '立即重新加载', action: () => manualReload(v) },
+    ...followOptions(),
   ];
   if (v.dirty && (v.externalState === 'modified' || v.externalState === 'deleted')) {
     items.push({ sep: true }, { label: v.externalState === 'modified' ? '对比并合并冲突…' : '保存并处理冲突…', action: () => saveView(v) });
@@ -941,6 +1001,9 @@ window.addEventListener('keydown', (e) => {
     if (v) { if (e.key === 'ArrowLeft') v.goBack(); else v.goForward(); }
     return;
   }
+  if (!ctrl && !e.altKey && code === 'KeyN' && v && v.tab.mode !== 'source' && !e.target.closest?.('input, textarea, [contenteditable="true"], .cm-editor') && v.marks.step(e.shiftKey ? -1 : 1)) {
+    stop(); return;
+  }
   // Alt+↓ / Alt+↑：下一条 / 上一条批注（源码编辑器里留给“移动行”）
   if (e.altKey && !ctrl && !e.shiftKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && v && v.data && !sourceContext(v) && !(e.target.closest && e.target.closest('input, textarea'))) {
     stop();
@@ -1146,6 +1209,7 @@ async function boot() {
     }),
     on('postil://settings', refreshSettings),
     on('postil://doc-saved', async (p) => { await ready; docSaved(p); }),
+    on('postil://new-files', async (paths) => { await ready; newFiles(paths); }),
     on('postil://docs-changed', async (p) => { await ready; docsChanged(p); }),
     on('postil://watch-status', async (p) => { await ready; applyWatchModes(p && p.modes); }),
     on('postil://comments', async (p) => { await ready; commentsChanged(p); }),
