@@ -1,7 +1,7 @@
 # one-project 版本单一来源。Postil 按 PRD §6.6 用语义化版本（主.次.修订），
 # 不套用“硬件.协议.固件”：轻检提示“协议段应为 0”属于已知例外（2026-11-21 确认）
 product      = Postil
-version      = 0.7.5
+version      = 0.7.6
 hardware     = 0
 protocol     = 无
 variant      =
