@@ -114,6 +114,10 @@ def native(exe, work):
             wait_for(lambda: marks(page))
             item, = marks(page)
             assert expected in item["text"] and item["tag"] == tag, item
+            if name == "paragraph":
+                assert item["kind"] == "delete", item
+                marker = page.locator('.doc.active [data-follow-kind~="delete"]')
+                wait_for(lambda: "203, 70, 70" in marker.evaluate("n=>getComputedStyle(n).boxShadow"))
             page.keyboard.press("n")
             assert page.evaluate("()=>__postil.mgr.active().view.marks.index") == 0
         print("06、07 通过：段内删除和原生 HTML 的标记与跳转指向实际改动块")

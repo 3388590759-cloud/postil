@@ -148,7 +148,6 @@ export class ChangeMarks {
           const blockEnd = (Number(b?.node.dataset.lineEnd) || (b?.line ?? 0) + offset + 1) - offset;
           let kind = item.kind;
           if (kind === 'add' && b && (b.line < item.line || blockEnd > item.end)) kind = 'modify';
-          if (kind === 'delete' && b && b.line < item.line && item.line < blockEnd) kind = 'modify';
           const part = { ...item, kind, line: Math.max(item.line, b?.line ?? 0), end: Math.min(item.end, blocks[i+1]?.line ?? item.end), node };
           part.end = Math.max(part.line + 1, part.end);
           group[key] = part;
