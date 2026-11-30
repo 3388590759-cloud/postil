@@ -71,6 +71,10 @@ def local(exe, work):
         start = page.locator(".start.active .start-sec").last.locator(".start-item")
         wait_for(lambda: start.first.get_attribute("title") == str(peer_doc))
         assert page.evaluate("()=>__postil.mgr.start.dir") == str(browse)
+        blank = Postil.active(page)["id"]
+        start.filter(has_text=main.name).click()
+        Postil.wait_loaded(page, main.name)
+        assert all(tab["id"] != blank for tab in Postil.snapshot(page)["tabs"])
         print("05 通过：起始页跨窗更新，工作区子目录保留")
 
         page.evaluate("(p)=>__postil.mgr.activatePath(p)", str(main))
@@ -98,6 +102,12 @@ def local(exe, work):
         wait_for(lambda: str(victim) not in recent_paths(page, "modified"))
         assert page.evaluate("()=>__postil.mgr.workspace") == str(root)
         assert Postil.active(page)["path"] == str(new)
+        passive = root / "replaced.csv"
+        write(passive, "file")
+        wait_for(lambda: str(passive) in recent_paths(page, "modified"))
+        passive.unlink()
+        passive.mkdir()
+        wait_for(lambda: str(passive) not in recent_paths(page, "modified"))
         print("02 通过：失效行拒绝打开、自动撤下，保留当前文档和工作区")
     finally:
         app.kill()
