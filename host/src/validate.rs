@@ -63,106 +63,6 @@ pub fn slugify(s: &str) -> String {
     out
 }
 
-/// 解析文档内全部可用锚点（标题 slug 及去重后缀 `-1`/`-2`、HTML `id="..."`/`name="..."`）
-fn collect_anchors(text: &str) -> HashSet<String> {
-    let mut out = HashSet::new();
-    let mut slug_counts: HashMap<String, usize> = HashMap::new();
-    let lines: Vec<&str> = text.lines().collect();
-    let mut i = skip_front_matter(&lines);
-    let mut fence: Option<(char, usize)> = None;
-
-    while i < lines.len() {
-        let line = lines[i].trim_end_matches('\r');
-        if let Some((fc, fl)) = fence {
-            if is_closing_fence(line, fc, fl) {
-                fence = None;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some((fc, fl, _)) = opening_fence(line) {
-            fence = Some((fc, fl));
-            i += 1;
-            continue;
-        }
-        if let Some((_, title)) = heading_at(line, lines.get(i + 1).copied()) {
-            let clean = strip_inline_md(title);
-            let base = slugify(&clean);
-            if !base.is_empty() {
-                let cnt = slug_counts.entry(base.clone()).or_insert(0);
-                if *cnt == 0 {
-                    out.insert(base.clone());
-                } else {
-                    out.insert(format!("{base}-{}", *cnt));
-                }
-                *cnt += 1;
-            }
-        }
-        // HTML 显式 id="..." / name="..."
-        collect_html_attr_values(line, "id", &mut out);
-        collect_html_attr_values(line, "name", &mut out);
-        i += 1;
-    }
-    out
-}
-
-fn collect_html_attr_values(line: &str, attr: &str, out: &mut HashSet<String>) {
-    let lower = line.to_ascii_lowercase();
-    let pat = format!("{attr}=");
-    let mut pos = 0;
-    while let Some(idx) = lower[pos..].find(&pat) {
-        let start = pos + idx;
-        let prev_ok = start == 0 || matches!(line.as_bytes()[start - 1], b' ' | b'\t' | b'<');
-        let after = start + pat.len();
-        pos = after;
-        if !prev_ok || after >= line.len() {
-            continue;
-        }
-        let rest = &line[after..];
-        let val = if let Some(q) = rest.strip_prefix('"') {
-            q.split('"').next()
-        } else if let Some(q) = rest.strip_prefix('\'') {
-            q.split('\'').next()
-        } else {
-            None
-        };
-        if let Some(v) = val.map(str::trim).filter(|s| !s.is_empty()) {
-            out.insert(v.to_string());
-            out.insert(slugify(v));
-        }
-    }
-}
-
-fn strip_inline_md(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '[' {
-            // [label](url) → label
-            if let Some(rb) = chars[i + 1..].iter().position(|&c| c == ']') {
-                let rb = i + 1 + rb;
-                if chars.get(rb + 1) == Some(&'(') {
-                    if let Some(rp) = chars[rb + 2..].iter().position(|&c| c == ')') {
-                        for &c in &chars[i + 1..rb] {
-                            out.push(c);
-                        }
-                        i = rb + 2 + rp + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        if matches!(chars[i], '`' | '*' | '~') {
-            i += 1;
-            continue;
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
-}
-
 fn skip_front_matter(lines: &[&str]) -> usize {
     let Some(first) = lines.first() else { return 0 };
     if first.trim_end_matches('\r').trim() != "---" {
@@ -558,12 +458,15 @@ fn ref_key(id: &str) -> String {
 
 /// 面板使用当前编辑快照，与 CLI/MCP 共享合并、排序和严重度规则。
 #[tauri::command]
-pub async fn document_health(path: String, text: String, rendered: crate::headless::RenderReport) -> Result<ValidateResult, String> {
-    tauri::async_runtime::spawn_blocking(move || rendered.finish(Path::new(&path), &text))
+pub async fn document_health(path: String, text: String) -> Result<ValidateResult, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::headless::validate_snapshot(Path::new(&path), &text))
         .await.map_err(|e| e.to_string())?
 }
 
-pub fn validate_document(doc: &Path, text: &str, renderer_issues: Vec<RendererIssue>) -> ValidateResult {
+pub fn validate_document(
+    doc: &Path, text: &str, renderer_issues: Vec<RendererIssue>, self_anchors: &HashSet<String>,
+    read_anchors: impl Fn(Vec<String>) -> Result<Vec<HashSet<String>>, String>,
+) -> Result<ValidateResult, String> {
     let mut issues: Vec<Issue> = renderer_issues.into_iter().map(|r| Issue {
         kind: r.kind, severity: "error".into(), line: r.line.max(1), message: r.message,
         auto_fixable: r.auto_fixable, fix_suggestion: r.fix_suggestion,
@@ -585,14 +488,13 @@ pub fn validate_document(doc: &Path, text: &str, renderer_issues: Vec<RendererIs
                 });
             }
         }
-        return finish(doc, issues);
+        return Ok(finish(doc, issues));
     }
 
     // 屏蔽 Postil 原文批注 HTML 注释，避免批注里的引用被误判为文档正文链接/脚注
     let masked = visible_markdown(text);
     let base_dir = doc.parent().unwrap_or(Path::new("."));
-    let self_anchors = collect_anchors(&masked);
-    let mut ext_anchor_cache: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    let mut linked = HashMap::new();
 
     let lines: Vec<&str> = masked.lines().collect();
     let start_i = skip_front_matter(&lines);
@@ -674,8 +576,8 @@ pub fn validate_document(doc: &Path, text: &str, renderer_issues: Vec<RendererIs
                 &target,
                 ln,
                 base_dir,
-                &self_anchors,
-                &mut ext_anchor_cache,
+                self_anchors,
+                &mut linked,
                 &mut issues,
             );
         }
@@ -685,8 +587,8 @@ pub fn validate_document(doc: &Path, text: &str, renderer_issues: Vec<RendererIs
                 &src,
                 ln,
                 base_dir,
-                &self_anchors,
-                &mut ext_anchor_cache,
+                self_anchors,
+                &mut linked,
                 &mut issues,
             );
         }
@@ -715,7 +617,7 @@ pub fn validate_document(doc: &Path, text: &str, renderer_issues: Vec<RendererIs
 
     for (is_img, id, ln) in references {
         if let Some(target) = definitions.get(&id) {
-            check_ref(is_img, target, ln, base_dir, &self_anchors, &mut ext_anchor_cache, &mut issues);
+            check_ref(is_img, target, ln, base_dir, self_anchors, &mut linked, &mut issues);
         }
     }
     for (id, ln) in footnote_refs {
@@ -731,7 +633,34 @@ pub fn validate_document(doc: &Path, text: &str, renderer_issues: Vec<RendererIs
         }
     }
 
-    finish(doc, issues)
+    // 同一目标只读一次。按正文大小分批送入阅读器的解析器，以控制 WebView 峰值内存。
+    let mut targets = linked.into_iter().peekable();
+    while targets.peek().is_some() {
+        let mut sources = Vec::new();
+        let mut links = Vec::new();
+        let mut bytes = 0;
+        for (path, refs) in targets.by_ref() {
+            let text = crate::docs::read_doc(&path.to_string_lossy(), None).map(|data| data.text).unwrap_or_default();
+            bytes += text.len();
+            sources.push(text);
+            links.push(refs);
+            if bytes >= 4 * 1024 * 1024 || sources.len() >= 64 { break; }
+        }
+        let sets = read_anchors(sources)?;
+        if sets.len() != links.len() { return Err("目标文档锚点报告不完整".into()); }
+        for (anchors, refs) in sets.iter().zip(links) {
+            for (file, frag, line) in refs {
+                if !anchors.contains(&frag) && !anchors.contains(&slugify(&frag)) {
+                    issues.push(Issue {
+                        kind: "broken-link".into(), severity: "warning".into(), line,
+                        message: format!("链接 {file}#{frag} 中的目标锚点不存在"),
+                        auto_fixable: false, fix_suggestion: None,
+                    });
+                }
+            }
+        }
+    }
+    Ok(finish(doc, issues))
 }
 
 fn check_ref(
@@ -740,7 +669,7 @@ fn check_ref(
     line: u32,
     base_dir: &Path,
     self_anchors: &HashSet<String>,
-    ext_anchor_cache: &mut HashMap<PathBuf, HashSet<String>>,
+    linked: &mut HashMap<PathBuf, Vec<(String, String, u32)>>,
     issues: &mut Vec<Issue>,
 ) {
     let t = target.trim();
@@ -790,23 +719,7 @@ fn check_ref(
         if let Some(frag) = frag_part.filter(|s| !s.is_empty()) {
             let (k, _, _) = crate::docs::kind_of(&local);
             if k == "markdown" && local.is_file() {
-                let anchors = ext_anchor_cache.entry(local.clone()).or_insert_with(|| {
-                    crate::docs::read_doc(&local.to_string_lossy(), None)
-                        .map(|d| collect_anchors(&visible_markdown(&d.text)))
-                        .unwrap_or_default()
-                });
-                let decoded = percent_decode(frag);
-                let slug = slugify(&decoded);
-                if !anchors.contains(&decoded) && !anchors.contains(&slug) {
-                    issues.push(Issue {
-                        kind: "broken-link".into(),
-                        severity: "warning".into(),
-                        line,
-                        message: format!("链接 {file_part}#{decoded} 中的目标锚点不存在"),
-                        auto_fixable: false,
-                        fix_suggestion: None,
-                    });
-                }
+                linked.entry(local).or_default().push((file_part.to_owned(), percent_decode(frag), line));
             }
         }
     }
@@ -835,6 +748,16 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    // 静态规则单测注入这几份样例的标题；真实 Markdown 解析由便携包专项覆盖。
+    fn check(doc: &Path, text: &str) -> ValidateResult {
+        let headings = |src: &str| -> HashSet<String> {
+            src.lines().filter_map(|l| parse_atx_heading(l).map(|(_, title)| slugify(title))).collect()
+        };
+        validate_document(doc, text, vec![], &headings(text), |docs| {
+            Ok(docs.iter().map(|s| headings(s)).collect())
+        }).unwrap()
     }
 
     #[test]
@@ -867,7 +790,7 @@ flowchart LR
 
 [^1]: 这是已定义的脚注
 ";
-        let res = validate_document(&doc, md, vec![]);
+        let res = check(&doc, md);
         assert!(!res.valid);
         assert!(res.renderer_checked);
         let kinds: Vec<&str> = res.issues.iter().map(|i| i.kind.as_str()).collect();
@@ -890,7 +813,7 @@ flowchart LR
         let d = tmpdir("clean");
         let doc = d.join("clean.md");
         let md = "# 标题\n\n## 第二节\n\n跳到 [第二节](#第二节)，公式 $E=mc^2$。\n\n```mermaid\nflowchart LR\n  A[开始] --> B[结束]\n```\n";
-        let res = validate_document(&doc, md, vec![]);
+        let res = check(&doc, md);
         assert!(res.valid, "{:?}", res.issues);
         assert!(res.issues.is_empty(), "{:?}", res.issues);
         let _ = fs::remove_dir_all(&d);
@@ -900,11 +823,11 @@ flowchart LR
     fn unclosed_fence_and_math_reported() {
         let d = tmpdir("unclosed");
         let doc = d.join("u.md");
-        let res = validate_document(&doc, "# A\n\n$$\nx+1\n", vec![]);
+        let res = check(&doc, "# A\n\n$$\nx+1\n");
         assert!(!res.valid);
         assert!(res.issues.iter().any(|i| i.kind == "katex" && i.line == 3), "{:?}", res.issues);
 
-        let res2 = validate_document(&doc, "# A\n\n```rust\nfn main() {}\n", vec![]);
+        let res2 = check(&doc, "# A\n\n```rust\nfn main() {}\n");
         assert!(!res2.valid);
         assert!(res2.issues.iter().any(|i| i.kind == "syntax" && i.line == 3), "{:?}", res2.issues);
         let _ = fs::remove_dir_all(&d);

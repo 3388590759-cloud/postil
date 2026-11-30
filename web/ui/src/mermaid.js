@@ -127,20 +127,28 @@ function repairFlowLine(line) {
     else if (m[2]) {
       const open = m[2], close = { '[': ']', '(': ')', '{': '}' }[open];
       const begin = tokens.lastIndex;
-      let end = begin, depth = 1, quoted = false;
+      let end = begin, depth = 1, quoted = false, edgeAt = -1;
+      // 仅当标签未闭合时才使用候选边界，完整标签中的标点照原样保留。
+      const edge = /[<ox]?(?:-{2,}[>ox]|-{3,}|-\.+-[>ox]?|={2,}[>ox]|={3,}|~{3,})/y;
       while (end < line.length) {
         const c = line[end];
         if (c === '"') quoted = !quoted;
         if (!quoted) {
           if (c === open) depth++;
           if (c === close && --depth === 0) break;
-          if (line.startsWith('-->', end) || line.startsWith('%%', end)) break;
+          if (line.startsWith('%%', end)) break;
+          if (depth === 1 && edgeAt < 0) {
+            edge.lastIndex = end;
+            if (edge.test(line)) edgeAt = end;
+          }
         }
         end++;
       }
       const closed = line[end] === close;
+      if (!closed && edgeAt >= 0) { end = edgeAt; depth = 1; }
       const raw = line.slice(begin, end);
       const label = closed ? raw : raw.trimEnd();
+      if (!closed && (quoted || depth !== 1 || /--|==|-\.[ \t]|~~~|@$/.test(label))) return line;
       const specialShape = (open === '[' && /^(?:\[.*\]|\(.*\)|[/\\].*[/\\])$/.test(label))
         || (open === '(' && /^(?:\(.*\)|\[.*\])$/.test(label))
         || (open === '{' && /^\{.*\}$/.test(label));
@@ -179,6 +187,31 @@ function repairFlowchart(code) {
   return result === code ? null : result;
 }
 
+function sourceLineOffset(code, relative) {
+  const lines = code.trimEnd().split('\n');
+  let first = 0;
+  if (lines[0].trim() === '---') {
+    const end = lines.findIndex((line, i) => i > 0 && line.trim() === '---');
+    if (end > 0) first = end + 1;
+  }
+  const map = [];
+  let directive = false;
+  for (let i = first; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (directive || line.startsWith('%%{')) {
+      directive = !line.includes('}%%');
+      continue;
+    }
+    if (/^%%[^{].*/.test(line)) {
+      // Mermaid 的整行注释规则也吃掉紧邻它的前置空行。
+      while (map.length && !lines[map.at(-1)].trim()) map.pop();
+      continue;
+    }
+    if (line || map.length) map.push(i);
+  }
+  return map[Math.min(Math.max(0, relative - 1), map.length - 1)] ?? first;
+}
+
 export async function diagnoseMermaid(mm, code) {
   try {
     if (!code.trim()) throw new Error('图表内容为空');
@@ -187,8 +220,7 @@ export async function diagnoseMermaid(mm, code) {
   } catch (e) {
     const detail = String(e?.message || e?.str || e).trim();
     const relative = Number(/\b(?:on|at) line\s+(\d+)/i.exec(detail)?.[1]) || 1;
-    const offset = Math.min(code.trimEnd().split('\n').length - 1,
-      (code.match(/^\s*\n/)?.[0].split('\n').length || 1) - 1 + relative - 1);
+    const offset = sourceLineOffset(code, relative);
     let fixed = null;
     const candidate = repairFlowchart(code);
     if (candidate && await mm.parse(candidate, { suppressErrors: true })) fixed = candidate;

@@ -24,7 +24,7 @@
 | `ui/src/merge.js` | 冲突合并对话框（F3-07）：左我的修改 / 中合并结果 / 右磁盘版本三栏对齐视图、上下文折叠展开、代码点级行内差异高亮、逐处选择（用我的 / 用磁盘的 / 两者都保留与换序 / 手动编辑）、底部批量操作与完成、打开期间磁盘再变核对提醒 |
 | `ui/src/dialog.js`、`settings.js` | 应用内对话框（支持单行/多行输入、异步校验、自定义结构化正文与键盘滚动）；设置（通用语言预留、编辑器的自动换行和自动保存、批注的作者名和提示词模板、AI 跟随的自动重载、外观），所有窗口同步 |
 | `ui/src/help.js`、`ai_setup.js` | 引导、帮助与 F5-04 AI 工具一键配置：帮助菜单、默认快捷键一览对话框（PRD §9.3）、一键配置本机 5 个 AI 工具 MCP 对话框（状态检测、行级差异预览、备份后原子写入与移除、AI 作者重命名与提示词 `{mcp}` 开关）、正式「关于 Postil」与一页纸隐私说明对话框（PRD §6.4） |
-| `ui/src/mcp_bridge.js` | F5 MCP 前端桥接（响应 `postil://mcp-request`）：实时计算阅读器上下文（`get_reader_context`）、提供阅读视图最新锚点定位、执行纯内存 Mermaid（含保守自动修复）与 KaTeX 渲染校验 |
+| `ui/src/mcp_bridge.js` | F5 MCP 前端桥接（响应 `postil://mcp-request`）：实时计算阅读器上下文（`get_reader_context`）、提供阅读视图最新锚点定位、将旧版 MCP 的渲染请求交给后台 WebView |
 | `ui/src/validation.js`、`validate_worker.js`、`health.js` | 从阅读器的 Markdown 语法树提取公式与图，供隐藏 WebView、MCP 和文档体检共用。体检可定位当前草稿，图表修复可逐行比较并写回源码 |
 | `ui/src/appearance.js` | 外观（F12）：把设置里的主题、明暗（跟随系统 / 亮色 / 暗色）、正文宽度、冻结表格首列落到 `<html>` 的 `data-theme`、`data-scheme`、`--user-content-max` 和 `freeze-col` 上，变化时通知各文档视图重画图表、重新判断宽表格 |
 | `ui/src/sidebar.js` | 左侧栏：顶部图标切换目录 / 文件 / 批注三个面板（目录的当前章节高亮、折叠）、开关、宽度、当前面板和批注栏开关（按窗口记住）、窄窗口浮层 |

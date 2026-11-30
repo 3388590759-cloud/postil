@@ -1501,22 +1501,7 @@ impl PostilMcp {
         let doc = validate_doc_path(raw_path, true)?;
         let data = docs::read_doc(&doc.to_string_lossy(), None)?;
 
-        let path = path_string(&doc);
-        // 命名管道单帧上限 16 MiB。大文档直接走后台渲染，给 JSON 转义留出余量。
-        let reply = if data.text.len() > 2 * 1024 * 1024 { None } else {
-            self.ipc_call(
-                &Request::ValidateRender { path: path.clone(), text: data.text.clone() },
-                Duration::from_secs(8),
-            )?
-        };
-        let rendered = match reply.and_then(|r| r.data) {
-            // 旧阅读器缺少代码范围与新版修复规则，交给本版本的后台渲染器。
-            Some(report) if report.get("literalRanges").is_some_and(Value::is_array)
-                && report.get("checked").and_then(Value::as_bool) == Some(true) =>
-                serde_json::from_value::<crate::headless::RenderReport>(report).map_err(|e| e.to_string())?,
-            _ => crate::headless::render(&path, &data.text)?,
-        };
-        let result = rendered.finish(&doc, &data.text)?;
+        let result = crate::headless::validate_snapshot(&doc, &data.text)?;
         serde_json::to_value(result).map_err(|e| e.to_string())
     }
 

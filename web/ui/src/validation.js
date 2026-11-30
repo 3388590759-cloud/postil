@@ -1,30 +1,69 @@
 import { ensureMermaid, diagnoseMermaid } from './mermaid.js';
-import { parseMarkdown, isMathFence } from './render.js';
+import { parseMarkdown, isMathFence, inlineMathInput, slugify } from './render.js';
 
 // 从阅读器的同一棵 token 树提取可见公式和图，沿用插件解析出的语法边界。
-function renderInputs(path, text) {
+export function documentAnchors(tokens) {
+  const ids = new Set();
+  const template = document.createElement('template');
+  function collectHtml(html) {
+    if (!/\b(?:id|name)\s*=/i.test(html)) return;
+    template.innerHTML = html;
+    for (const node of template.content.querySelectorAll('[id],[name]')) {
+      for (const value of [node.id, node.getAttribute('name')]) {
+        if (value) { ids.add(value); ids.add(slugify(value)); }
+      }
+    }
+  }
+  for (const t of tokens) {
+    if (t.type === 'heading_open' && t.attrGet('id')) ids.add(t.attrGet('id'));
+    if (t.type === 'html_block') collectHtml(t.content);
+    if (t.type === 'inline') {
+      for (const child of t.children) if (child.type === 'html_inline') collectHtml(child.content);
+    }
+  }
+  return [...ids];
+}
+
+function renderInputs(path, text, issues) {
+  let anchors = [];
   const diagrams = [], maths = [], literalRanges = [];
   if (/\.(mmd|mermaid)$/i.test(path)) {
     diagrams.push({ line: 1, code: text.replace(/\r\n?/g, '\n') });
   } else if (/\.(md|markdown|mdown|mkd|mkdn|mdx)$/i.test(path)) {
     const lines = text.split(/\r\n?|\n/);
-    for (const t of parseMarkdown(text)) {
+    const tokens = parseMarkdown(text);
+    anchors = documentAnchors(tokens);
+    for (const t of tokens) {
       let line = (t.map?.[0] ?? 0) + 1;
       if (t.type === 'fence') {
-        // 静态链接/脚注规则也要跳过列表、引用内部的代码示例。
-        literalRanges.push([line, Math.min(t.map[1], line + (t.content.match(/\n/g) || []).length)]);
+        const bodyLines = (t.content.match(/\n/g) || []).length + Number(!!t.content && !t.content.endsWith('\n'));
+        if (t.map[1] - t.map[0] < bodyLines + 2) {
+          issues.push({ type: 'syntax', line, message: '第 ' + line + ' 行开始的代码围栏未闭合' });
+        }
+        literalRanges.push(t.map);
         const lang = t.info.trim().split(/\s+/)[0].toLowerCase();
         if (lang === 'mermaid') diagrams.push({ line: line + 1, code: t.content });
         else if (isMathFence(lang, t.content)) maths.push({ line: line + 1, tex: t.content, display: true });
       } else if (t.type === 'code_block') {
         literalRanges.push(t.map);
       } else if (t.type === 'math_block') {
-        const separateDelimiter = /^\s*(?:>\s*)*\$\$\s*$/.test(lines[line - 1]);
-        maths.push({ line: separateDelimiter ? line + 1 : line, tex: t.content, display: true });
+        const opening = lines[line - 1];
+        const start = opening.indexOf('$$');
+        const firstBody = opening.slice(start + 2).trim();
+        const sameLine = t.map[1] === line;
+        const end = t.map[1] - 1;
+        const closed = sameLine ? firstBody.endsWith('$$') : !!lines[end]?.includes('$$');
+        if (!closed) {
+          issues.push({ type: 'katex', line, message: '第 ' + line + ' 行开始的块级数学公式 `$$` 未闭合' });
+        }
+        // 插件在遇到列表外正文或 EOF 时，也会把该行计入未闭合公式的 map。
+        literalRanges.push([line - 1, closed ? t.map[1] : Math.max(line, end)]);
+        maths.push({ line: firstBody ? line : line + 1, tex: t.content, display: true });
       } else if (t.type === 'inline') {
         for (const child of t.children || []) {
           if (child.type === 'math_inline' || child.type === 'math_block') {
-            maths.push({ line: (child.meta?.sourceLine ?? line - 1) + 1, tex: child.content, display: child.type === 'math_block' });
+            const input = child.type === 'math_inline' ? inlineMathInput(child.content) : { tex: child.content, display: true };
+            maths.push({ line: (child.meta?.sourceLine ?? line - 1) + 1, ...input });
           }
           if (child.type === 'softbreak' || child.type === 'hardbreak') line++;
           else line += (child.content.match(/\n/g) || []).length;
@@ -32,21 +71,34 @@ function renderInputs(path, text) {
       }
     }
   }
-  return { diagrams, maths, literalRanges };
+  return { diagrams, maths, literalRanges, anchors };
 }
 
 export async function validateRenderInMemory(path, text) {
   const issues = [];
-  const { diagrams: mmBlocks, maths, literalRanges } = renderInputs(path, text);
+  const { diagrams: mmBlocks, maths, literalRanges, anchors } = renderInputs(path, text, issues);
   if (mmBlocks.length) {
     try {
       const mm = await ensureMermaid();
       for (const blk of mmBlocks) {
         const issue = await diagnoseMermaid(mm, blk.code);
-        if (issue) issues.push({
-          type: 'mermaid', line: blk.line + issue.offset, message: issue.message,
-          autoFixable: issue.fixed != null, fixSuggestion: issue.fixed,
-        });
+        if (issue) {
+          issues.push({ type: 'mermaid', line: blk.line + issue.offset, message: issue.message,
+            autoFixable: issue.fixed != null, fixSuggestion: issue.fixed });
+        } else {
+          const container = document.createElement('div');
+          document.body.append(container);
+          try {
+            await mm.render('postil-check', blk.code, container);
+          } catch (err) {
+            const detail = String(err?.message || err);
+            const badDate = /^Invalid date:\s*(.+)$/i.exec(detail)?.[1]?.trim();
+            const row = badDate ? blk.code.split('\n').findIndex(s => s.includes(badDate)) : -1;
+            issues.push({ type: 'mermaid', line: blk.line + Math.max(0, row), message: 'Mermaid 图表绘制失败：' + detail });
+          } finally {
+            container.remove();
+          }
+        }
       }
     } catch (e) {
       return { checked: false, issues: [], error: String(e) };
@@ -71,5 +123,5 @@ export async function validateRenderInMemory(path, text) {
       }
     }
   }
-  return { checked: true, issues, literalRanges };
+  return { checked: true, issues, literalRanges, anchors };
 }

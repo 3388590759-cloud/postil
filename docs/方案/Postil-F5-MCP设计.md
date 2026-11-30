@@ -58,7 +58,7 @@ flowchart LR
 | 文件 | 职责 |
 |---|---|
 | `host/src/mcp.rs`（新增） | `rmcp::ServerHandler` 实现、10 个工具与 `postil://comments/{path}` 资源处理、`clientInfo.name` 身份解析、F5-05 路径安全校验、Rust 侧 F4.4 锚点重新定位与新建锚点构建、与主进程 IPC 协同及冷启动拉起逻辑 |
-| `host/src/validate.rs`（新增） | 文档静态校验（断链、缺失本地图片、未定义脚注、标题层级跳跃、未闭合围栏/公式），并合并来自阅读器或独立后台 WebView 的真 `mermaid.parse` / `katex` 校验结果 |
+| `host/src/validate.rs`（新增） | 文档静态校验（断链、缺失本地图片、未定义脚注、标题层级跳跃、未闭合围栏/公式），并合并后台 WebView 的 Mermaid 绘图、KaTeX 校验和 Markdown 解析结果 |
 | `host/src/ai_config.rs`（新增） | F5-04 一键配置核心：5 家 AI 工具检测、配置解析与状态判定（`configured` / `stale` / `not_configured` / `error`）、行级差异预览、`toml_edit` 保注释编辑、时间戳原子备份、防并发指纹校验写入与移除、`any_configured()` 检测 |
 | `host/src/ipc.rs`（扩展） | 扩展单实例命名管道协议：新增 `OpenDocument`、`ListState`、`NotifyComments`、`GetReaderContext`、`GetCommentLocs`、`ValidateRender`，新增通用 `ipc::call` 客户端 |
 | `host/src/wm.rs` / `store.rs` / `commands.rs`（扩展） | 新增 `PendingRpc`（请求 ID → `oneshot::Sender<Value>`）实现 Rust → WebView 的异步请求-响应桥；新增 `mcp_reply`、`ai_mcp_status`、`ai_mcp_preview`、`ai_mcp_apply` Tauri 命令；扩展 `EV_OPEN` / `EV_ACTIVATE` 支持 `heading`、`commentId`、`mode` 定位 |

@@ -157,11 +157,15 @@ function markHtmlImgs(html, line) {
 }
 
 function imgLines(state) {
+  let row = null;
   for (const t of state.tokens) {
-    if (!t.map) continue;
+    if (t.type === 'tr_open') row = t.map;
+    if (t.type === 'tr_close') row = null;
+    const map = t.map || row;
+    if (!map) continue;
     if (t.type === 'html_block') { t.content = markHtmlImgs(t.content, t.map[0]); continue; }
     if (t.type !== 'inline' || !t.children) continue;
-    let ln = t.map[0];
+    let ln = map[0];
     for (const c of t.children) {
       if (c.type === 'softbreak' || c.type === 'hardbreak') ln++;
       else if (c.type === 'math_inline' || c.type === 'math_block') {
@@ -212,9 +216,16 @@ function tableCells(state) {
 // 超过这个长度的代码块不做语法高亮（整篇几 MB 的 JSON、日志也是一个代码块，高亮会卡住页面）
 const HIGHLIGHT_MAX = 300000;
 
-function renderKatexBlock(tex) {
+// 与随包的 VS Code Markdown 数学插件相同：行内的对齐环境使用展示模式。
+export function inlineMathInput(content) {
+  const wrapped = content.length > 2 && content.startsWith('`') && content.endsWith('`');
+  const tex = wrapped ? content.slice(1, -1) : content;
+  return { tex, display: /\\begin\{(?:align|equation|gather|cd|alignat)\}/i.test(tex) };
+}
+
+function renderKatex(tex, display = true) {
   try {
-    return katex.renderToString(tex, { displayMode: true, throwOnError: false, strict: 'ignore', output: 'htmlAndMathml' });
+    return katex.renderToString(tex, { displayMode: display, throwOnError: false, strict: 'ignore', output: 'htmlAndMathml' });
   } catch (e) {
     return `<span class="math-error">${esc(e.message)}</span>`;
   }
@@ -238,10 +249,10 @@ function fenceRenderer(tokens, idx, options, env) {
     const seen = env.postilMm || (env.postilMm = new Map());
     const k = seen.get(h) || 0;
     seen.set(h, k + 1);
-    return `<div class="mermaid-block" data-line="${line}" data-line-end="${end}" data-hash="${h}" data-key="mm-${h}-${k}"><pre class="mermaid-src">${esc(code)}</pre><div class="mermaid-svg"></div></div>\n`;
+    return `<div class="mermaid-block" data-line="${line}" data-line-end="${end}" data-hash="${h}" data-key="mm-${h}-${k}"><span class="mermaid-src" hidden>${esc(code)}</span><div class="mermaid-svg"></div></div>\n`;
   }
   if (isMathFence(lang, code)) {
-    return `<div class="math-block" data-line="${line}" data-line-end="${end}" data-tex="${esc(code.trim())}">${renderKatexBlock(code)}</div>\n`;
+    return `<div class="math-block" data-line="${line}" data-line-end="${end}" data-tex="${esc(code.trim())}">${renderKatex(code)}</div>\n`;
   }
   if (code.endsWith('\n')) code = code.slice(0, -1);
   let html;
@@ -276,17 +287,15 @@ function createMd() {
 
   const r = md.renderer.rules;
   r.fence = fenceRenderer;
-  const origMathInline = r.math_inline;
-  if (origMathInline) {
-    r.math_inline = (tokens, idx, o, env, self) => {
-      const t = tokens[idx];
-      return `<span class="math-inline" data-tex="${esc(t.content.trim())}">${origMathInline(tokens, idx, o, env, self)}</span>`;
-    };
-  }
+  r.math_inline = (tokens, idx) => {
+    const content = tokens[idx].content;
+    const { tex, display } = inlineMathInput(content);
+    return `<span class="math-inline" data-tex="${esc(content.trim())}">${renderKatex(tex, display)}</span>`;
+  };
   r.math_block = (tokens, idx) => {
     const t = tokens[idx];
     const [a, b] = t.map || [0, 1];
-    return `<div class="math-block" data-line="${a}" data-line-end="${b}" data-tex="${esc(t.content.trim())}">${renderKatexBlock(t.content)}</div>\n`;
+    return `<div class="math-block" data-line="${a}" data-line-end="${b}" data-tex="${esc(t.content.trim())}">${renderKatex(t.content)}</div>\n`;
   };
   r.table_open = (tokens, idx, o, env, self) => '<div class="table-wrap">' + self.renderToken(tokens, idx, o);
   r.table_close = (tokens, idx, o, env, self) => self.renderToken(tokens, idx, o) + '</div>\n';

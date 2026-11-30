@@ -2,7 +2,6 @@ import { invoke } from './ipc.js';
 import { el, toast } from './util.js';
 import { choose, answerDialog } from './dialog.js';
 import { parseMarkdown } from './render.js';
-import { validateRenderInMemory } from './validation.js';
 import { writeClip } from './comments.js';
 
 const source = view => view.text().replace(/\r\n?/g, '\n');
@@ -18,9 +17,7 @@ export async function showHealth(view) {
     buttons: [{ id: 'close', label: '关闭' }], cancel: 'close' });
   let selected = null;
   async function inspect() {
-    const rendered = await validateRenderInMemory(path, text);
-    if (!rendered.checked) throw Error(rendered.error || '渲染校验未完成');
-    const report = await invoke('document_health', { path, text, rendered });
+    const report = await invoke('document_health', { path, text });
     status.textContent = report.issues.length
       ? report.summary.errors + ' 个错误，' + report.summary.warnings + ' 个警告'
       : '校验通过，未发现问题。';

@@ -140,16 +140,16 @@ fn parse_review(args: &[OsString], cwd: &Path) -> Result<Command, String> {
 pub fn parse<I: IntoIterator<Item = OsString>>(args: I, cwd: &Path) -> Result<Command, String> {
     let args: Vec<OsString> = args.into_iter().collect();
     if let Some(first) = args.first().and_then(|a| a.to_str()) {
-        // 当前目录下真有同名文件时按文件处理
+        if first == "validate" && (args.len() > 1 || !cwd.join(first).exists()) {
+            return parse_validate(&args[1..], cwd);
+        }
+        // 单独的同名路径仍按文件或工作区打开
         if !cwd.join(first).exists() {
             if let Some((name, ver)) = RESERVED.iter().find(|(n, _)| *n == first) {
                 return Ok(Command::Reserved(name, ver));
             }
             if first == "mcp" {
                 return parse_mcp(&args[1..]);
-            }
-            if first == "validate" {
-                return parse_validate(&args[1..], cwd);
             }
             if first == "review" {
                 return parse_review(&args[1..], cwd);

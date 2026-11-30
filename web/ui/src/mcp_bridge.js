@@ -3,7 +3,6 @@
 // - commentLocs：阅读视图中实时重新定位的批注位置表（Comments.aiLocs）
 // - validateRender：纯内存中调用 Mermaid / KaTeX 解析校验，不改动当前阅读视图 DOM
 import { invoke } from './ipc.js';
-import { validateRenderInMemory } from './validation.js';
 import { markdownHeadings } from './render.js';
 
 const MAX_SELECTION_CHARS = 4000;
@@ -146,7 +145,7 @@ export async function handleMcpRequest(req, { mgr, activeView }) {
         result = {};
       }
     } else if (req.kind === 'validateRender') {
-      result = await validateRenderInMemory(req.path, req.text);
+      result = await invoke('render_snapshot', { path: req.path, text: req.text });
     }
   } catch (e) {
     result = { error: String(e) };

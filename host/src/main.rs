@@ -253,6 +253,7 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::log_js,
             commands::mcp_reply,
             validate::document_health,
+            headless::render_snapshot,
             commands::ai_mcp_status,
             commands::ai_mcp_preview,
             commands::ai_mcp_apply,

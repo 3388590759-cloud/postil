@@ -1,15 +1,18 @@
 //! 隐藏的校验 WebView。子进程只接收调用方已经读取的快照，不打开文档或阅读器会话。
 use crate::validate::{self, RendererIssue};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Mutex};
 use tauri::{Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Snapshot {
     path: String,
     text: String,
+    anchor_docs: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -20,13 +23,17 @@ pub struct RenderReport {
     pub error: Option<String>,
     #[serde(default)]
     pub literal_ranges: Vec<[usize; 2]>,
+    #[serde(default)]
+    pub anchors: HashSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchor_sets: Vec<HashSet<String>>,
 }
 
 impl RenderReport {
     pub fn finish(mut self, path: &Path, text: &str) -> Result<validate::ValidateResult, String> {
         if !self.checked { return Err(self.error.unwrap_or_else(|| "渲染校验未完成".into())); }
-        // 保留围栏和原始行号，仅屏蔽 Markdown 解析器识别出的代码正文。
-        if self.literal_ranges.is_empty() { return Ok(validate::validate_document(path, text, self.issues)); }
+        // 掩掉解析器识别出的完整区块，保留行号供链接、标题和脚注诊断使用。
+        if self.literal_ranges.is_empty() { return validate::validate_document(path, text, self.issues, &self.anchors, linked_anchors); }
         self.literal_ranges.sort_unstable();
         let mut ranges = self.literal_ranges.into_iter().peekable();
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -37,7 +44,7 @@ impl RenderReport {
                 if line.ends_with('\n') { masked.push('\n'); }
             } else { masked.push_str(line); }
         }
-        Ok(validate::validate_document(path, &masked, self.issues))
+        validate::validate_document(path, &masked, self.issues, &self.anchors, linked_anchors)
     }
 }
 
@@ -72,7 +79,7 @@ fn run_worker() -> Result<(), String> {
                 .build();
             if let Err(e) = result {
                 let _ = app.state::<mpsc::Sender<RenderReport>>().send(RenderReport {
-                    checked: false, issues: vec![], literal_ranges: vec![], error: Some(format!("后台渲染器无法启动：{e}")),
+                    checked: false, issues: vec![], literal_ranges: vec![], anchors: HashSet::new(), anchor_sets: vec![], error: Some(format!("后台渲染器无法启动：{e}")),
                 });
                 app.handle().exit(2);
             }
@@ -91,7 +98,7 @@ pub fn worker() -> i32 {
     }
 }
 
-pub fn render(path: &str, text: &str) -> Result<RenderReport, String> {
+fn run_snapshot(snapshot: &Snapshot) -> Result<RenderReport, String> {
     let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
     #[cfg(windows)] {
         use std::os::windows::process::CommandExt;
@@ -99,13 +106,34 @@ pub fn render(path: &str, text: &str) -> Result<RenderReport, String> {
     }
     let mut child = cmd.arg("--postil-render-stdio").stdin(Stdio::piped())
         .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-    let write = serde_json::to_writer(child.stdin.take().unwrap(), &serde_json::json!({ "path": path, "text": text }));
+    let write = serde_json::to_writer(child.stdin.take().unwrap(), snapshot);
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(format!("后台渲染器退出（{}）：{}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
     }
     write.map_err(|e| e.to_string())?;
     serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
+}
+
+fn render(path: &str, text: &str) -> Result<RenderReport, String> {
+    run_snapshot(&Snapshot { path: path.into(), text: text.into(), anchor_docs: None })
+}
+
+// 对同一批跨文件引用只启动一次 Markdown 解析器，不渲染目标文档里的图表。
+fn linked_anchors(docs: Vec<String>) -> Result<Vec<HashSet<String>>, String> {
+    let report = run_snapshot(&Snapshot { path: String::new(), text: String::new(), anchor_docs: Some(docs) })?;
+    if !report.checked { return Err(report.error.unwrap_or_else(|| "无法读取目标标题".into())); }
+    Ok(report.anchor_sets)
+}
+
+pub fn validate_snapshot(path: &Path, text: &str) -> Result<validate::ValidateResult, String> {
+    render(&path.to_string_lossy(), text)?.finish(path, text)
+}
+
+// 旧版 MCP 仍会通过已打开的窗口请求渲染报告。
+#[tauri::command]
+pub async fn render_snapshot(path: String, text: String) -> Result<RenderReport, String> {
+    tauri::async_runtime::spawn_blocking(move || render(&path, &text)).await.map_err(|e| e.to_string())?
 }
 
 pub fn validate_cli(path: &str, json: bool) -> i32 {
@@ -115,7 +143,7 @@ pub fn validate_cli(path: &str, json: bool) -> i32 {
             return Err(format!("请选择已存在且格式受支持的文档：{path}"));
         }
         let data = crate::docs::read_doc(path, None)?;
-        render(path, &data.text)?.finish(doc, &data.text)
+        validate_snapshot(doc, &data.text)
     })();
     let result = match result {
         Ok(result) => result,

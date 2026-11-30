@@ -230,7 +230,7 @@ AI 主动在指定文档上新增一条批注（如向作者提问、指出遗�
   }
   ```
   - `type` 取值：`mermaid`、`katex`、`broken-link`、`missing-image`、`undefined-footnote`、`heading-skip`、`syntax`。
-  - 运行中的阅读器和独立后台 WebView 使用同一套 Mermaid 与 KaTeX 解析器。校验成功执行时返回 `rendererChecked: true`，执行失败时返回工具错误。
+  - 菜单、命令行和 MCP 使用同一后台 WebView 检查文档快照，包括 Mermaid 实际绘图、KaTeX 公式与 Markdown 锚点。校验成功执行时返回 `rendererChecked: true`，执行失败时返回工具错误。
   - `line` 从 1 开始。`autoFixable` 为 true 时，`fixSuggestion` 是已通过 Mermaid 解析的完整图表源码，不含 Markdown 围栏。校验只读。
 
 ---
