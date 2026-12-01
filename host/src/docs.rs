@@ -531,7 +531,7 @@ pub const READONLY_MSG: &str = "文件是只读的，不能覆盖。可以用“
 /// 替换前的核对结果
 enum Check {
     /// 磁盘上还是编辑所基于的版本（或不需要核对）：可以替换
-    Go,
+    Go(Option<File>),
     /// 文件被独占、读不到：这一轮先不替换，和替换失败一样稍等重试
     Busy,
     /// 已被修改（modified）或删除（deleted）：不能写
@@ -545,9 +545,22 @@ enum Fail {
 
 /// 磁盘上的文件是否仍是编辑所基于的版本；expect 为 None（新文件、另存为、确认覆盖）时不核对
 fn check(p: &Path, expect: Option<&str>) -> Check {
-    let Some(expect) = expect else { return Check::Go };
+    let Some(expect) = expect else { return Check::Go(None) };
+    // 从最后一次指纹核对直到提交期间拒绝原地写入，允许 ReplaceFileW 替换。
+    #[cfg(windows)]
+    let guard = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+        match File::options().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE).open(p) {
+            Ok(file) => Some(file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Check::Refuse("deleted"),
+            Err(_) => return Check::Busy,
+        }
+    };
+    #[cfg(not(windows))]
+    let guard = None;
     match crate::mcp_path::read(p) {
-        Ok(b) if hash_bytes(&b) == expect => Check::Go,
+        Ok(b) if hash_bytes(&b) == expect => Check::Go(guard),
         Ok(_) => Check::Refuse("modified"),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Check::Refuse("deleted"),
         Err(_) => Check::Busy,
@@ -574,7 +587,7 @@ pub(crate) fn write_version(path: &Path, bytes: &[u8], expected: Option<&str>) -
 /// 不核对、直接写（单元测试用）
 #[cfg(test)]
 fn write_doc_file(path: &Path, data: &[u8]) -> Result<(), String> {
-    write_checked(path, data, &|| Check::Go).map_err(|f| match f {
+    write_checked(path, data, &|| Check::Go(None)).map_err(|f| match f {
         Fail::Io(m) => m,
         Fail::Refused(s) => s.to_string(),
     })
@@ -623,7 +636,8 @@ fn write_checked(path: &Path, data: &[u8], check: &dyn Fn() -> Check) -> Result<
     } else {
         match check() {
             Check::Refuse(s) => Err(Fail::Refused(s)),
-            _ => fs::rename(&tmp, &target).map_err(|e| Fail::Io(save_io_msg(&e))),
+            Check::Busy => Err(Fail::Io(save_io_msg(&io::Error::from_raw_os_error(32)))),
+            Check::Go(_guard) => fs::rename(&tmp, &target).map_err(|e| Fail::Io(save_io_msg(&e))),
         }
     };
     match r {
@@ -656,26 +670,18 @@ fn replace_file(target: &Path, tmp: &Path, check: &dyn Fn() -> Check) -> Result<
     let (a, b) = (wide(target), wide(tmp));
     let mut last: Option<io::Error> = None;
     // 替换前的最后核对：被改写或删除就放弃；读不到（被独占）就按占用稍等
-    let gate = |last: &mut Option<io::Error>| -> Result<bool, Fail> {
+    let attempt = |replace: &dyn Fn() -> i32| -> Result<io::Result<()>, Fail> {
         match check() {
-            Check::Go => Ok(true),
-            Check::Busy => {
-                *last = Some(io::Error::from_raw_os_error(32));
-                std::thread::sleep(Duration::from_millis(30));
-                Ok(false)
+            Check::Go(_guard) => {
+                if replace() == 0 { Ok(Err(io::Error::last_os_error())) } else { Ok(Ok(())) }
             }
+            Check::Busy => Ok(Err(io::Error::from_raw_os_error(32))),
             Check::Refuse(s) => Err(Fail::Refused(s)),
         }
     };
     for _ in 0..10 {
-        if !gate(&mut last)? {
-            continue;
-        }
-        let ok = unsafe { ReplaceFileW(a.as_ptr(), b.as_ptr(), std::ptr::null(), REPLACEFILE_IGNORE_MERGE_ERRORS, std::ptr::null(), std::ptr::null()) };
-        if ok != 0 {
-            return Ok(());
-        }
-        let e = io::Error::last_os_error();
+        let result = attempt(&|| unsafe { ReplaceFileW(a.as_ptr(), b.as_ptr(), std::ptr::null(), REPLACEFILE_IGNORE_MERGE_ERRORS, std::ptr::null(), std::ptr::null()) })?;
+        let Err(e) = result else { return Ok(()) };
         let busy = busy_code(&e);
         last = Some(e);
         // 被其他程序短暂占用：稍等重试
@@ -687,14 +693,9 @@ fn replace_file(target: &Path, tmp: &Path, check: &dyn Fn() -> Check) -> Result<
     }
     // ReplaceFileW 不可用（如部分网络盘）时退回普通的替换式改名
     for _ in 0..5 {
-        if !gate(&mut last)? {
-            continue;
-        }
-        let ok = unsafe { MoveFileExW(b.as_ptr(), a.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
-        if ok != 0 {
-            return Ok(());
-        }
-        last = Some(io::Error::last_os_error());
+        let result = attempt(&|| unsafe { MoveFileExW(b.as_ptr(), a.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) })?;
+        let Err(e) = result else { return Ok(()) };
+        last = Some(e);
         std::thread::sleep(Duration::from_millis(30));
     }
     let e = last.unwrap_or_else(|| io::Error::other("替换文件失败"));
@@ -706,7 +707,7 @@ fn replace_file(target: &Path, tmp: &Path, check: &dyn Fn() -> Check) -> Result<
     match check() {
         Check::Refuse(s) => return Err(Fail::Refused(s)),
         Check::Busy => return Err(Fail::Io(save_io_msg(&io::Error::from_raw_os_error(32)))),
-        Check::Go => {}
+        Check::Go(_) => {}
     }
     if let Ok(m) = fs::metadata(target) {
         let _ = fs::set_permissions(tmp, m.permissions());
@@ -900,18 +901,42 @@ mod tests {
         let n = Cell::new(0);
         let busy_twice = || {
             n.set(n.get() + 1);
-            if n.get() <= 2 { Check::Busy } else { Check::Go }
+            if n.get() <= 2 { Check::Busy } else { Check::Go(None) }
         };
         assert!(write_checked(&f, b"LOCAL", &busy_twice).is_ok());
         assert_eq!(fs::read(&f).unwrap(), b"LOCAL");
         assert_eq!(n.get(), 3);
         // check：按指纹判断
         let h = hash_bytes(b"LOCAL");
-        assert!(matches!(check(&f, Some(&h)), Check::Go));
+        assert!(matches!(check(&f, Some(&h)), Check::Go(_)));
         assert!(matches!(check(&f, Some("0-0")), Check::Refuse("modified")));
         assert!(matches!(check(&d.join("没有.md"), Some(&h)), Check::Refuse("deleted")));
-        assert!(matches!(check(&f, None), Check::Go));
+        assert!(matches!(check(&f, None), Check::Go(None)));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn version_check_excludes_writers_until_commit() {
+        let dir = tmp_dir("check-guard");
+        let path = dir.join("note.md");
+        fs::write(&path, b"BASE").unwrap();
+        let hash = hash_bytes(b"BASE");
+        let mut writer = File::options().write(true).open(&path).unwrap();
+        assert!(matches!(check(&path, Some(&hash)), Check::Busy));
+        writer.write_all(b"EDIT").unwrap();
+        drop(writer);
+        assert!(matches!(check(&path, Some(&hash)), Check::Refuse("modified")));
+        let edited = hash_bytes(b"EDIT");
+        assert!(write_checked(&path, b"SAVED", &|| {
+            let checked = check(&path, Some(&edited));
+            assert!(matches!(&checked, Check::Go(Some(_))));
+            let err = File::options().write(true).open(&path).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(32));
+            checked
+        }).is_ok());
+        assert_eq!(fs::read(&path).unwrap(), b"SAVED");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

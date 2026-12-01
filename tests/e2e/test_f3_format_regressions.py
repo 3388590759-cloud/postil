@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 
 from driver import Postil, wait_for
-from test_f3 import answer, close_window, dialog, ev, open_doc, put, select, text, wait_editor
+from test_f3 import Held, answer, close_window, dialog, ev, merge_dlg, open_doc, put, select, text, wait_editor, wait_no_merge, wait_tmp
 from test_f3_enhancements import PNG
 
 GIF = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
@@ -73,8 +73,35 @@ def run(exe, work):
         p.keyboard.type(":write")
         key("Enter")
         wait_for(lambda: file.read_bytes() == b"Xoriginal\nline two")
+        for auto in (False, True):
+            file = sample("自动保存冲突" if auto else "Vim保存冲突", "BASE\n")
+            if auto:
+                p.evaluate("() => window.__postil.setSettings({editor:{autoSave:'afterDelay',autoSaveDelay:300}})")
+            with Held(str(file)) as writer:
+                put(p, 0, 0)
+                p.keyboard.type("iLOCAL_")
+                key("Escape")
+                if not auto:
+                    p.keyboard.type(":w")
+                    key("Enter")
+                wait_tmp(str(file))
+                writer.seek(0)
+                writer.write(b"EXTERNAL\n")
+                writer.flush()
+            if auto:
+                wait_for(lambda: ev(p, "v.autoPaused"))
+                p.evaluate("() => window.__postil.setSettings({editor:{autoSave:'off',autoSaveDelay:1000}})")
+            else:
+                merge_dlg(p)
+                p.click(".merge-dlg [data-act='cancel']")
+                wait_no_merge(p)
+            assert file.read_bytes() == b"EXTERNAL\n" and text(p) == "LOCAL_BASE\n" and Postil.active(p)["dirty"]
+            key("Control+w")
+            dialog(p, "保存修改")
+            answer(p, "discard")
+            wait_for(lambda: Postil.active(p)["path"] != str(file))
         menu("Vim 键位")
-        print("PASS 01 Vim 保存目标、范围、强制标志与普通保存")
+        print("PASS 01 Vim 目标、范围、普通保存、占用期间手动与自动保存保护")
 
         table = sample("表格", "| H | J |\n|---|---|\n" + r"| abc\\|def | tail |" + "\n" + r"| `a\\|b` | 末列 |")
         cells = article.locator("td")
