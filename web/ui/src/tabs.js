@@ -41,6 +41,7 @@ export class TabManager {
       },
       openDoc: (path, anchor) => this.openDoc(path, anchor),
       workspace: () => this.workspace,
+      watchEmbeds: () => this.reportNow(true),
       rendered: (view) => { if (view.tab.id === this.activeId) this.onRendered(view); },
       dirty: (view) => this.onDirty(view),
       renamed: (view) => this.onRenamed(view),
@@ -90,9 +91,10 @@ export class TabManager {
     }
   }
 
-  reportNow() {
+  reportNow(requireAck = false) {
     clearTimeout(this.reportTimer);
-    return invoke('report_window', { state: this.snapshot() }).catch(() => {});
+    const pending = invoke('report_window', { state: this.snapshot() });
+    return requireAck ? pending : pending.catch(() => {});
   }
 
   // ---------- 增删 ----------

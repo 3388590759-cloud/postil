@@ -10,6 +10,7 @@ import { esc, basename, nextFrame, toast, textWalker } from './util.js';
 import { appearance } from './appearance.js';
 import { renderMermaid, mermaidIdle } from './mermaid.js';
 import { clearPaint as clearCommentPaint } from './rail.js';
+import { exportWikiLinks } from './wiki.js';
 
 const { htmlToImage } = window.PostilV;
 
@@ -723,7 +724,7 @@ function safeStyleText(css) {
   return String(css || '').replace(/<\/style/gi, '<\\/style');
 }
 
-export async function buildExportHtml(v, hooks = {}) {
+export async function buildExportHtml(v, hooks = {}, output = null) {
   const restore = await prepareForExport(v, hooks);
   try {
     if (v.disposed) return null;
@@ -735,6 +736,7 @@ export async function buildExportHtml(v, hooks = {}) {
     ]);
     if (v.disposed) return null;
     const clone = v.content.cloneNode(true);
+    exportWikiLinks(clone, v.tab.path, output);
     for (const block of clone.querySelectorAll('.mermaid-block')) {
       const result = block.querySelector(':scope > .mermaid-svg');
       if (block.dataset.rendered !== theme + '|light' || !result?.querySelector(':scope > svg, :scope > .mermaid-syntax')) {
@@ -784,7 +786,7 @@ export async function exportHtml(v, { path = null } = {}, hooks = {}) {
       if (!target || v.disposed) return null;
     }
     toast('正在导出 HTML…', { ms: 6000 });
-    const html = await buildExportHtml(v, hooks);
+    const html = await buildExportHtml(v, hooks, target);
     if (!html || v.disposed) {
       if (v.disposed) toast('原文档已关闭，已取消导出 HTML');
       return null;

@@ -86,7 +86,7 @@ export function documentAnchor(root, raw) {
     const chain = ancestry.slice(-levels.length);
     if (chain.length === levels.length && chain.every((el, i) => el.id === levels[i] || slugify(el.textContent) === levels[i])) return h;
   }
-  return null;
+  return byId(slugify(raw));
 }
 
 // ---------- 自定义规则 ----------

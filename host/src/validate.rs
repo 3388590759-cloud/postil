@@ -458,13 +458,31 @@ fn ref_key(id: &str) -> String {
 
 /// 面板使用当前编辑快照，与 CLI/MCP 共享合并、排序和严重度规则。
 #[tauri::command]
-pub async fn document_health(path: String, text: String) -> Result<ValidateResult, String> {
-    tauri::async_runtime::spawn_blocking(move || crate::headless::validate_snapshot(Path::new(&path), &text))
+pub async fn document_health(path: String, text: String, workspace: Option<PathBuf>) -> Result<ValidateResult, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::headless::validate_snapshot(Path::new(&path), &text, workspace.as_deref()))
         .await.map_err(|e| e.to_string())?
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct WikiRef { pub target: String, pub line: u32 }
+
+struct AnchorRef {
+    file: String,
+    fragment: String,
+    line: u32,
+    wiki: bool,
+}
+
+fn has_anchor(anchors: &HashSet<String>, fragment: &str) -> bool {
+    if anchors.contains(fragment) { return true; }
+    if fragment.starts_with('^') { return false; }
+    anchors.contains(&slugify(fragment)) || (fragment.contains('#') &&
+        anchors.contains(&fragment.split('#').map(slugify).collect::<Vec<_>>().join("#")))
 }
 
 pub fn validate_document(
     doc: &Path, text: &str, renderer_issues: Vec<RendererIssue>, self_anchors: &HashSet<String>,
+    (workspace, wiki_refs): (Option<&Path>, &[WikiRef]),
     read_anchors: impl Fn(Vec<String>) -> Result<Vec<HashSet<String>>, String>,
 ) -> Result<ValidateResult, String> {
     let mut issues: Vec<Issue> = renderer_issues.into_iter().map(|r| Issue {
@@ -633,6 +651,38 @@ pub fn validate_document(
         }
     }
 
+    if !wiki_refs.is_empty() {
+        let root = workspace.unwrap_or_else(|| if base_dir.as_os_str().is_empty() { Path::new(".") } else { base_dir });
+        let names = wiki_refs.iter().map(|r| r.target.split('#').next().unwrap_or("")).filter(|n| !n.is_empty()).map(str::to_owned).collect();
+        let hits = crate::wiki::resolve(root, doc, names, workspace.is_some())?;
+        let source = doc.canonicalize().ok();
+        for reference in wiki_refs {
+            let (name, frag) = reference.target.split_once('#').unwrap_or((&reference.target, ""));
+            let error = if name.is_empty() {
+                (!has_anchor(self_anchors, frag)).then_some("找不到文内片段")
+            } else {
+                match hits.get(name) {
+                    Some(crate::wiki::Target::File { path, image, .. }) => {
+                        if *image || frag.is_empty() { continue; }
+                        if source.is_some() && Path::new(path).canonicalize().ok() == source {
+                            (!has_anchor(self_anchors, frag)).then_some("找不到文内片段")
+                        } else {
+                            linked.entry(PathBuf::from(path)).or_default().push(AnchorRef {
+                                file: name.into(), fragment: frag.into(), line: reference.line, wiki: true,
+                            });
+                            None
+                        }
+                    }
+                    Some(crate::wiki::Target::Error { error }) => Some(error.as_str()),
+                    None => Some("找不到引用文件"),
+                }
+            };
+            if let Some(error) = error {
+                issues.push(Issue { kind: "broken-link".into(), severity: "error".into(), line: reference.line,
+                    message: format!("双链 {}：{error}", reference.target), auto_fixable: false, fix_suggestion: None });
+            }
+        }
+    }
     // 同一目标只读一次。按正文大小分批送入阅读器的解析器，以控制 WebView 峰值内存。
     let mut targets = linked.into_iter().peekable();
     while targets.peek().is_some() {
@@ -649,10 +699,10 @@ pub fn validate_document(
         let sets = read_anchors(sources)?;
         if sets.len() != links.len() { return Err("目标文档锚点报告不完整".into()); }
         for (anchors, refs) in sets.iter().zip(links) {
-            for (file, frag, line) in refs {
-                if !anchors.contains(&frag) && !anchors.contains(&slugify(&frag)) {
+            for AnchorRef { file, fragment: frag, line, wiki } in refs {
+                if !has_anchor(anchors, &frag) {
                     issues.push(Issue {
-                        kind: "broken-link".into(), severity: "warning".into(), line,
+                        kind: "broken-link".into(), severity: if wiki { "error" } else { "warning" }.into(), line,
                         message: format!("链接 {file}#{frag} 中的目标锚点不存在"),
                         auto_fixable: false, fix_suggestion: None,
                     });
@@ -669,7 +719,7 @@ fn check_ref(
     line: u32,
     base_dir: &Path,
     self_anchors: &HashSet<String>,
-    linked: &mut HashMap<PathBuf, Vec<(String, String, u32)>>,
+    linked: &mut HashMap<PathBuf, Vec<AnchorRef>>,
     issues: &mut Vec<Issue>,
 ) {
     let t = target.trim();
@@ -719,7 +769,9 @@ fn check_ref(
         if let Some(frag) = frag_part.filter(|s| !s.is_empty()) {
             let (k, _, _) = crate::docs::kind_of(&local);
             if k == "markdown" && local.is_file() {
-                linked.entry(local).or_default().push((file_part.to_owned(), percent_decode(frag), line));
+                linked.entry(local).or_default().push(AnchorRef {
+                    file: file_part.to_owned(), fragment: percent_decode(frag), line, wiki: false,
+                });
             }
         }
     }
@@ -755,7 +807,7 @@ mod tests {
         let headings = |src: &str| -> HashSet<String> {
             src.lines().filter_map(|l| parse_atx_heading(l).map(|(_, title)| slugify(title))).collect()
         };
-        validate_document(doc, text, vec![], &headings(text), |docs| {
+        validate_document(doc, text, vec![], &headings(text), (None, &[]), |docs| {
             Ok(docs.iter().map(|s| headings(s)).collect())
         }).unwrap()
     }

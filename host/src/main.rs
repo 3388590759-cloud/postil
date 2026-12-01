@@ -206,6 +206,8 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::tree_watch,
             commands::set_workspace,
             wiki::wiki_resolve,
+            wiki::wiki_lookup,
+            wiki::wiki_changed_dirs,
             wiki::wiki_read,
             commands::open_paths,
             commands::pick_and_open,

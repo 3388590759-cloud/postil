@@ -10,7 +10,7 @@ import { settings } from './settings.js';
 import { answerDialog, ask, choose } from './dialog.js';
 import { saveView } from './save.js';
 import {
-  TextIndex, locate, anchorFromRange, anchorFromBlock, anchorFromCell, anchorFromDiagram, topBlock, blockLines, sourceSpan,
+  TextIndex, locate, anchorFromRange, anchorFromBlock, anchorFromCell, anchorFromDiagram, topBlock, blockLines, sourceSpan, touchesEmbed,
   rangeWhere, blockWhere, blockKind, lineOfId, norm, textOf,
 } from './anchor.js';
 import { Rail } from './rail.js';
@@ -595,15 +595,30 @@ export class Comments {
     if (!v.data || v.data.readonly) { toast('这种文件只能查看，不能应用修改建议'); return false; }
     if (this.error) { toast('批注文件格式有误，为免覆盖它，暂时不能修改批注', { error: true, ms: 5000 }); return false; }
     if (this.readonly) { toast('批注文件是更新版本的 Postil 写的，这个版本只能查看', { error: true, ms: 5000 }); return false; }
+    if (v.wikiReady) await v.wikiReady;
+    const ed = await v.ensureEditor();
+    if (!ed || v.disposed) return false;
     const r = this.loc.get(id);
     if (!r || r.a == null) { toast('找不到这条建议对应的原文，无法自动应用。可以在源码里手动修改', { error: true, ms: 5000 }); return false; }
     const idx = this.index();
     const quote = idx.text.slice(r.a, r.b);
     const s = idx.lineAt(r.a), e = idx.lineAt(Math.max(r.a, r.b - 1));
-    const ed = await v.ensureEditor();
-    if (!ed || v.disposed) return false;
     const from = s ? s.line : 0;
     const to = e ? e.end : from + 1;
+    // 旧批注没有来源标记。若原定位行含嵌入，不能凭重新匹配到的同名文字写回。
+    const original = c.anchor;
+    const legacyMixed = original?.embedded == null && original?.line &&
+      [...v.content.querySelectorAll('[data-wiki-embed]')].some(node => {
+        const block = node.closest('[data-line]');
+        if (!block) return false;
+        const line = Number(block.dataset.line) + 1;
+        const end = Number(block.dataset.lineEnd) || line;
+        return line <= (original.endLine || original.line) && end >= original.line;
+      });
+    if (original?.embedded || legacyMixed || touchesEmbed(v.content, r.range)) {
+      toast('建议涉及嵌入内容，请打开原笔记核对并修改', { error: true });
+      return false;
+    }
     if (c.thread?.[0]?.author?.client && (r.exact === false || c.anchor?.quote !== quote)) {
       toast('建议原文已变化，请重新选择目标文字后应用', { error: true }); return false;
     }

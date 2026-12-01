@@ -264,8 +264,13 @@ export function anchorFromRange(idx, range, srcLines) {
     anchor: {
       quote: t.slice(a, b), prefix: t.slice(Math.max(0, a - CTX), a), suffix: t.slice(b, b + CTX),
       ...common(idx, a, b, null, srcLines), element: null,
+      ...(idx.root.querySelector('[data-wiki-embed]') ? { embedded: touchesEmbed(idx.root, range) } : {}),
     },
   };
+}
+
+export function touchesEmbed(root, range) {
+  return !!range && [...root.querySelectorAll('[data-wiki-embed]')].some(node => range.intersectsNode(node));
 }
 
 /** 整块（段落、表格、图表、代码块、列表、引用）→ 锚点 */

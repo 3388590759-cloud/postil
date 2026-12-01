@@ -2,11 +2,36 @@
 import { invoke, fileSrc } from './ipc.js';
 import { basename, dirname, pathKey } from './util.js';
 import { documentAnchor, renderMarkdown, splitHash, toLocalPath } from './render.js';
+import { settings } from './settings.js';
 
 const selector = '[data-wiki-link], [data-wiki-embed]';
 const heading = 'h1,h2,h3,h4,h5,h6';
 const refOf = node => node.dataset.wikiLink ?? node.dataset.wikiEmbed;
 const linkSources = new WeakMap();
+const foldKeys = new WeakMap();
+const maxExpandedChars = 16 * 1024 * 1024;
+
+export function rememberWikiFolds(view) {
+  if (!view.wikiFolds) return;
+  for (const d of view.content.querySelectorAll('.wiki-note details')) {
+    const key = foldKeys.get(d);
+    if (key) view.wikiFolds.set(key, { open: d.open, initial: d.dataset.default });
+  }
+}
+
+function restoreFolds(fragment, instance, view) {
+  const counts = new Map();
+  for (const d of fragment.querySelectorAll('details')) {
+    const title = JSON.stringify([d.parentElement?.dataset.callout, d.querySelector(':scope > summary')?.textContent]);
+    const n = counts.get(title) || 0;
+    counts.set(title, n + 1);
+    const key = JSON.stringify([instance, title, n]);
+    foldKeys.set(d, key);
+    const old = view.wikiFolds.get(key);
+    if (old && old.initial === d.dataset.default) d.open = old.open;
+  }
+}
+
 function fileHref(path, host) {
   const target = path.replace(/\\/g, '/').split('/');
   const base = dirname(host).replace(/\\/g, '/').split('/');
@@ -17,6 +42,31 @@ function fileHref(path, host) {
     return './' + '../'.repeat(base.length - i) + target.slice(i).map(encodeURIComponent).join('/');
   }
   return encodeURI(path.replace(/\\/g, '/')).replace(/#/g, '%23').replace(/\?/g, '%3F');
+}
+
+export function exportWikiLinks(content, source, output) {
+  for (const link of content.querySelectorAll('a[data-wiki-link], .wiki-note a[href]')) {
+    if (link.closest('svg') || link.classList.contains('wiki-missing')) continue;
+    const [p, fragment] = splitHash(link.getAttribute('href') || '');
+    const path = p ? toLocalPath(p, dirname(source)) : source;
+    if (!path) continue;
+    if (fragment && pathKey(path) === pathKey(source)) {
+      let raw = fragment;
+      try { raw = decodeURIComponent(fragment); } catch { /* 原文 */ }
+      const target = documentAnchor(content, raw);
+      if (target) {
+        if (!target.id) target.id = 'postil-anchor-' + crypto.randomUUID();
+        link.setAttribute('href', '#' + encodeURIComponent(target.id));
+        continue;
+      }
+    }
+    if (p) {
+      let href = fileHref(path, output || source);
+      if (/^[a-z]:\//i.test(href)) href = 'file:///' + href;
+      else if (href.startsWith('//')) href = 'file:' + href;
+      link.setAttribute('href', href + (fragment ? '#' + fragment : ''));
+    }
+  }
 }
 
 function fragmentOf(dom, part) {
@@ -42,7 +92,30 @@ function fragmentOf(dom, part) {
 
 // 外部文档的锚点及源码行号属于被引用的文件。它的标题不进入宿主大纲，普通相对链接仍从原目录打开。
 function localize(fragment, path, host) {
+  // 独立命名同一 SVG 内的定义及引用，重复嵌入也不会与宿主串色。
+  for (const svg of fragment.querySelectorAll('svg')) {
+    if (svg.parentElement?.closest('svg')) continue;
+    const ids = new Map();
+    for (const el of [svg, ...svg.querySelectorAll('[id]')]) {
+      if (el.id) ids.set(el.id, 'postil-svg-' + crypto.randomUUID());
+    }
+    if (!ids.size) continue;
+    for (const el of [svg, ...svg.querySelectorAll('*')]) {
+      if (el.id) el.id = ids.get(el.id);
+      for (const attr of el.attributes) {
+        if (attr.localName === 'href' && attr.value.startsWith('#') && ids.has(attr.value.slice(1))) {
+          attr.value = '#' + ids.get(attr.value.slice(1));
+        } else if (attr.value.includes('url(')) {
+          attr.value = attr.value.replace(/url\(\s*(['"]?)#([^)'"\s]+)\1\s*\)/g,
+            (url, quote, id) => ids.has(id) ? 'url(#' + ids.get(id) + ')' : url);
+        } else if (['aria-labelledby', 'aria-describedby'].includes(attr.name)) {
+          attr.value = attr.value.split(/\s+/).map(id => ids.get(id) || id).join(' ');
+        }
+      }
+    }
+  }
   for (const link of fragment.querySelectorAll('a[href]:not([data-wiki-link])')) {
+    if (link.closest('svg')) continue;
     const href = link.getAttribute('href');
     const [p, h] = splitHash(href);
     const local = p ? toLocalPath(p, dirname(path)) : path;
@@ -57,7 +130,8 @@ function localize(fragment, path, host) {
     h.replaceWith(el);
   }
   for (const el of fragment.querySelectorAll('[id],[name],[data-line],[data-src-line],[data-key],[data-act],[data-welcome-act]')) {
-    for (const attr of ['id', 'name', 'data-line', 'data-line-end', 'data-src-line', 'data-key', 'data-act', 'data-welcome-act']) el.removeAttribute(attr);
+    if (!el.closest('svg')) el.removeAttribute('id');
+    for (const attr of ['name', 'data-line', 'data-line-end', 'data-src-line', 'data-key', 'data-act', 'data-welcome-act']) el.removeAttribute(attr);
   }
 }
 
@@ -87,9 +161,15 @@ export async function populateWiki(view, sequence) {
   const root = workspace || dirname(source).replace(/^([a-z]:)$/i, '$1\\');
   const current = () => !view.disposed && sequence === view.renderSeq;
   const reads = new Map(), watchRefs = new Map();
+  const lookups = new Map();
+  // 分屏编辑会重绘宿主。暂停期间沿用已显示的引用快照，手动重载可显式清除。
+  const previous = view.wikiSnapshot;
+  const paused = settings.follow?.autoReload === false && previous?.source === source &&
+    previous.root === root && previous.workspace === workspace ? previous : null;
+  view.wikiFolds ??= new Map();
   let expanded = 0, expandedChars = 0;
   const hostText = view.text();
-  async function populate(parent, path, ancestors) {
+  async function populate(parent, path, ancestors, instance) {
     const nodes = [...parent.querySelectorAll(selector)];
     if (!nodes.length || !current()) return;
     const context = { root, source: path, search: !!workspace };
@@ -97,11 +177,40 @@ export async function populateWiki(view, sequence) {
     const names = [...new Set(nodes.map(n => splitHash(refOf(n))[0]).filter(Boolean))];
     let targets;
     try {
-      targets = names.length ? await invoke('wiki_resolve', { ...context, names }) : {};
+      const args = { ...context, names };
+      const group = JSON.stringify(args);
+      if (names.length && !lookups.has(group)) {
+        const result = paused?.lookups.get(group) || await invoke('wiki_lookup', args);
+        if (paused && !paused.lookups.has(group)) {
+          for (const old of paused.lookups.values()) {
+            if (old.args.source !== path) continue;
+            for (const name of names) if (Object.hasOwn(old.targets, name)) result.targets[name] = old.targets[name];
+          }
+        }
+        lookups.set(group, { args, ...result });
+      }
+      targets = lookups.get(group)?.targets || {};
+      if (!current()) return;
+      // 先让后端确认新增依赖已登记，再读取首次快照。
+      view.wikiPaths ??= new Set();
+      let added = false;
+      for (const node of nodes.filter(n => n.hasAttribute('data-wiki-embed'))) {
+        const hit = targets[splitHash(refOf(node))[0]];
+        if (hit?.path && pathKey(hit.path) !== pathKey(source) && !view.wikiPaths.has(hit.path)) {
+          view.wikiPaths.add(hit.path);
+          added = true;
+        }
+      }
+      if (added) {
+        await view.hooks.watchEmbeds();
+        const images = names.filter(n => targets[n]?.image);
+        if (images.length) Object.assign(targets, await invoke('wiki_resolve', { ...context, names: images }));
+      }
     } catch (error) {
       if (current()) nodes.forEach(n => problem(n, String(error)));
       return;
     }
+    const occurrences = new Map();
     for (const node of nodes) {
       if (!current()) return;
       const [name, part] = splitHash(refOf(node));
@@ -139,20 +248,25 @@ export async function populateWiki(view, sequence) {
       if (ancestors.has(identity)) { problem(node, '循环嵌入'); continue; }
       if (ancestors.size > 8 || ++expanded > 128) { problem(node, '嵌入层数或数量超过上限'); continue; }
       try {
+        if (expandedChars > maxExpandedChars) throw new Error('嵌入内容总量超过上限，请直接打开阅读');
         let text;
         if (key === pathKey(source)) text = hostText;
         else {
           watchRefs.set(watchKey, hit.path);
-          if (!reads.has(key)) reads.set(key, invoke('wiki_read', { root, path: hit.path }));
+          if (!reads.has(key)) reads.set(key, paused?.reads.get(key) || invoke('wiki_read', { root, path: hit.path }));
           text = await reads.get(key);
         }
         if (!current()) return;
         expandedChars += text.length;
-        if (expandedChars > 16 * 1024 * 1024) throw new Error('嵌入内容总量超过上限，请直接打开阅读');
+        if (expandedChars > maxExpandedChars) throw new Error('嵌入内容总量超过上限，请直接打开阅读');
         const fragment = fragmentOf(renderMarkdown(text, dirname(hit.path), true), part);
         localize(fragment, hit.path, source);
         const chain = new Set(ancestors).add(identity);
-        await populate(fragment, hit.path, chain);
+        const count = occurrences.get(identity) || 0;
+        occurrences.set(identity, count + 1);
+        const child = [...instance, [identity, count]];
+        restoreFolds(fragment, child, view);
+        await populate(fragment, hit.path, chain, child);
         if (!current()) return;
         node.classList.add('wiki-note');
         node.replaceChildren(fragment);
@@ -161,11 +275,38 @@ export async function populateWiki(view, sequence) {
       }
     }
   }
-  await populate(view.content, source, new Set([pathKey(source) + '#']));
+  await populate(view.content, source, new Set([pathKey(source) + '#']), [pathKey(source)]);
   if (!current()) return;
   view.wikiRefs = watchRefs;
+  view.wikiSnapshot = { source, root, workspace, lookups, reads };
   view.wikiPaths = new Set(watchRefs.values());
+  const liveFolds = new Set([...view.content.querySelectorAll('.wiki-note details')].map(d => foldKeys.get(d)));
+  for (const key of view.wikiFolds.keys()) if (!liveFolds.has(key)) view.wikiFolds.delete(key);
   view.hooks.changed(view, false);
+  // 只对正在阅读的文档核对目录时间，变化时才重新解析名称。一次只运行一轮。
+  async function checkNames() {
+    if (!current()) return;
+    try {
+      if (view.visible() && settings.follow?.autoReload !== false) {
+        const known = Object.assign({}, ...Array.from(lookups.values(), group => group.directories));
+        const changed = await invoke('wiki_changed_dirs', { root, known });
+        for (const lookup of lookups.values()) {
+          if (!current() || settings.follow?.autoReload === false) break;
+          if (!changed.some(dir => Object.hasOwn(lookup.directories, dir))) continue;
+          const next = await invoke('wiki_lookup', lookup.args);
+          if (!current() || settings.follow?.autoReload === false) break;
+          if (lookup.args.names.some(n => next.targets[n]?.path !== lookup.targets[n]?.path ||
+              next.targets[n]?.error !== lookup.targets[n]?.error)) {
+            view.update();
+            return;
+          }
+          lookup.directories = next.directories;
+        }
+      }
+    } catch { /* 目录暂时离线，下轮继续检查 */ }
+    if (current()) view.wikiTimer = setTimeout(checkNames, 1500);
+  }
+  if (lookups.size) view.wikiTimer = setTimeout(checkNames, 1500);
   view.map.invalidate();
   view.markLayout();
   view.watchDiagrams();

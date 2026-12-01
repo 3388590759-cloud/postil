@@ -17,7 +17,7 @@ export async function showHealth(view) {
     buttons: [{ id: 'close', label: '关闭' }], cancel: 'close' });
   let selected = null;
   async function inspect() {
-    const report = await invoke('document_health', { path, text });
+    const report = await invoke('document_health', { path, text, workspace: view.hooks.workspace() });
     status.textContent = report.issues.length
       ? report.summary.errors + ' 个错误，' + report.summary.warnings + ' 个警告'
       : '校验通过，未发现问题。';

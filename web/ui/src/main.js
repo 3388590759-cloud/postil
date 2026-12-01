@@ -266,11 +266,23 @@ function docsChanged({ paths, welcomeReset }) {
   for (const p of paths || []) notifyMergeDiskChanged(p);
   const keys = new Set((paths || []).map(pathKey));
   for (const t of mgr.tabs) {
-    if (t.view?.wikiPaths?.size && !keys.has(pathKey(t.path)) && [...t.view.wikiPaths].some(p => keys.has(pathKey(p)))) t.view.update();
+    const view = t.view;
+    const embedChanged = view?.wikiPaths?.size && [...view.wikiPaths].some(p => keys.has(pathKey(p)));
+    if (embedChanged) view.wikiPending = true;
+    const refreshEmbed = () => {
+      if (!view?.disposed && view?.wikiPending && settings.follow?.autoReload !== false) {
+        view.wikiPending = false;
+        view.update();
+      }
+    };
+    if (!keys.has(pathKey(t.path))) { if (embedChanged) refreshEmbed(); continue; }
     if (!t.view || !t.path || !keys.has(pathKey(t.path))) continue;
     if (welcomeReset && t.view.isWelcome()) t.view.cmts.clearHistory();
     if (!t.view.data && !t.view.visible()) t.el.classList.add('follow-unread');
-    t.view.checkExternal({ reason: 'watch' });
+    const seq = view.renderSeq;
+    view.checkExternal({ reason: 'watch' }).then(() => {
+      if (embedChanged && view.renderSeq === seq) refreshEmbed();
+    });
   }
 }
 
@@ -337,7 +349,9 @@ async function manualReload(v) {
     // 读到磁盘正文之后才丢弃：文件不在或读不出时草稿保留、仍可保存
     discard = true;
   }
+  v.wikiSnapshot = null;
   const changed = await v.checkExternal({ force: true, discard, reason: 'manual' });
+  if (!v.disposed && !changed && v.wikiReady) { v.update(); await v.wikiReady; }
   if (isSettingsPath(v.tab.path)) return changed;
   if (changed) toast('已重新加载', { ms: 1400 });
   else if (!v.externalState) toast('已是最新版本', { ms: 1400 });
@@ -500,6 +514,7 @@ onSettings(() => {
   for (const t of mgr.tabs) {
     if (!t.view) continue;
     t.view.applySettings();
+    if (resumed && t.view.wikiReady) t.view.update();
     if (resumed && !t.view.dirty && (t.view.data || t.view.error)) t.view.checkExternal({ reason: 'resume' });
     if (storageChanged && t.view.data && !t.view.dirty) t.view.cmts.load({ detectRemoved: true });
     if (agentNamesChanged && t.view.data) t.view.cmts.rail.update();

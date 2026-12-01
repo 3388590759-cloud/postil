@@ -1501,7 +1501,7 @@ impl PostilMcp {
         let doc = validate_doc_path(raw_path, true)?;
         let data = docs::read_doc(&doc.to_string_lossy(), None)?;
 
-        let result = crate::headless::validate_snapshot(&doc, &data.text)?;
+        let result = crate::headless::validate_snapshot(&doc, &data.text, None)?;
         serde_json::to_value(result).map_err(|e| e.to_string())
     }
 

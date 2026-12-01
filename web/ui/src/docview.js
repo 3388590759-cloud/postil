@@ -18,7 +18,7 @@ import { choose } from './dialog.js';
 import { captureAnchor, restoreAnchor, captureSourceAnchor, restoreSourceAnchor } from './follow.js';
 import { ChangeMarks } from './changes.js';
 import { appearance } from './appearance.js';
-import { populateWiki, wikiDestination } from './wiki.js';
+import { populateWiki, rememberWikiFolds, wikiDestination } from './wiki.js';
 
 const { morphdom } = window.PostilV;
 
@@ -602,6 +602,7 @@ export class DocView {
   // ---------- 渲染 ----------
   /** 首次渲染：整篇替换，然后按记住的行号 / 命令行行号 / 跨文档锚点定位 */
   render() {
+    rememberWikiFolds(this);
     this.cancelRefresh();
     this.map.invalidate();
     this.sync.clearCursor();
@@ -671,6 +672,7 @@ export class DocView {
 
   /** 增量渲染：新内容和页面逐节点比对（morphdom），只改变化的部分；anchor 存在时按锚点块保持阅读位置（F6-02） */
   update({ anchor = null, previous = null } = {}) {
+    rememberWikiFolds(this);
     this.cancelRefresh();
     if (!this.data || this.error) { this.render(); return; }
     // 大文档没有渲染：只更新字数统计，不要因为编辑重新定位
@@ -705,6 +707,8 @@ export class DocView {
   }
 
   afterContent() {
+    clearTimeout(this.wikiTimer);
+    this.wikiPending = false;
     this.map.invalidate();
     this.markLayout();
     this.watchDiagrams();
@@ -714,6 +718,8 @@ export class DocView {
       this.wikiReady = populateWiki(this, this.renderSeq);
     } else {
       this.wikiReady = null;
+      this.wikiFolds = null;
+      this.wikiSnapshot = null;
       this.wikiRefs = null;
       if (this.wikiPaths?.size) { this.wikiPaths.clear(); this.hooks.changed(this, false); }
     }
@@ -1700,6 +1706,7 @@ export class DocView {
   }
 
   dispose() {
+    clearTimeout(this.wikiTimer);
     this.marks.dispose();
     this.disposed = true;
     this.reloadSeq++;

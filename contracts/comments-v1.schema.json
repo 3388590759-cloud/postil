@@ -71,6 +71,7 @@
         "endLine": { "type": "integer", "minimum": 1, "description": "原文结束的源码行" },
         "heading": { "type": ["string", "null"], "description": "原文所属的标题" },
         "blockHash": { "type": ["string", "null"], "description": "原文所在块的指纹（块文字的 FNV-1a 32 位，十六进制）" },
+        "embedded": { "type": "boolean", "description": "含嵌入文档时记录选区是否涉及嵌入。涉及嵌入的建议不能写回宿主。" },
         "element": { "oneOf": [{ "$ref": "#/$defs/element" }, { "type": "null" }] }
       }
     },

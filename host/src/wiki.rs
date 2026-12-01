@@ -49,7 +49,30 @@ fn relative(name: &str) -> Option<PathBuf> {
     if note(&path) || is_image(&path) { Some(path) } else { Some(PathBuf::from(format!("{}.md", path.display()))) }
 }
 
-fn resolve(root: &Path, source: &Path, names: Vec<String>, search: bool) -> Result<HashMap<String, Target>, String> {
+type Directories = HashMap<PathBuf, Option<std::time::SystemTime>>;
+
+fn directory_time(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path).ok().filter(|m| m.is_dir())?.modified().ok()
+}
+
+// 路径尚不存在时，最近的现存祖先会在下一级目录创建时变化。
+fn track_parent(path: &Path, root: &Path, dirs: &mut Option<&mut Directories>) {
+    let Some(dirs) = dirs.as_deref_mut() else { return };
+    for ancestor in path.ancestors() {
+        if dirs.contains_key(ancestor) { break; }
+        if let Ok(real) = ancestor.canonicalize() {
+            if !real.starts_with(root) { break; }
+            dirs.entry(real.clone()).or_insert_with(|| directory_time(&real));
+            if real == root { break; }
+        }
+    }
+}
+
+pub(crate) fn resolve(root: &Path, source: &Path, names: Vec<String>, search: bool) -> Result<HashMap<String, Target>, String> {
+    lookup(root, source, names, search, None)
+}
+
+fn lookup(root: &Path, source: &Path, names: Vec<String>, search: bool, mut dirs_read: Option<&mut Directories>) -> Result<HashMap<String, Target>, String> {
     let root = root.canonicalize().map_err(|_| "工作区文件夹不存在")?;
     let dir = source.parent().and_then(|p| p.canonicalize().ok()).filter(|p| p.starts_with(&root));
     let mut result = HashMap::new();
@@ -59,7 +82,12 @@ fn resolve(root: &Path, source: &Path, names: Vec<String>, search: bool) -> Resu
             result.insert(name, Target::Error { error: "双链需要工作区内的相对路径".into() });
             continue;
         };
-        let direct = dir.as_ref().and_then(|p| found(&p.join(&rel), &root)).or_else(|| found(&root.join(&rel), &root));
+        let mut direct_at = |base: &Path| {
+            let candidate = base.join(&rel);
+            if let Some(parent) = candidate.parent() { track_parent(parent, &root, &mut dirs_read); }
+            found(&candidate, &root)
+        };
+        let direct = dir.as_deref().and_then(&mut direct_at).or_else(|| direct_at(&root));
         if let Some(target) = direct {
             result.insert(name, target);
         } else if search && rel.components().all(|c| matches!(c, Component::Normal(_))) {
@@ -73,6 +101,9 @@ fn resolve(root: &Path, source: &Path, names: Vec<String>, search: bool) -> Resu
     if missing.is_empty() { return Ok(result); }
     let mut dirs = vec![root.clone()];
     while let Some(dir) = dirs.pop() {
+        if let Some(stamps) = dirs_read.as_deref_mut() {
+            stamps.entry(dir.clone()).or_insert_with(|| directory_time(&dir));
+        }
         let Ok(entries) = fs::read_dir(dir) else { continue };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -101,6 +132,30 @@ fn resolve(root: &Path, source: &Path, names: Vec<String>, search: bool) -> Resu
         result.entry(key).or_insert_with(|| Target::Error { error: "找不到工作区内的文件".into() });
     }
     Ok(result)
+}
+
+#[derive(serde::Serialize)]
+pub struct Lookup { targets: HashMap<String, Target>, directories: Directories }
+
+#[tauri::command]
+pub async fn wiki_lookup(root: String, source: String, names: Vec<String>, search: bool) -> Result<Lookup, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut directories = Directories::new();
+        let targets = lookup(Path::new(&root), Path::new(&source), names, search, Some(&mut directories))?;
+        Ok(Lookup { targets, directories })
+    }).await.map_err(|e| e.to_string())?
+}
+
+// 一轮只核对一次各目录的元数据，目录项变动后前端才重做受影响的名称查找。
+#[tauri::command]
+pub async fn wiki_changed_dirs(root: String, known: Directories) -> Result<Vec<PathBuf>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = Path::new(&root).canonicalize().map_err(|_| "工作区文件夹不存在")?;
+        Ok(known.into_iter().filter_map(|(path, stamp)| {
+            (path.starts_with(&root) && !path.components().any(|p| p == Component::ParentDir)
+                && directory_time(&path) != stamp).then_some(path)
+        }).collect())
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

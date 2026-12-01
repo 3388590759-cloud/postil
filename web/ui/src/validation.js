@@ -14,8 +14,20 @@ export function documentAnchors(tokens) {
       }
     }
   }
-  for (const t of tokens) {
+  const headings = [];
+  for (const [i, t] of tokens.entries()) {
     if (t.attrGet('id')) ids.add(t.attrGet('id'));
+    if (t.type === 'heading_open') {
+      while (headings.length && headings.at(-1).tag >= t.tag) headings.pop();
+      const label = (tokens[i + 1]?.children || []).filter(c => c.type === 'text' || c.type === 'code_inline').map(c => c.content).join('');
+      const names = [...new Set([t.attrGet('id'), slugify(label)])].filter(Boolean);
+      const paths = [...names];
+      for (const parent of headings.at(-1)?.paths || []) {
+        for (const name of names) paths.push(parent + '#' + name);
+      }
+      for (const path of paths) ids.add(path);
+      headings.push({ tag: t.tag, paths });
+    }
     if (t.type === 'html_block') collectHtml(t.content);
     if (t.type === 'inline') {
       for (const child of t.children) if (child.type === 'html_inline') collectHtml(child.content);
@@ -26,15 +38,17 @@ export function documentAnchors(tokens) {
 
 function renderInputs(path, text, issues) {
   let anchors = [];
-  const diagrams = [], maths = [], literalRanges = [];
+  const diagrams = [], maths = [], literalRanges = [], wikiRefs = [];
   if (/\.(mmd|mermaid)$/i.test(path)) {
     diagrams.push({ line: 1, code: text.replace(/\r\n?/g, '\n') });
   } else if (/\.(md|markdown|mdown|mkd|mkdn|mdx)$/i.test(path)) {
     const lines = text.split(/\r\n?|\n/);
     const tokens = parseMarkdown(text);
     anchors = documentAnchors(tokens);
+    let row = 0;
     for (const t of tokens) {
-      let line = (t.map?.[0] ?? 0) + 1;
+      if (t.type === 'tr_open') row = t.map?.[0] ?? 0;
+      let line = (t.map?.[0] ?? row) + 1;
       if (t.type === 'fence') {
         const bodyLines = (t.content.match(/\n/g) || []).length + Number(!!t.content && !t.content.endsWith('\n'));
         if (t.map[1] - t.map[0] < bodyLines + 2) {
@@ -61,6 +75,8 @@ function renderInputs(path, text, issues) {
         maths.push({ line: firstBody ? line : line + 1, tex: t.content, display: true });
       } else if (t.type === 'inline') {
         for (const child of t.children || []) {
+          const ref = child.attrGet('data-wiki-embed') ?? child.attrGet('data-wiki-link');
+          if (ref) wikiRefs.push({ target: ref, line });
           if (child.type === 'math_inline' || child.type === 'math_block') {
             const input = child.type === 'math_inline' ? inlineMathInput(child.content) : { tex: child.content, display: true };
             maths.push({ line: (child.meta?.sourceLine ?? line - 1) + 1, ...input });
@@ -71,12 +87,12 @@ function renderInputs(path, text, issues) {
       }
     }
   }
-  return { diagrams, maths, literalRanges, anchors };
+  return { diagrams, maths, literalRanges, anchors, wikiRefs };
 }
 
 export async function validateRenderInMemory(path, text) {
   const issues = [];
-  const { diagrams: mmBlocks, maths, literalRanges, anchors } = renderInputs(path, text, issues);
+  const { diagrams: mmBlocks, maths, literalRanges, anchors, wikiRefs } = renderInputs(path, text, issues);
   if (mmBlocks.length) {
     try {
       const mm = await ensureMermaid();
@@ -123,5 +139,5 @@ export async function validateRenderInMemory(path, text) {
       }
     }
   }
-  return { checked: true, issues, literalRanges, anchors };
+  return { checked: true, issues, literalRanges, anchors, wikiRefs };
 }

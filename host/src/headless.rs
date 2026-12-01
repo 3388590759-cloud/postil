@@ -26,14 +26,17 @@ pub struct RenderReport {
     #[serde(default)]
     pub anchors: HashSet<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wiki_refs: Vec<validate::WikiRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anchor_sets: Vec<HashSet<String>>,
 }
 
 impl RenderReport {
-    pub fn finish(mut self, path: &Path, text: &str) -> Result<validate::ValidateResult, String> {
+    pub fn finish(mut self, path: &Path, text: &str, workspace: Option<&Path>) -> Result<validate::ValidateResult, String> {
         if !self.checked { return Err(self.error.unwrap_or_else(|| "渲染校验未完成".into())); }
         // 掩掉解析器识别出的完整区块，保留行号供链接、标题和脚注诊断使用。
-        if self.literal_ranges.is_empty() { return validate::validate_document(path, text, self.issues, &self.anchors, linked_anchors); }
+        let refs = (workspace, self.wiki_refs.as_slice());
+        if self.literal_ranges.is_empty() { return validate::validate_document(path, text, self.issues, &self.anchors, refs, linked_anchors); }
         self.literal_ranges.sort_unstable();
         let mut ranges = self.literal_ranges.into_iter().peekable();
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -44,7 +47,7 @@ impl RenderReport {
                 if line.ends_with('\n') { masked.push('\n'); }
             } else { masked.push_str(line); }
         }
-        validate::validate_document(path, &masked, self.issues, &self.anchors, linked_anchors)
+        validate::validate_document(path, &masked, self.issues, &self.anchors, refs, linked_anchors)
     }
 }
 
@@ -79,7 +82,7 @@ fn run_worker() -> Result<(), String> {
                 .build();
             if let Err(e) = result {
                 let _ = app.state::<mpsc::Sender<RenderReport>>().send(RenderReport {
-                    checked: false, issues: vec![], literal_ranges: vec![], anchors: HashSet::new(), anchor_sets: vec![], error: Some(format!("后台渲染器无法启动：{e}")),
+                    checked: false, issues: vec![], literal_ranges: vec![], anchors: HashSet::new(), wiki_refs: vec![], anchor_sets: vec![], error: Some(format!("后台渲染器无法启动：{e}")),
                 });
                 app.handle().exit(2);
             }
@@ -126,8 +129,8 @@ fn linked_anchors(docs: Vec<String>) -> Result<Vec<HashSet<String>>, String> {
     Ok(report.anchor_sets)
 }
 
-pub fn validate_snapshot(path: &Path, text: &str) -> Result<validate::ValidateResult, String> {
-    render(&path.to_string_lossy(), text)?.finish(path, text)
+pub fn validate_snapshot(path: &Path, text: &str, workspace: Option<&Path>) -> Result<validate::ValidateResult, String> {
+    render(&path.to_string_lossy(), text)?.finish(path, text, workspace)
 }
 
 // 旧版 MCP 仍会通过已打开的窗口请求渲染报告。
@@ -143,7 +146,7 @@ pub fn validate_cli(path: &str, json: bool) -> i32 {
             return Err(format!("请选择已存在且格式受支持的文档：{path}"));
         }
         let data = crate::docs::read_doc(path, None)?;
-        validate_snapshot(doc, &data.text)
+        validate_snapshot(doc, &data.text, None)
     })();
     let result = match result {
         Ok(result) => result,
