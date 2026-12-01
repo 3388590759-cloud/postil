@@ -4,6 +4,7 @@ import { invoke } from './ipc.js';
 
 export const settings = {
   general: { language: 'system' },
+  plantuml: { mode: 'off', jar: '', server: '', approvedServer: '' },
   editor: { wordWrap: true, autoSave: 'off', autoSaveDelay: 1000 },
   comments: { storage: 'sidecar', author: '', promptTemplate: '' },
   follow: { autoReload: true, newFile: 'notify', jumpToFirst: false, snapshotCount: 50, snapshotDays: 30 },

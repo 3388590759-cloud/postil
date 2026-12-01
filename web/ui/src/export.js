@@ -739,7 +739,7 @@ export async function buildExportHtml(v, hooks = {}, output = null) {
     exportWikiLinks(clone, v.tab.path, output);
     for (const block of clone.querySelectorAll('.mermaid-block')) {
       const result = block.querySelector(':scope > .mermaid-svg');
-      if (block.dataset.rendered !== theme + '|light' || !result?.querySelector(':scope > svg, :scope > .mermaid-syntax')) {
+      if (block.dataset.rendered !== theme + '|light' || !result?.querySelector(':scope > svg, :scope > .mermaid-syntax, :scope > .chart-fallback')) {
         throw new Error('第 ' + (Number(block.dataset.line || 0) + 1) + ' 行图表尚未绘制完成');
       }
     }

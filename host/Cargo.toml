@@ -1,6 +1,6 @@
 [package]
 name = "postil"
-version = "0.7.9"
+version = "0.7.10"
 description = "Postil：Markdown 阅读、页边批注与 AI 协作"
 license = "GPL-3.0-only"
 edition = "2021"
@@ -20,7 +20,9 @@ tauri-plugin-dialog = "2.7"
 tauri-plugin-opener = "2.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["net", "io-util", "time", "rt", "sync"] }
+tokio = { version = "1", features = ["net", "io-util", "time", "rt", "sync", "process", "macros"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
+flate2 = "1"
 encoding_rs = "0.8"
 chardetng = "0.1"
 # 监视批注文件（F4.3），之后 F6 的文件跟随也用它

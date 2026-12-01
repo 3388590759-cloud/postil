@@ -12,6 +12,7 @@ import { lightboxKey, lightboxOpen, lightboxState, closeLightbox, copyImage, use
 import { ask, choose, dialogOpen, dialogState, answerDialog } from './dialog.js';
 import { mergeOpen, mergeState, mergeAct, notifyMergeDiskChanged } from './merge.js';
 import { settings, refreshSettings, onSettings, setSettings } from './settings.js';
+import { configurePlantuml } from './charts.js';
 import { loadEditor } from './editor.js';
 import { saveView, ENCODE_TARGETS } from './save.js';
 import { VERSION } from './version.js';
@@ -501,7 +502,11 @@ function newComment() {
   composer.shortcut(v);
 }
 
+let lastPlantuml = JSON.stringify(settings.plantuml);
 onSettings(() => {
+  const nextPlantuml = JSON.stringify(settings.plantuml);
+  const plantChanged = nextPlantuml !== lastPlantuml;
+  lastPlantuml = nextPlantuml;
   const autoNow = !settings.follow || settings.follow.autoReload !== false;
   const resumed = !lastAutoReload && autoNow;
   lastAutoReload = autoNow;
@@ -514,6 +519,13 @@ onSettings(() => {
   for (const t of mgr.tabs) {
     if (!t.view) continue;
     t.view.applySettings();
+    if (plantChanged) {
+      for (const block of t.view.content.querySelectorAll('[data-chart="plantuml"]')) {
+        delete block.dataset.rendered;
+        block.querySelector(':scope > .mermaid-svg')?.replaceChildren();
+      }
+      t.view.rerenderDiagrams();
+    }
     if (resumed && t.view.wikiReady) t.view.update();
     if (resumed && !t.view.dirty && (t.view.data || t.view.error)) t.view.checkExternal({ reason: 'resume' });
     if (storageChanged && t.view.data && !t.view.dirty) t.view.cmts.load({ detectRemoved: true });
@@ -943,6 +955,7 @@ function mainMenu() {
     { label: '自动重载', checked: !settings.follow || settings.follow.autoReload !== false, action: () => runCommand('autoReload') },
     { sep: true },
     { label: '设为默认打开方式…', action: () => runCommand('fileTypes') },
+    { label: 'PlantUML 渲染…', action: () => configurePlantuml().catch(e => toast(String(e), { error: true })) },
     { label: '帮助…', note: '欢迎文档 · 快捷键', action: () => runCommand('help') },
     { sep: true },
     { label: '关于 Postil', action: () => runCommand('about') },

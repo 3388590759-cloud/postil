@@ -33,6 +33,7 @@ pub fn defaults() -> Value {
             "snapshotCount": 50,
             "snapshotDays": 30
         },
+        "plantuml": { "mode": "off", "jar": "", "server": "", "approvedServer": "" },
         "appearance": {
             // 主题（F12-01、F12-05）：postil 默认主题 · report 正式报告；更新版本加的主题名原样保留，页面不认识时按默认主题显示
             "theme": "postil",
@@ -114,6 +115,18 @@ pub fn sanitize(v: &mut Value) {
     let def = defaults();
     let mut out = def.clone();
     merge(&mut out, v);
+    if !out["plantuml"].is_object() {
+        out["plantuml"] = def["plantuml"].clone();
+    }
+    let plant = &mut out["plantuml"];
+    if !matches!(plant["mode"].as_str(), Some("off" | "local" | "server")) {
+        plant["mode"] = json!("off");
+    }
+    for key in ["jar", "server", "approvedServer"] {
+        if !plant[key].is_string() {
+            plant[key] = json!("");
+        }
+    }
     if !out["general"].is_object() {
         out["general"] = def["general"].clone();
     }

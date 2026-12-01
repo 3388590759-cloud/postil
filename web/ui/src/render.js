@@ -262,6 +262,9 @@ export function isMathFence(lang, code) {
   return lang === 'math' || lang === 'katex' || (lang === 'tex' && /\\\w/.test(code));
 }
 
+const chartKinds = new Map(Object.entries({ dot: 'dot', graphviz: 'dot', markmap: 'markmap',
+  echarts: 'echarts', plantuml: 'plantuml', puml: 'plantuml' }));
+
 function fenceRenderer(tokens, idx, options, env) {
   const t = tokens[idx];
   const info = (t.info || '').trim();
@@ -270,13 +273,15 @@ function fenceRenderer(tokens, idx, options, env) {
   // 结束行（不含）：最后一个块里的阅读位置按真实行数换算（linemap.js）
   const end = t.map ? t.map[1] : line + 1;
   let code = t.content;
-  if (lang === 'mermaid') {
+  const kind = env.chartFences !== false && chartKinds.get(lang);
+  if (lang === 'mermaid' || kind) {
     // data-key：增量渲染时按“源码哈希 + 第几次出现”配对，前面插入新图时后面画好的图不用重画
-    const h = hash(code);
+    const h = kind ? hash(kind + '\n' + code) : hash(code);
     const seen = env.postilMm || (env.postilMm = new Map());
     const k = seen.get(h) || 0;
     seen.set(h, k + 1);
-    return `<div class="mermaid-block" data-line="${line}" data-line-end="${end}" data-hash="${h}" data-key="mm-${h}-${k}"><span class="mermaid-src" hidden>${esc(code)}</span><div class="mermaid-svg"></div></div>\n`;
+    const type = kind ? ' data-chart="' + kind + '"' : '';
+    return `<div class="mermaid-block"${type} data-line="${line}" data-line-end="${end}" data-hash="${h}" data-key="mm-${h}-${k}"><span class="mermaid-src" hidden>${esc(code)}</span><div class="mermaid-svg"></div></div>\n`;
   }
   if (isMathFence(lang, code)) {
     return `<div class="math-block" data-line="${line}" data-line-end="${end}" data-tex="${esc(code.trim())}">${renderKatex(code)}</div>\n`;
@@ -405,10 +410,10 @@ export function markdownHeadings(text) {
 }
 
 /** @param fragment true 时返回 DocumentFragment（直接插入或拿去做增量比对，省一次 HTML 解析） */
-export function renderMarkdown(text, baseDir, fragment = false) {
+export function renderMarkdown(text, baseDir, fragment = false, chartFences = true) {
   if (!md) md = createMd();
   sanitizeBase = baseDir || '';
-  const raw = md.render(String(text || ''), {});
+  const raw = md.render(String(text || ''), { chartFences });
   if (!/<table[\s>]/i.test(text)) return DOMPurify.sanitize(raw, fragment ? PURIFY_FRAGMENT : PURIFY);
   const content = DOMPurify.sanitize(raw, PURIFY_FRAGMENT);
   for (const table of content.querySelectorAll('table')) {
@@ -433,5 +438,5 @@ export function renderDocument(text, { kind, lang, baseDir, fragment = false }) 
   for (const m of body.matchAll(/`{3,}/g)) if (m[0].length > longest) longest = m[0].length;
   const fence = '`'.repeat(longest + 1);
   const info = kind === 'mermaid' ? 'mermaid' : (lang || 'text');
-  return renderMarkdown(`${fence}${info}\n${body}\n${fence}\n`, baseDir, fragment);
+  return renderMarkdown(`${fence}${info}\n${body}\n${fence}\n`, baseDir, fragment, false);
 }

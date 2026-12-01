@@ -1,0 +1,40 @@
+// One worker per reading window. esbuild splits each engine into its own local module.
+let viz;
+async function draw({ kind, code, scheme }) {
+  const dark = scheme === 'dark';
+  if (kind === 'dot') {
+    const { instance } = await import('@viz-js/viz');
+    viz ??= await instance();
+    const ink = dark ? '#e9edf2' : '#253043';
+    const attrs = { color: ink, fontcolor: ink, fontname: 'sans-serif', fontsize: 14 };
+    return viz.renderString(code, { format: 'svg', graphAttributes: { ...attrs, bgcolor: 'transparent' },
+      nodeAttributes: attrs, edgeAttributes: attrs });
+  }
+  if (kind === 'markmap') {
+    const { parse } = await import('@markmap/parse');
+    const mm = await import('@markmap/render');
+    const { root, frontmatter } = parse(code);
+    const measurer = mm.createCanvasMeasurer(new OffscreenCanvas(1, 1).getContext('2d'));
+    const { options } = mm.resolveRenderOptions({ measurer,
+      plugins: [mm.basicContent, mm.createImageContent({ allow: () => false }), mm.noteContent] }, frontmatter.markmap);
+    return mm.toSVGString(mm.renderTree(root, options), { padding: 10, colorScheme: scheme });
+  }
+  if (kind === 'echarts') {
+    const opt = JSON.parse(code);
+    if (!opt || typeof opt !== 'object' || Array.isArray(opt)) throw new Error('配置必须是 JSON 对象');
+    const ec = await import('echarts');
+    ec.setPlatformAPI({ createCanvas: () => new OffscreenCanvas(1, 1),
+      loadImage: () => { throw new Error('离线图表不加载外部图片'); } });
+    const chart = ec.init(null, dark ? 'dark' : null, { renderer: 'svg', ssr: true, width: 720, height: 400 });
+    try {
+      chart.setOption(opt);
+      return chart.renderToSVGString({ useViewBox: true, cssAnimation: false });
+    } finally { chart.dispose(); }
+  }
+  throw new Error('不支持的图表类型');
+}
+
+self.onmessage = async ({ data }) => {
+  try { self.postMessage({ svg: await draw(data) }); }
+  catch (e) { self.postMessage({ error: e.message || String(e) }); }
+};

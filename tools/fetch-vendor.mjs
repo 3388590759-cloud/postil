@@ -67,6 +67,14 @@ const editor = esbuild.buildSync({
 });
 
 // Mermaid（按需加载）
+const charts = esbuild.buildSync({
+  entryPoints: [path.join(web, 'vendor-src', 'charts.mjs')], bundle: true, minify: true,
+  format: 'esm', splitting: true, conditions: ['worker'], target: ['chrome110', 'safari16'],
+  define: { 'process.env.NODE_ENV': '"production"' }, charset: 'utf8', legalComments: 'none',
+  outdir: path.join(out, 'charts'), entryNames: 'worker', chunkNames: '[name]-[hash]',
+  absWorkingDir: web, metafile: true,
+});
+
 fs.copyFileSync(path.join(nm, 'mermaid', 'dist', 'mermaid.min.js'), path.join(out, 'mermaid.min.js'));
 
 // KaTeX：样式 + woff2 字体（浏览器优先用 woff2，其他格式不会被请求）
@@ -91,7 +99,7 @@ const pkgOf = (p) => {
   const m = /^(.*node_modules\/((?:@[^/]+\/)?[^/]+))\//.exec(p.split(path.sep).join('/'));
   return m ? [m[1], m[2]] : [null, null];
 };
-for (const f of [...Object.keys(metafile.inputs), ...Object.keys(editor.metafile.inputs)]) {
+for (const f of [...Object.keys(metafile.inputs), ...Object.keys(editor.metafile.inputs), ...Object.keys(charts.metafile.inputs)]) {
   const [dir] = pkgOf(f);
   if (dir) pkgDirs.add(path.resolve(web, dir));
 }
@@ -114,10 +122,12 @@ for (const dir of [...pkgDirs].sort()) {
   const names = fs.readdirSync(dir).filter((n) => fs.statSync(path.join(dir, n)).isFile());
   const files = names.filter((n) => /^(UN)?(LICEN[CS]E|COPYING|NOTICE)/i.test(n)).sort();
   let text = files.map((f) => fs.readFileSync(path.join(dir, f), 'utf8').trim()).join('\n\n');
-  if (!files.length) {
+  if (name === '@viz-js/viz') {
+    text = fs.readFileSync(path.join(web, 'vendor-src', 'licenses', 'viz-js.txt'), 'utf8');
+  } else if (!files.length) {
     // 少数包（如 fastdom）只在 README 的 License 一节里写许可证全文
     const readme = names.find((n) => /^readme(\.|$)/i.test(n));
-    const sec = readme && /^#{1,6}\s*licen[cs]e\s*$([\s\S]*?)(?=^#{1,6}\s|(?![\s\S]))/im.exec(fs.readFileSync(path.join(dir, readme), 'utf8'));
+    const sec = readme && /^(?:#{1,6}\s*licen[cs]e\s*$|licen[cs]e\r?\n=+\s*$)([\s\S]*?)(?=^#{1,6}\s|(?![\s\S]))/im.exec(fs.readFileSync(path.join(dir, readme), 'utf8'));
     if (sec && /copyright/i.test(sec[1])) text = `（摘自 ${name} 的 ${readme}）\n\n${sec[1].trim()}`;
     else { problems.push(`${name}：没有许可证文件`); continue; }
   }
@@ -139,3 +149,4 @@ let total = 0, count = 0;
   }
 })(out);
 console.log(`vendor：${count} 个文件，共 ${(total / 1024 / 1024).toFixed(2)} MB`);
+fs.writeFileSync(path.join(out, 'charts', 'ready'), '1\n');

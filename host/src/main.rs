@@ -21,6 +21,7 @@ mod merge;
 mod model;
 mod paths;
 mod platform;
+mod plantuml;
 mod review;
 mod settings;
 mod store;
@@ -224,6 +225,7 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::backup_remove,
             commands::backup_find,
             commands::get_settings,
+            plantuml::render_plantuml,
             commands::set_settings,
             commands::reload_settings,
             commands::open_welcome,

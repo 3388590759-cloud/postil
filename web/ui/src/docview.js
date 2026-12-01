@@ -77,7 +77,7 @@ function kindOfPath(p) {
 function keepNode(from, to) {
   if (from.nodeType !== 1) return true;
   const cl = from.classList;
-  if (cl.contains('mermaid-block') && from.dataset.rendered && from.dataset.hash === to.dataset.hash &&
+  if (cl.contains('mermaid-block') && from.dataset.rendered && from.dataset.chart === to.dataset.chart && from.dataset.hash === to.dataset.hash &&
       from.querySelector('.mermaid-src')?.textContent === to.querySelector('.mermaid-src')?.textContent) {
     for (const a of ['data-line', 'data-line-end']) {
       const v = to.getAttribute(a);

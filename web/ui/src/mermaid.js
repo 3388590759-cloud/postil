@@ -2,6 +2,7 @@
 // F12-04：图按自然尺寸显示、绝不放大（renderOne 把 viewBox 的宽度写成 width，CSS 只允许等比缩小），
 // 图里的文字与正文同号（14px）；F12-06：配色取当前主题的 --mm-* 变量，明暗切换时一起换
 import { esc } from './util.js';
+import { renderChart } from './charts.js';
 
 let loading = null;
 let configKey = '';
@@ -343,7 +344,7 @@ export function renderMermaidBlocks(list, theme, scheme, retry = false) {
     for (const block of list) {
       if (!block.isConnected) continue;
       if (block.dataset.rendered === key && !(retry && block.querySelector('.mermaid-failed'))) continue;
-      const svg = cache.get(key + '|' + sourceOf(block));
+      const svg = !block.dataset.chart && cache.get(key + '|' + sourceOf(block));
       const target = block.querySelector('.mermaid-svg');
       if (svg && target) {
         showSvg(target, svg);
@@ -361,7 +362,13 @@ export function renderMermaidBlocks(list, theme, scheme, retry = false) {
     for (const b of pending) {
       if (pageKey() !== key) break;
       if (b.dataset.rendered === key && !(retry && b.querySelector('.mermaid-failed'))) continue;
-      if (await renderOne(b, key, scheme)) changed.push(b);
+      const retryChart = () => {
+        delete b.dataset.rendered;
+        const { theme, scheme } = document.documentElement.dataset;
+        return renderMermaidBlocks([b], theme, scheme);
+      };
+      const drawn = b.dataset.chart ? await renderChart(b, key, scheme, pageKey, retryChart) : await renderOne(b, key, scheme);
+      if (drawn) changed.push(b);
     }
     return changed;
   });
