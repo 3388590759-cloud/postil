@@ -23,7 +23,8 @@ def run(exe, work):
     other = root / "other.md"
     svg = '<svg width="50" height="50"><defs><linearGradient id="warm"><stop stop-color="red"/></linearGradient></defs><rect width="50" height="50" fill="url(#warm)"/></svg>'
     original = "# 汇总\n\n汇总结果：合格。 ![[巡检]]\n\n![[巡检]]\n\n![[other]]\n\n![[late]]\n\n" + (
-        "## Daily Report\n\n## C#\n\n[语言](#C%23) [[#Daily Report|本页]] [[#汇总#Daily Report|层级]] [[巡检|打开笔记]]\n")
+        "## Daily Report\n\n## C#\n\n[语言](#C%23) [[#Daily Report|本页]] [[#汇总#Daily Report|层级]] [[巡检|打开笔记]]\n"
+        "\n## 附录\n\n### Daily Report\n\n[[#附录#Daily Report|附录同名节]]\n")
     main.write_text(original, encoding="utf-8")
     body = "# 巡检\n\n设备甲：合格。\n\n> [!note]- 展开\n> 明细\n\n" + svg
     note.write_text(body, encoding="utf-8")
@@ -128,6 +129,8 @@ def run(exe, work):
             for label in ["本页", "层级"]:
                 offline.get_by_text(label, exact=True).click()
                 assert offline.locator(":target").get_attribute("id") == "daily-report"
+            offline.get_by_text("附录同名节", exact=True).click()
+            assert offline.locator(":target").evaluate("h=>h.tagName==='H3' && h.id!=='daily-report'")
             href = offline.get_by_text("打开笔记", exact=True).evaluate("a=>a.href")
             assert Path(unquote(urlparse(href).path).lstrip("/")) == note
         finally:
