@@ -12,6 +12,7 @@ import json
 import os
 import socket
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -52,6 +53,10 @@ class Postil:
         self.proc: subprocess.Popen | None = None
         self.pw = None
         self.browser = None
+        config = Path(os.environ.get("LOCALAPPDATA", "")) / "PostilTests" / "desktop.json"
+        self.desktop = json.loads(config.read_text(encoding="utf-8-sig"))["number"] if config.is_file() else None
+        self.desktop_worker = None
+        self.desktop_state = None
 
     def env(self) -> dict:
         e = dict(os.environ)
@@ -69,10 +74,52 @@ class Postil:
     def launch(self, *args: str) -> subprocess.Popen:
         """启动主进程（应用当前没有运行）"""
         self.port = free_port()
-        self.proc = subprocess.Popen([str(self.exe), *args], env=self.env(), cwd=str(SAMPLES),
-                                     creationflags=CREATE_NO_WINDOW, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.connect()
+        try:
+            if self.desktop is not None:
+                self._start_desktop_worker()
+            self.proc = subprocess.Popen([str(self.exe), *args], env=self.env(), cwd=str(SAMPLES),
+                                         creationflags=CREATE_NO_WINDOW, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if self.desktop_worker:
+                self.desktop_worker.stdin.write(f"{self.proc.pid}\n")
+                self.desktop_worker.stdin.close()
+            self.connect()
+            if self.desktop_worker:
+                wait_for(lambda: self._placed_windows() >= 1, what=f"测试窗口进入桌面 {self.desktop}")
+        except BaseException:
+            self.kill()
+            raise
         return self.proc
+
+    def _start_desktop_worker(self):
+        self._stop_desktop_worker()
+        self.desktop_state = tempfile.TemporaryDirectory(prefix="postil-desktop-", dir=self.data_dir.parent)
+        folder = Path(self.desktop_state.name)
+        command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-File",
+                   str(Path(__file__).with_name("virtual_desktop.ps1")), str(self.desktop), str(folder), str(os.getpid())]
+        self.desktop_worker = subprocess.Popen(command, stdin=subprocess.PIPE, text=True, creationflags=CREATE_NO_WINDOW)
+        deadline = time.monotonic() + 20
+        while not (folder / "ready").exists():
+            if self.desktop_worker.poll() is not None or time.monotonic() >= deadline:
+                detail = folder / "error.txt"
+                raise RuntimeError(detail.read_text(encoding="utf-8") if detail.exists() else "测试桌面未就绪")
+            time.sleep(0.05)
+
+    def _placed_windows(self):
+        if self.desktop_worker.poll() is not None:
+            return 0
+        state = Path(self.desktop_state.name) / "windows.txt"
+        fields = state.read_text().split() if state.is_file() else []
+        return len(fields) - 1 if fields and fields[0] == str(self.proc.pid) else 0
+
+    def _stop_desktop_worker(self):
+        if self.desktop_worker:
+            if self.desktop_worker.poll() is None:
+                self.desktop_worker.terminate()
+            self.desktop_worker.wait(timeout=10)
+            self.desktop_worker = None
+        if self.desktop_state:
+            self.desktop_state.cleanup()
+            self.desktop_state = None
 
     def send(self, *args: str, timeout=15.0) -> tuple[int, float]:
         """应用已运行时再启动一次（模拟双击文件）：返回 (退出码, 耗时秒)"""
@@ -91,6 +138,7 @@ class Postil:
             except subprocess.TimeoutExpired:
                 pass
         self.proc = None
+        self._stop_desktop_worker()
 
     def alive(self) -> bool:
         return bool(self.proc and self.proc.poll() is None)
@@ -144,9 +192,11 @@ class Postil:
                         ready[p.evaluate("() => window.__postil.label")] = p
                 except Exception:  # noqa: BLE001
                     pass
-            if n is None and ready:
-                return ready
-            return ready if len(ready) == n else None
+            if n is not None and len(ready) != n:
+                return None
+            if ready and self.desktop_worker and self._placed_windows() < len(ready):
+                return None
+            return ready or None
         return wait_for(ok, timeout=timeout, what=f"{n} 个窗口就绪")
 
     @staticmethod
