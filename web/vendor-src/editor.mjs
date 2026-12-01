@@ -20,5 +20,5 @@ export { json } from '@codemirror/lang-json';
 export { yaml, yamlFrontmatter } from '@codemirror/lang-yaml';
 export { languages } from '@codemirror/language-data';
 export { tags } from '@lezer/highlight';
-export { vim, CodeMirror as VimAdapter } from '@replit/codemirror-vim';
+export { vim, Vim } from '@replit/codemirror-vim';
 export { markdownAction, indentList } from './editor-actions.mjs';

@@ -59,14 +59,36 @@ async function readClipboard(markdown) {
   return navigator.clipboard.readText();
 }
 
-export async function pasteIntoEditor(doc, files = null) {
+export function pasteIntoEditor(doc, files = null) {
   const ed = doc.editor, path = doc.tab.path;
   if (!ed || ed.cfg.readOnly || !path) return;
   const marks = ed.view.state.selection.ranges.map(r => ed.trackRange(r.from, r.to, { paste: true }));
+  // 在用户手势内读取剪贴板，按该文档发起操作的先后顺序落盘和插入。
+  const ready = Promise.allSettled([doc.pendingPaste, files ?? readClipboard(ed.cfg.kind === 'markdown')]);
+  const task = ready.then(([, content]) => {
+    if (content.status === 'rejected') throw content.reason;
+    return insertContent(doc, ed, path, marks, content.value);
+  }).catch(e => toast(String(e), { error: true, ms: 7000 })).finally(() => {
+    for (const m of marks) m.release();
+    if (doc.pendingPaste === task) {
+      doc.pendingPaste = null;
+      doc.hooks.dirty(doc);
+    }
+  });
+  doc.pendingPaste = task;
+  doc.hooks.dirty(doc);
+  return task;
+}
+
+async function insertContent(doc, ed, path, marks, content) {
   const links = [];
   try {
-    const content = files ?? await readClipboard(ed.cfg.kind === 'markdown');
     for (const file of typeof content === 'string' ? [] : content) {
+      const image = new Image();
+      image.src = URL.createObjectURL(file);
+      try { await image.decode(); }
+      catch { throw new Error('不支持的图片格式或图片已损坏'); }
+      finally { URL.revokeObjectURL(image.src); }
       const encoded = await readBase64(file);
       const relative = await invoke('save_editor_image', { path, encoded });
       const url = relative.split('/').map(s => encodeURIComponent(s).replace(/\(/g, '%28').replace(/\)/g, '%29')).join('/');
@@ -78,15 +100,9 @@ export async function pasteIntoEditor(doc, files = null) {
     }
     const insert = typeof content === 'string' ? content : links.join('\n');
     if (!insert) return;
-    const current = ed.view.state.selection.ranges;
-    if (current.length === marks.length && current.every((r, i) => r.from === marks[i].from && r.to === marks[i].to)) {
-      ed.replaceSelection(insert);
-    } else {
-      ed.applyChanges(marks.map(({ from, to }) => ({ from, to, insert })));
-    }
+    const lines = typeof content === 'string' ? content.split(/\r\n?|\n/) : [];
+    ed.pasteRanges(marks, lines.length === marks.length ? lines : marks.map(() => insert));
   } catch (e) {
     toast(String(e) + (links.length ? '。已保存：' + links.join(' ') : ''), { error: true, ms: 7000 });
-  } finally {
-    for (const m of marks) m.release();
   }
 }

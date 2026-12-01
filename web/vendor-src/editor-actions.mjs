@@ -3,17 +3,77 @@ import { ensureSyntaxTree } from '@codemirror/language';
 import { eastAsianWidth } from 'get-east-asian-width';
 
 // 只插入两侧的标记，选区中的原始换行继续由保存模块逐字保留。
-function surround(range, before, after, placeholder = '', selectTail = false) {
+function surround(range, before, after, placeholder = '') {
   const { from, to } = range;
   const fill = range.empty ? placeholder : '';
   const changes = range.empty ? { from, insert: before + fill + after }
     : [{ from, insert: before }, { from: to, insert: after }];
   const start = from + before.length;
   const end = to + before.length + fill.length;
-  const selection = selectTail && !range.empty
-    ? EditorSelection.range(end + 2, end + after.length - 1)
-    : EditorSelection.range(start, end);
-  return { changes, range: selection };
+  return { changes, range: EditorSelection.range(start, end) };
+}
+
+function insertLink(state, range) {
+  if (range.empty) return surround(range, '[', '](https://)', '链接文字');
+  const changes = [{ from: range.from, insert: '[' }];
+  for (const match of state.sliceDoc(range.from, range.to).matchAll(/[[\]\\]/g)) {
+    changes.push({ from: range.from + match.index, insert: '\\' });
+  }
+  const urlStart = range.to + changes.length + 2;
+  changes.push({ from: range.to, insert: '](https://)' });
+  return { changes, range: EditorSelection.range(urlStart, urlStart + 'https://'.length) };
+}
+
+function emphasis(state, range, marker) {
+  const size = marker.length;
+  function marked(from, to) {
+    const left = state.sliceDoc(state.doc.lineAt(from).from, from).match(/\*+$/)?.[0].length || 0;
+    const right = state.sliceDoc(to, state.doc.lineAt(to).to).match(/^\*+/)?.[0].length || 0;
+    return size === 2 ? left >= 2 && right >= 2 : left % 2 && right % 2;
+  }
+  const spans = [];
+  const source = state.sliceDoc(range.from, range.to);
+  let offset = 0;
+  for (const part of source.split(/(\n[^\S\n]*\n)/)) {
+    const value = part.trim();
+    if (value) {
+      const from = range.from + offset + part.indexOf(value);
+      spans.push({ from, to: from + value.length });
+    }
+    offset += part.length;
+  }
+  if (range.empty) spans.push({ from: range.from, to: range.to });
+  if (!spans.length) return { range };
+  // 多段格式化后选中包含标记的整个范围，下一次可整段切换回来。
+  for (const span of spans) {
+    if (spans.length > 1 && span.to - span.from > 2 * size &&
+        state.sliceDoc(span.from, span.from + size) === marker && state.sliceDoc(span.to - size, span.to) === marker) {
+      span.from += size;
+      span.to -= size;
+    }
+    span.marked = marked(span.from, span.to);
+  }
+  const remove = spans.every(span => span.marked);
+  const changes = [];
+  let shift = 0, anchor, head;
+  for (const span of spans) {
+    const { from, to } = span;
+    if (remove) {
+      changes.push({ from: from - size, to: from }, { from: to, to: to + size });
+      anchor ??= from + shift - size;
+      head = to + shift - size;
+      shift -= 2 * size;
+    } else if (!span.marked) {
+      changes.push({ from, insert: marker }, { from: to, insert: marker });
+      anchor ??= from + shift + (spans.length === 1 ? size : 0);
+      shift += 2 * size;
+      head = to + shift - (spans.length === 1 ? size : 0);
+    } else {
+      anchor ??= from + shift - size;
+      head = to + shift + size;
+    }
+  }
+  return { changes, range: range.anchor > range.head ? EditorSelection.range(head, anchor) : EditorSelection.range(anchor, head) };
 }
 
 function prefixLines(view, heading) {
@@ -26,8 +86,8 @@ function prefixLines(view, heading) {
   const changes = [];
   for (const n of lines) {
     const line = state.doc.line(n);
-    const indent = /^\s*/.exec(line.text)[0].length;
-    const mark = heading ? /^#{1,6}(?:\s+|$)/ : /^(?:[-+*]|\d+[.)])\s+/;
+    const indent = (heading ? /^ {0,3}/ : /^\s*/).exec(line.text)[0].length;
+    const mark = heading ? /^#{1,6}(?:[ \t]|$)/ : /^(?:[-+*]|\d+[.)])\s+/;
     const old = mark.exec(line.text.slice(indent))?.[0] || '';
     const insert = heading ? (old === heading ? '' : heading) : (old ? '' : '- ');
     changes.push({ from: line.from + indent, to: line.from + indent + old.length, insert });
@@ -74,6 +134,33 @@ export function indentList(view, outdent) {
   }
   if (!items.length) return false;
   const changes = [];
+  const numbers = new Map();
+  const promoted = new Map();
+  const selected = new Set(items.map(item => item.mark.from));
+  const shifts = new Map();
+  function contentStart(line, depth) {
+    let offset = 0;
+    for (let i = 0; i < depth; i++) {
+      const quote = /^ *> ?/.exec(line.text.slice(offset));
+      if (!quote) break;
+      offset += quote[0].length;
+    }
+    return offset;
+  }
+  function shiftLines(item, delta, skipFirst = false) {
+    if (!delta) return;
+    for (let n = item.line.number + Number(skipFirst); n <= state.doc.lineAt(item.node.to).number; n++) {
+      const line = state.doc.line(n);
+      const offset = contentStart(line, item.quoteDepth);
+      if (offset < line.length) {
+        const from = line.from + offset;
+        shifts.set(from, (shifts.get(from) || 0) + delta);
+      }
+    }
+  }
+  function numberItem(item, number) {
+    numbers.set(item.mark.from, { item, number });
+  }
   let previous, newNumber;
   for (const item of items) {
     let sibling = item.node.prevSibling;
@@ -81,34 +168,66 @@ export function indentList(view, outdent) {
     const prev = listInfo(state, sibling);
     const parent = listInfo(state, item.node.parent?.parent);
     const grouped = !!prev && prev.mark.from === previous?.mark.from;
+    if (!outdent && !prev) return true;
     const target = outdent ? (parent?.indent ?? 0)
       : (grouped ? previous.target : (prev?.body ?? item.body));
     const delta = target - item.indent;
     if (outdent ? delta >= 0 : delta <= 0) return false;
-    const last = state.doc.lineAt(item.node.to).number;
-    for (let n = item.line.number; n <= last; n++) {
-      const line = state.doc.line(n);
-      let offset = 0;
-      for (let depth = 0; depth < item.quoteDepth; depth++) {
-        const quote = /^ *> ?/.exec(line.text.slice(offset));
-        if (!quote) break;
-        offset += quote[0].length;
-      }
-      const from = line.from + offset;
-      if (from === line.to) continue;
-      const available = /^ */.exec(line.text.slice(offset))[0].length;
-      changes.push(delta > 0 ? { from, insert: ' '.repeat(delta) } : { from, to: from + Math.min(-delta, available) });
-    }
+    shiftLines(item, delta);
     if (/^\d/.test(item.marker)) {
-      if (grouped) newNumber++;
-      else if (outdent && parent && /^\d/.test(parent.marker)) newNumber = parseInt(parent.marker, 10) + 1;
+      if (outdent && parent && /^\d/.test(parent.marker)) {
+        const count = (promoted.get(parent.mark.from) || 0) + 1;
+        promoted.set(parent.mark.from, count);
+        newNumber = (numbers.get(parent.mark.from)?.number ?? parseInt(parent.marker, 10)) + count;
+        let next = newNumber;
+        for (let node = parent.node.nextSibling; node; node = node.nextSibling) {
+          const outer = listInfo(state, node);
+          if (outer) numberItem(outer, ++next);
+        }
+      } else if (grouped) newNumber++;
       else newNumber = 1;
-      const marker = String(newNumber) + item.marker.at(-1);
-      if (marker !== item.marker) changes.push({ from: item.mark.from, to: item.mark.to, insert: marker });
+      numberItem(item, newNumber);
+      if (outdent && parent) {
+        // 保留源码顺序：后续同层项成为提升项的子项。子列表须以 1 开始才可打断段落。
+        const childList = item.node.lastChild;
+        const lastChild = childList?.name === 'OrderedList' ? listInfo(state, childList.lastChild) : null;
+        let childNumber = lastChild ? parseInt(lastChild.marker, 10) : 0;
+        const body = target + String(newNumber).length + 1 + item.body - item.indent - item.marker.length;
+        for (let node = item.node.nextSibling; node; node = node.nextSibling) {
+          const child = listInfo(state, node);
+          if (!child) continue;
+          if (selected.has(child.mark.from)) break;
+          shiftLines(child, body - child.indent);
+          numberItem(child, ++childNumber);
+        }
+      }
     }
     previous = { ...item, target };
   }
-  changes.sort((a, b) => a.from - b.from);
+  for (const { item, number } of numbers.values()) {
+    const marker = String(number) + item.marker.at(-1);
+    if (marker === item.marker) continue;
+    changes.push({ from: item.mark.from, to: item.mark.to, insert: marker });
+    const growth = marker.length - item.marker.length;
+    if (!selected.has(item.mark.from)) shiftLines(item, growth, true);
+    else if (growth > 0) {
+      // 提升到两位序号时，原有子列表要达到新的正文起始列。已有额外缩进可以抵扣。
+      const body = item.mark.from - item.line.from - contentStart(item.line, item.quoteDepth) + item.body - item.indent;
+      let extra = growth;
+      for (let n = item.line.number + 1; n <= state.doc.lineAt(item.node.to).number; n++) {
+        const line = state.doc.line(n);
+        const indent = /^( *)\S/.exec(line.text.slice(contentStart(line, item.quoteDepth)));
+        if (indent && indent[1].length >= body) extra = Math.min(extra, indent[1].length - body);
+      }
+      shiftLines(item, growth - extra, true);
+    }
+  }
+  for (const [from, delta] of shifts) {
+    const available = /^ */.exec(state.sliceDoc(from, state.doc.lineAt(from).to))[0].length;
+    if (delta > 0) changes.push({ from, insert: ' '.repeat(delta) });
+    if (delta < 0) changes.push({ from, to: from + Math.min(-delta, available) });
+  }
+  changes.sort((a, b) => a.from - b.from || (a.to ?? a.from) - (b.to ?? b.from));
   view.dispatch({ changes, userEvent: 'input.indent', scrollIntoView: true });
   return true;
 }
@@ -126,8 +245,8 @@ function cells(line) {
   const parts = [];
   let start = 0;
   for (let i = 0; i < line.length; i++) {
-    if (line[i] === '\\') { i++; continue; }
-    if (line[i] === '|') { parts.push(line.slice(start, i).trim()); start = i + 1; }
+    // 与阅读器 markdown-it 的 escapedSplit 一致，同时原样保留单元格源码。
+    if (line[i] === '|' && line[i - 1] !== '\\') { parts.push(line.slice(start, i).trim()); start = i + 1; }
   }
   parts.push(line.slice(start).trim());
   if (start && parts[0] === '') parts.shift();
@@ -188,19 +307,8 @@ export function markdownAction(view, action) {
     return true;
   }
   view.dispatch(state.changeByRange(range => {
-    if (action === 'bold' || action === 'italic') {
-      const marker = action === 'bold' ? '**' : '*';
-      const left = state.sliceDoc(state.doc.lineAt(range.from).from, range.from).match(/\*+$/)?.[0].length || 0;
-      const right = state.sliceDoc(range.to, state.doc.lineAt(range.to).to).match(/^\*+/)?.[0].length || 0;
-      const remove = action === 'bold' ? left >= 2 && right >= 2 : left % 2 && right % 2;
-      if (remove) {
-        const n = marker.length;
-        return { changes: [{ from: range.from - n, to: range.from }, { from: range.to, to: range.to + n }],
-          range: EditorSelection.range(range.anchor - n, range.head - n) };
-      }
-      return surround(range, marker, marker);
-    }
-    if (action === 'link') return surround(range, '[', '](https://)', '链接文字', true);
+    if (action === 'bold' || action === 'italic') return emphasis(state, range, action === 'bold' ? '**' : '*');
+    if (action === 'link') return insertLink(state, range);
     const line = state.doc.lineAt(range.from);
     const lead = range.from === line.from ? '' : '\n';
     const tail = range.to === state.doc.lineAt(range.to).to ? '' : '\n';

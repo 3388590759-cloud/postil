@@ -55,6 +55,7 @@ async function doSave(v, opts) {
   const { as = false, auto = false, force = false } = opts;
   const d = v.data;
   if (!d || !(await v.cmts.syncReopens())) return false;
+  while (v.pendingPaste) await v.pendingPaste;
   const encoding = opts.encoding || d.encoding;
   const bom = opts.bom ?? (opts.encoding ? opts.encoding.startsWith('UTF-16') : d.bom);
   const converting = encoding !== d.encoding || bom !== d.bom;
@@ -329,6 +330,9 @@ async function failed(v, msg, opts) {
  */
 export async function confirmClose(views) {
   for (const v of views) if (v && !(await v.cmts.syncReopens())) return false;
+  for (const v of views) {
+    while (v?.pendingPaste || v?.saving) await (v.pendingPaste || v.saving);
+  }
   const dirty = views.filter((v) => v && v.dirty);
   if (!dirty.length) return true;
   // 询问期间停掉自动保存：定时器到点写了盘，再选“不保存”就晚了

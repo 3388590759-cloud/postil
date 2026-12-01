@@ -5,6 +5,7 @@
 //   原来的换行符（CRLF / LF / 混合）原样保留，只有改动的地方用文件的换行符（PRD 原则 2：不改写源码）
 // - 查找替换由应用的查找栏驱动（find.js），这里提供 CodeMirror 搜索的接口；匹配高亮用 CodeMirror 自己的
 import { log } from './ipc.js';
+import { toast } from './util.js';
 
 let CM = null;
 let loading = null;
@@ -38,7 +39,13 @@ const FONT_PX = 13;
 const FIND_LIMIT = 10000;
 
 function build(m) {
-  m.VimAdapter.commands.save = cm => cm.cm6.dom.dispatchEvent(new Event('postil-vim-save', { bubbles: true }));
+  m.Vim.defineEx('write', 'w', (cm, params) => {
+    if (params.line != null || params.argString?.trim()) {
+      toast('带文件名或范围的 Vim 保存命令暂不支持。请用“另存为”保存副本。', { error: true });
+      return;
+    }
+    cm.cm6.dom.dispatchEvent(new Event('postil-vim-save', { bubbles: true }));
+  });
   const { EditorView, HighlightStyle, tags: t, StateEffect, StateField, Decoration } = m;
   const theme = EditorView.theme({
     '&': { height: '100%', backgroundColor: 'var(--code-bg)', color: 'var(--code-fg)' },
@@ -213,12 +220,16 @@ export class SourceEditor {
         if (this.marks.size) {
           for (const m of this.marks) {
             if (m.touched) continue;
+            const priorPaste = m.paste && tr.isUserEvent('input.paste.postil');
             tr.changes.iterChangedRanges((fromA, toA) => {
-              if (m.paste ? fromA < m.to && toA > m.from : fromA <= m.to && toA >= m.from) m.touched = true;
+              if (priorPaste && fromA === m.from && toA === m.to) {
+                // 同一选区发起的下一次粘贴接在上次插入内容之后。
+                m.from = m.to;
+              } else if (m.paste ? fromA < m.to && toA > m.from : fromA <= m.to && toA >= m.from) m.touched = true;
             });
             if (!m.touched) {
               const emptyPaste = m.paste && m.from === m.to;
-              m.from = tr.changes.mapPos(m.from, emptyPaste ? -1 : 1);
+              m.from = tr.changes.mapPos(m.from, emptyPaste && !priorPaste ? -1 : 1);
               m.to = emptyPaste ? m.from : tr.changes.mapPos(m.to, -1);
             }
           }
@@ -544,6 +555,22 @@ export class SourceEditor {
     if (this.cfg.readOnly) return;
     this.scrollGen++;
     this.view.dispatch(this.view.state.replaceSelection(String(text)), { userEvent, scrollIntoView: true });
+  }
+
+  pasteRanges(marks, inserts) {
+    const state = this.view.state;
+    const changes = marks.map(({ from, to }, i) => ({ from, to, insert: inserts[i] }));
+    const selection = state.selection;
+    if (selection.ranges.length === marks.length && selection.ranges.every((r, i) => r.from === marks[i].from && r.to === marks[i].to)) {
+      let i = 0;
+      const edit = state.changeByRange(r => {
+        const change = changes[i++];
+        return { changes: change, range: CM.EditorSelection.cursor(r.from + state.toText(change.insert).length) };
+      });
+      this.view.dispatch(edit, { userEvent: 'input.paste.postil', scrollIntoView: true });
+    } else {
+      this.view.dispatch({ changes, userEvent: 'input.paste.postil' });
+    }
   }
 
   /** 把 from–to（编辑器里的位置，换行为 \n）换成 insert：应用修改建议（F4-04），可以用 Ctrl+Z 撤销 */

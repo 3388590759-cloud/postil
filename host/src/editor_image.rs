@@ -20,13 +20,31 @@ pub fn directory(setting: &str) -> Result<PathBuf, String> {
     Ok(out)
 }
 
+fn avif_brand(bytes: &[u8]) -> bool {
+    if bytes.get(4..8) != Some(b"ftyp") { return false; }
+    let size = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+    let (header, end) = match size {
+        0 => (8, bytes.len()),
+        1 if bytes.len() >= 16 => {
+            let large = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
+            let Ok(end) = usize::try_from(large) else { return false; };
+            (16, end)
+        }
+        _ => (8, size as usize),
+    };
+    let Some(brands) = bytes.get(header..end) else { return false; };
+    if brands.len() < 8 || brands.len() % 4 != 0 { return false; }
+    let is_avif = |brand: &[u8]| brand == b"avif" || brand == b"avis";
+    is_avif(&brands[..4]) || brands[8..].chunks_exact(4).any(is_avif)
+}
+
 fn extension(bytes: &[u8]) -> Result<&'static str, String> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { Ok("png") }
     else if bytes.starts_with(&[0xff, 0xd8, 0xff]) { Ok("jpg") }
     else if bytes.starts_with(b"GIF89a") || bytes.starts_with(b"GIF87a") { Ok("gif") }
     else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") { Ok("webp") }
     else if bytes.starts_with(b"BM") { Ok("bmp") }
-    else if bytes.get(4..12) == Some(b"ftypavif") || bytes.get(4..12) == Some(b"ftypavis") { Ok("avif") }
+    else if avif_brand(bytes) { Ok("avif") }
     else { Err("不支持的图片格式，请使用 PNG、JPEG、GIF、WebP、BMP 或 AVIF".into()) }
 }
 
@@ -72,10 +90,13 @@ mod tests {
             assert!(directory(dir).is_err(), "{dir}");
         }
         for (bytes, ext) in [(b"GIF89a".as_slice(), "gif"), (b"\xff\xd8\xff", "jpg"), (b"RIFF1234WEBP", "webp"),
-            (b"\0\0\0\x18ftypavif", "avif"), (b"BM", "bmp"), (b"\x89PNG\r\n\x1a\n", "png")] {
+            (b"\0\0\0\x10ftypavif\0\0\0\0", "avif"), (b"BM", "bmp"), (b"\x89PNG\r\n\x1a\n", "png")] {
             assert_eq!(extension(bytes).unwrap(), ext);
         }
         assert!(extension(b"plain text").is_err());
+        assert!(avif_brand(b"\0\0\0\x14ftypmif1\0\0\0\0avif"));
+        assert!(!avif_brand(b"\0\0\0\x10ftypmif1\0\0\0\0avif"));
+        assert!(!avif_brand(b"\0\0\0\x18ftypavif"));
     }
 
     #[test]
