@@ -15,7 +15,10 @@ pub fn defaults() -> Value {
             // 自动保存（F3-04）：off 关闭 · afterDelay 停顿后保存 · onBlur 窗口失去焦点时保存
             "autoSave": "off",
             // afterDelay 的停顿时间（毫秒）
-            "autoSaveDelay": 1000
+            "autoSaveDelay": 1000,
+            "formatToolbar": false,
+            "vim": false,
+            "imageDirectory": "./assets"
         },
         "comments": {
             // 批注存储模式（F4.3）：sidecar 旁路文件（默认） · inline 原文模式（HTML 注释）
@@ -73,6 +76,9 @@ pub const TEMPLATE_MAX: usize = 20_000;
 
 /// 修改设置前检查：超长的提示词模板直接拒绝（不写盘），不能像读文件时那样静默改回默认值
 pub fn check_patch(patch: &Value) -> Result<(), String> {
+    if let Some(dir) = patch.pointer("/editor/imageDirectory") {
+        crate::editor_image::directory(dir.as_str().unwrap_or_default())?;
+    }
     if let Some(t) = patch.get("comments").and_then(|c| c.get("promptTemplate")).and_then(Value::as_str) {
         validate_template(t)?;
     }
@@ -138,8 +144,13 @@ pub fn sanitize(v: &mut Value) {
         out["editor"] = def["editor"].clone();
     }
     let ed = out["editor"].as_object_mut().expect("editor 是对象");
-    if !ed.get("wordWrap").is_some_and(Value::is_boolean) {
-        ed.insert("wordWrap".into(), def["editor"]["wordWrap"].clone());
+    for key in ["wordWrap", "formatToolbar", "vim"] {
+        if !ed.get(key).is_some_and(Value::is_boolean) {
+            ed.insert(key.into(), def["editor"][key].clone());
+        }
+    }
+    if !ed.get("imageDirectory").and_then(Value::as_str).is_some_and(|dir| crate::editor_image::directory(dir).is_ok()) {
+        ed.insert("imageDirectory".into(), def["editor"]["imageDirectory"].clone());
     }
     if !ed.get("autoSave").and_then(Value::as_str).is_some_and(|s| ["off", "afterDelay", "onBlur"].contains(&s)) {
         ed.insert("autoSave".into(), def["editor"]["autoSave"].clone());

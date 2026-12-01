@@ -315,11 +315,13 @@ def t_editor(app: Postil):
     page.evaluate("() => window.__postil.run('wordWrap')")
     wait_for(lambda: page.evaluate("() => document.querySelector('.doc.active .cm-content').classList.contains('cm-lineWrapping')"), what="打开自动换行")
     assert app.read_json("settings.json")["editor"]["wordWrap"] is True
-    # Ctrl+B 在源码里不开关侧栏（留给 F3-08 加粗）
+    # Ctrl+B 在源码光标处插入粗体标记，侧栏状态保持不变。
     side = page.evaluate("() => document.getElementById('sidebar').hidden")
     put(page, 0, 0)
     page.keyboard.press("Control+b")
     assert page.evaluate("() => document.getElementById('sidebar').hidden") == side
+    assert text(page) == "****" + MD_EDIT
+    page.keyboard.press("Control+z")
     assert text(page) == MD_EDIT
     # Ctrl+E 回到阅读
     page.keyboard.press("Control+e")

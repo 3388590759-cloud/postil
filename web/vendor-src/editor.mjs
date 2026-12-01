@@ -13,10 +13,12 @@ export {
 } from '@codemirror/language';
 export {
   search, SearchQuery, setSearchQuery, getSearchQuery, findNext, findPrevious, replaceNext, replaceAll,
-  openSearchPanel, closeSearchPanel, searchPanelOpen, selectMatches,
+  openSearchPanel, closeSearchPanel, searchPanelOpen, selectMatches, selectNextOccurrence,
 } from '@codemirror/search';
 export { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 export { json } from '@codemirror/lang-json';
 export { yaml, yamlFrontmatter } from '@codemirror/lang-yaml';
 export { languages } from '@codemirror/language-data';
 export { tags } from '@lezer/highlight';
+export { vim, CodeMirror as VimAdapter } from '@replit/codemirror-vim';
+export { markdownAction, indentList } from './editor-actions.mjs';

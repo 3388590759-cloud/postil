@@ -5,7 +5,7 @@ import { invoke } from './ipc.js';
 export const settings = {
   general: { language: 'system' },
   plantuml: { mode: 'off', jar: '', server: '', approvedServer: '' },
-  editor: { wordWrap: true, autoSave: 'off', autoSaveDelay: 1000 },
+  editor: { wordWrap: true, autoSave: 'off', autoSaveDelay: 1000, formatToolbar: false, vim: false, imageDirectory: './assets' },
   comments: { storage: 'sidecar', author: '', promptTemplate: '' },
   follow: { autoReload: true, newFile: 'notify', jumpToFirst: false, snapshotCount: 50, snapshotDays: 30 },
   // 外观（F12，appearance.js）

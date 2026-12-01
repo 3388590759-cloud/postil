@@ -75,6 +75,10 @@ body.tab-detaching, body.tab-detaching * { cursor: grabbing !important; }
 .pane-source { position: relative; display: flex; flex-direction: column; overflow: hidden; background: var(--code-bg); }
 .pane-source > .cm-editor { flex: 1 1 0; min-height: 0; }
 .pane-source .cm-content { user-select: text; }
+.format-toolbar { display: flex; flex: none; flex-wrap: wrap; gap: 2px; padding: 4px 8px; border-bottom: 1px solid var(--border); background: var(--bg); }
+.format-toolbar[hidden] { display: none; }
+.format-toolbar button, .format-toolbar select { border: 0; border-radius: 4px; background: var(--bg); color: var(--fg); font: inherit; font-size: 12px; padding: 4px 7px; cursor: pointer; }
+.format-toolbar button:hover, .format-toolbar button:focus-visible { background: var(--accent-soft); color: var(--accent); }
 .src-msg { margin: 18vh auto 0; color: var(--muted); font-size: 13px; }
 
 .doc-error { max-width: 640px; margin: 12vh auto 0; text-align: center; color: var(--muted); }

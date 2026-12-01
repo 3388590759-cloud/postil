@@ -12,6 +12,7 @@ import { lightboxKey, lightboxOpen, lightboxState, closeLightbox, copyImage, use
 import { ask, choose, dialogOpen, dialogState, answerDialog } from './dialog.js';
 import { mergeOpen, mergeState, mergeAct, notifyMergeDiskChanged } from './merge.js';
 import { settings, refreshSettings, onSettings, setSettings } from './settings.js';
+import { pasteIntoEditor } from './editor-tools.js';
 import { configurePlantuml, clearPlantImages } from './charts.js';
 import { loadEditor } from './editor.js';
 import { saveView, ENCODE_TARGETS } from './save.js';
@@ -948,6 +949,13 @@ function mainMenu() {
     { sep: true },
     { title: '编辑器' },
     { label: '自动换行', checked: settings.editor.wordWrap, action: () => runCommand('wordWrap') },
+    { label: '格式工具栏', checked: settings.editor.formatToolbar, action: () => setSettings({ editor: { formatToolbar: !settings.editor.formatToolbar } }).catch(e => toast(String(e), { error: true })) },
+    { label: 'Vim 键位', checked: settings.editor.vim, action: () => setSettings({ editor: { vim: !settings.editor.vim } }).catch(e => toast(String(e), { error: true })) },
+    { label: '粘贴图片目录…', action: async () => {
+      const r = await ask({ title: '粘贴图片目录', message: '相对于当前 Markdown 文档，可使用多级目录。',
+        input: { value: settings.editor.imageDirectory }, buttons: [{ id: 'ok', label: '保存', primary: true }, { id: 'cancel', label: '取消' }] });
+      if (r.id === 'ok') await setSettings({ editor: { imageDirectory: r.value.trim() } }).catch(e => toast(String(e), { error: true }));
+    } },
     { label: '自动保存：关闭', checked: auto === 'off', action: () => setAutoSave('off') },
     { label: `自动保存：停止输入 ${settings.editor.autoSaveDelay / 1000} 秒后`, checked: auto === 'afterDelay', action: () => setAutoSave('afterDelay') },
     { label: '自动保存：窗口失去焦点时', checked: auto === 'onBlur', action: () => setAutoSave('onBlur') },
@@ -1014,12 +1022,6 @@ function eolMenu() {
 }
 
 // ---------- 快捷键 ----------
-/** Ctrl+B：阅读模式下开关侧栏；源码编辑器里留给“加粗”（F3-08，PRD §9.3） */
-function sidebarKey() {
-  if (sourceContext(activeView())) return;
-  sidebar.toggle();
-}
-
 /** 浏览器自带、会让页面跳走或丢状态的快捷键（含浏览器自带的查找 F3、Ctrl+G、帮助 F1） */
 function browserKey(e) {
   const ctrl = e.ctrlKey || e.metaKey;
@@ -1082,7 +1084,7 @@ window.addEventListener('keydown', (e) => {
   else if (code === 'KeyF' && !shift && !e.altKey) runCommand('find');
   else if (code === 'KeyH' && !shift && !e.altKey) { if (sourceContext(v)) runCommand('replace'); }
   else if (code === 'KeyG' && !shift && !e.altKey) runCommand('gotoLine');
-  else if (code === 'KeyB' && !shift && !e.altKey) sidebarKey();
+  else if (code === 'KeyB' && !shift && !e.altKey && !sourceContext(v) && !e.target.closest?.('input, textarea, [contenteditable="true"]')) sidebar.toggle();
   else if (code === 'KeyO' && !e.altKey) runCommand(shift ? 'openFolder' : 'open');
   else if (code === 'KeyN' && !e.altKey) runCommand(shift ? 'newWindow' : 'newTab');
   else if ((code === 'KeyW' || e.key === 'F4') && !e.altKey) runCommand('closeTab');
@@ -1138,9 +1140,10 @@ function editorMenu(v, e) {
     { label: '复制', kbd: 'Ctrl+C', disabled: !sel, action: () => navigator.clipboard.writeText(sel) },
     {
       label: '粘贴', kbd: 'Ctrl+V', disabled: ro,
-      action: () => navigator.clipboard.readText().then((t) => ed.replaceSelection(t), () => toast('无法读取剪贴板，请用 Ctrl+V 粘贴')),
+      action: () => pasteIntoEditor(v),
     },
     { label: '全选', kbd: 'Ctrl+A', action: () => ed.selectAll() },
+    ...(v.data.kind === 'markdown' && !ro ? [{ label: '对齐表格', action: () => v.format('formatTable') }] : []),
     { sep: true },
     { label: '查找…', kbd: 'Ctrl+F', action: () => { ed.focus(); runCommand('find'); } },
     { label: '替换…', kbd: 'Ctrl+H', disabled: ro, action: () => { ed.focus(); runCommand('replace'); } },

@@ -70,7 +70,10 @@ if (args.has('--check')) {
 const vendor = path.join(root, 'web', 'ui', 'vendor');
 const chartWorker = path.join(vendor, 'charts', 'worker.js');
 if (!['postil-vendor.js', 'mermaid.min.js', 'cm/editor.js', 'charts/worker.js', 'charts/ready', 'LICENSES/markdown-it-mark-4.0.0.txt'].every((f) => fs.existsSync(path.join(vendor, f))) ||
-    fs.statSync(chartWorker).mtimeMs < fs.statSync(path.join(root, 'web/vendor-src/charts.mjs')).mtimeMs) {
+    fs.statSync(chartWorker).mtimeMs < fs.statSync(path.join(root, 'web/vendor-src/charts.mjs')).mtimeMs ||
+    ['editor.mjs', 'editor-actions.mjs'].some(name => fs.statSync(path.join(vendor, 'cm/editor.js')).mtimeMs <
+      fs.statSync(path.join(root, 'web/vendor-src', name)).mtimeMs) ||
+    !fs.existsSync(path.join(vendor, 'LICENSES', 'replit_codemirror-vim-6.4.0.txt'))) {
   execSync('node tools/fetch-vendor.mjs', { cwd: root, stdio: 'inherit' });
 }
 

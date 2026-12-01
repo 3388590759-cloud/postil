@@ -27,6 +27,12 @@ Postil 是一个跨平台的 Markdown 阅读器，带源码编辑、分屏预览
 3. **运行**：`postil.exe 报告.md`，`postil.exe 项目文件夹` 把文件夹作为工作区打开（侧栏的文件面板显示其中的文档）。应用已运行时再打开文件会交给已有窗口；`postil review 报告.md` 输出交给 AI 的提示词（`--format review-md` 生成审阅文件）；`postil mcp` 启动 stdio MCP 服务（也可在「帮助… → 配置 AI 工具」或主菜单「交给 AI → 配置 AI 工具（MCP）…」中一键写入 Claude Code / Codex / Cursor / Windsurf / Gemini CLI 配置）；`postil --help` 查看全部命令行参数。
 4. **验证**：`cd host && cargo test`（单元测试）；`python -X utf8 tests/e2e/test_f1.py`、`test_f2.py`、`test_f3.py`、`test_f4.py`、`test_f4_inline.py`、`test_f5_mcp.py`、`test_f5_cli.py`、`test_f6.py`、`test_f8.py`、`test_f9.py`、`test_f12.py`、`test_f13.py`（端到端测试，需要 `pip install playwright pillow`；`test_f12.py` 含视觉回归，基线在工程外按机器生成）。
 
+### 编辑 Markdown
+
+按 `Ctrl+E` 进入源码，选中文字后按 `Ctrl+B` 加粗、`Ctrl+I` 斜体、`Ctrl+K` 插入链接。用 `Ctrl+D` 逐次选中相同词，`Ctrl+点击` 添加光标，`Alt+拖动` 纵向选列。列表和引用按回车续行，用 `Tab` 和 `Shift+Tab` 调整缩进。
+
+主菜单的「编辑器」分组可开启格式工具栏或 Vim 键位。工具栏支持一级至六级标题、粗体、列表、插入和对齐表格、链接、图片、代码块及 Mermaid 模板。也可以在表格源码上右键选择「对齐表格」。粘贴截图会将图片写入文档旁的 `assets/` 并插入相对链接，可在「粘贴图片目录」修改保存位置。
+
 ### 阅读 Obsidian 和 Typora 文档
 
 从「打开文件夹」进入笔记工作区，点击 `[[巡检记录#结果|查看结果]]` 可打开目标章节。`![[巡检记录#结果]]` 直接显示这一节及其子节。在目标段落末尾加上 ` ^result-1`，即可用 `![[巡检记录#^result-1]]` 单独引用该段。图片可以写成 `![[示意图.png|480]]`。直接双击单个 Markdown 文件时，双链从该文件所在目录按相对路径解析。

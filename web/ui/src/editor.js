@@ -38,6 +38,7 @@ const FONT_PX = 13;
 const FIND_LIMIT = 10000;
 
 function build(m) {
+  m.VimAdapter.commands.save = cm => cm.cm6.dom.dispatchEvent(new Event('postil-vim-save', { bubbles: true }));
   const { EditorView, HighlightStyle, tags: t, StateEffect, StateField, Decoration } = m;
   const theme = EditorView.theme({
     '&': { height: '100%', backgroundColor: 'var(--code-bg)', color: 'var(--code-fg)' },
@@ -57,7 +58,9 @@ function build(m) {
     '.cm-searchMatch': { backgroundColor: 'var(--find-bg)', borderRadius: '2px' },
     '.cm-searchMatch.cm-searchMatch-selected': { backgroundColor: 'var(--find-cur-bg)', color: '#000' },
     // 查找栏是应用自己的（find.js），CodeMirror 的面板只是个看不见的占位，用来打开匹配高亮
-    '.cm-panels': { display: 'none' },
+    '.cm-panels-top': { display: 'none' },
+    '.cm-panels-bottom': { backgroundColor: 'var(--code-bg)', color: 'var(--fg)', borderColor: 'var(--border)' },
+    '.cm-vim-panel input': { color: 'var(--fg)' },
     '.cm-specialChar': { color: 'var(--c-danger)' },
     '.cm-flash': { animation: 'srcFlash 1.6s ease' },
   });
@@ -136,7 +139,8 @@ export class SourceEditor {
    */
   constructor(o) {
     this.hooks = o.hooks || {};
-    this.cfg = { kind: o.kind, lang: o.lang, readOnly: !!o.readOnly, wrap: !!o.wrap, zoom: o.zoom || 1 };
+    this.cfg = { kind: o.kind, lang: o.lang, readOnly: !!o.readOnly, wrap: !!o.wrap, zoom: o.zoom || 1, vim: !!o.vim };
+    this.vimC = new CM.Compartment();
     this.wrapC = new CM.Compartment();
     this.roC = new CM.Compartment();
     this.zoomC = new CM.Compartment();
@@ -167,10 +171,18 @@ export class SourceEditor {
   makeState(text, selection) {
     const c = CM;
     const ext = [
+      this.vimC.of(this.vimExtension()),
       c.lineNumbers(), c.highlightActiveLineGutter(), c.highlightSpecialChars(), c.history(), c.drawSelection(), c.dropCursor(),
       c.EditorState.allowMultipleSelections.of(true), c.indentOnInput(), c.syntaxHighlighting(K.highlight), c.bracketMatching(),
       c.rectangularSelection(), c.crosshairCursor(), c.highlightActiveLine(), c.scrollPastEnd(),
-      c.keymap.of([...c.defaultKeymap, ...c.historyKeymap, c.indentWithTab]),
+      c.keymap.of([
+        ...[['Mod-b', 'bold'], ['Mod-i', 'italic'], ['Mod-k', 'link']].map(([key, action]) =>
+          ({ key, run: () => this.format(action) })),
+        { key: 'Mod-d', run: c.selectNextOccurrence },
+        { key: 'Tab', run: v => this.cfg.kind === 'markdown' && c.indentList(v, false),
+          shift: v => this.cfg.kind === 'markdown' && c.indentList(v, true) },
+        ...c.defaultKeymap, ...c.historyKeymap, c.indentWithTab,
+      ]),
       c.search({ top: true, createPanel: () => ({ dom: document.createElement('div'), top: true }), scrollToMatch: (r) => c.EditorView.scrollIntoView(r, { y: 'center' }) }),
       K.flashField,
       this.wrapC.of(this.cfg.wrap ? c.EditorView.lineWrapping : []),
@@ -202,11 +214,12 @@ export class SourceEditor {
           for (const m of this.marks) {
             if (m.touched) continue;
             tr.changes.iterChangedRanges((fromA, toA) => {
-              if (fromA <= m.to && toA >= m.from) m.touched = true;
+              if (m.paste ? fromA < m.to && toA > m.from : fromA <= m.to && toA >= m.from) m.touched = true;
             });
             if (!m.touched) {
-              m.from = tr.changes.mapPos(m.from, 1);
-              m.to = tr.changes.mapPos(m.to, -1);
+              const emptyPaste = m.paste && m.from === m.to;
+              m.from = tr.changes.mapPos(m.from, emptyPaste ? -1 : 1);
+              m.to = emptyPaste ? m.from : tr.changes.mapPos(m.to, -1);
             }
           }
         }
@@ -493,7 +506,19 @@ export class SourceEditor {
 
   setReadOnly(on) {
     this.cfg.readOnly = !!on;
-    this.view.dispatch({ effects: this.roC.reconfigure(CM.EditorState.readOnly.of(!!on)) });
+    this.view.dispatch({ effects: [this.roC.reconfigure(CM.EditorState.readOnly.of(!!on)), this.vimC.reconfigure(this.vimExtension())] });
+  }
+
+  vimExtension() { return this.cfg.vim && !this.cfg.readOnly ? CM.vim({ status: true }) : []; }
+
+  setVim(on) {
+    if (this.cfg.vim === !!on) return;
+    this.cfg.vim = !!on;
+    this.view.dispatch({ effects: this.vimC.reconfigure(this.vimExtension()) });
+  }
+
+  format(action) {
+    return this.cfg.kind === 'markdown' && CM.markdownAction(this.view, action);
   }
 
   /** 另存为换了扩展名：按新的文档类型和语言高亮 */
@@ -538,8 +563,8 @@ export class SourceEditor {
   }
 
   /** 跟踪文档里的一段范围（应用修改建议后的替换区间）：区间外的编辑自动平移，触及区间本身则置 touched */
-  trackRange(from, to) {
-    const m = { from, to, touched: false, release: () => this.marks.delete(m) };
+  trackRange(from, to, { paste = false } = {}) {
+    const m = { from, to, paste, touched: false, release: () => this.marks.delete(m) };
     this.marks.add(m);
     return m;
   }

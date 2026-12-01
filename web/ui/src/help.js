@@ -40,6 +40,10 @@ export const SHORTCUT_GROUPS = [
       ['另存为', ['Ctrl+Shift+S']],
       ['查找并替换（源码模式）', ['Ctrl+H']],
       ['转到指定行', ['Ctrl+G']],
+      ['加粗 / 斜体 / 链接', ['Ctrl+B', 'Ctrl+I', 'Ctrl+K']],
+      ['续写列表、引用 / 缩进、取消缩进', ['Enter', 'Tab', 'Shift+Tab']],
+      ['选择下一个相同词', ['Ctrl+D']],
+      ['增加光标 / 列选择', ['Ctrl+点击', 'Alt+拖动']],
     ],
   },
   {
@@ -88,7 +92,7 @@ export async function shortcutsDialog() {
   }
   const foot = el('div', 'sc-note');
   foot.append(
-    el('p', '', { text: '说明：Ctrl+B 在阅读模式下开关侧栏，在源码模式下留给加粗；Alt+↓ / Alt+↑ 在源码模式下留给移动行。' }),
+    el('p', '', { text: '在主菜单的“编辑器”分组中可开启格式工具栏和 Vim 键位，也可设置粘贴图片目录。源码中按 Alt+↓ 或 Alt+↑ 可以移动行。' }),
     el('p', '', { text: '后续计划：快捷键自定义与 Notepad++ / VS Code / Typora 三套预设将在 0.8 提供；下一处改动（N / Shift+N）在 0.6、演示模式（F5）与专注模式（F11）在 0.9、命令面板（Ctrl+Shift+P）在 1.0 提供。' }),
   );
   wrap.append(grid, foot);

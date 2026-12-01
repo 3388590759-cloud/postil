@@ -9,6 +9,7 @@ mod cli;
 mod commands;
 mod comments;
 mod docs;
+mod editor_image;
 mod discovery;
 mod snapshots;
 mod export;
@@ -221,6 +222,7 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::save_doc,
             commands::merge_prepare,
             commands::save_dialog,
+            commands::save_editor_image,
             commands::backup_write,
             commands::backup_remove,
             commands::backup_find,

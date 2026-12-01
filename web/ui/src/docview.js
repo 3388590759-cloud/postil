@@ -10,6 +10,7 @@ import { diagramAction } from './health.js';
 import { LineMap, flash } from './linemap.js';
 import { openLightbox, closeLightboxOf, refreshLightbox } from './lightbox.js';
 import { SourceEditor, loadEditor, dominantEol } from './editor.js';
+import { formatToolbar, pasteIntoEditor } from './editor-tools.js';
 import { SplitSync } from './sync.js';
 import { saveView } from './save.js';
 import { settings } from './settings.js';
@@ -115,6 +116,15 @@ export class DocView {
     this.src = el('div', 'pane pane-source', { tabindex: '-1' });
     this.srcMsg = el('div', 'src-msg', { text: '正在打开编辑器…' });
     this.src.append(this.srcMsg);
+    this.src.addEventListener('postil-vim-save', () => this.save());
+    this.src.addEventListener('paste', e => {
+      if (!this.editor?.view.contentDOM.contains(e.target) || this.data.kind !== 'markdown' || this.data.readonly) return;
+      const files = Array.from(e.clipboardData?.files || []).filter(f => f.type.startsWith('image/'));
+      if (!files.length) return;
+      e.preventDefault();
+      e.stopPropagation();
+      pasteIntoEditor(this, files);
+    }, true);
     this.read = el('div', 'pane pane-read', { tabindex: '-1' });
     this.content = el('article', 'content');
     this.read.append(this.content);
@@ -623,6 +633,7 @@ export class DocView {
     }
     const d = this.data;
     this.el.dataset.kind = d.kind;
+    this.updateToolbar();
     this.gated = d.size > LARGE_DOC && !this.forceRender;
     const t0 = performance.now();
     if (this.gated) this.content.replaceChildren(this.gateEl());
@@ -866,12 +877,14 @@ export class DocView {
       lang: d.lang,
       readOnly: d.readonly,
       wrap: settings.editor.wordWrap,
+      vim: settings.editor.vim,
       zoom: this.tab.zoom || 1,
       hooks: {
         change: () => this.onEdited(),
         cursor: () => { this.sync.cursorMoved(); this.hooks.cursor && this.hooks.cursor(this); },
       },
     });
+    this.updateToolbar();
     if (this.tab.mode !== 'read' && this.visible()) {
       const r = this.pendingReveal;
       this.pendingReveal = null;
@@ -936,7 +949,24 @@ export class DocView {
   /** 编辑器设置变了（自动换行） */
   applySettings() {
     if (this.editor) this.editor.setWrap(settings.editor.wordWrap);
+    this.editor?.setVim(settings.editor.vim);
+    this.updateToolbar();
     if (settings.editor.autoSave !== 'afterDelay') clearTimeout(this.autoTimer);
+  }
+
+  updateToolbar() {
+    const show = this.editor && settings.editor.formatToolbar && this.data?.kind === 'markdown' && !this.data.readonly;
+    if (show && !this.toolbar) {
+      this.toolbar = formatToolbar(this);
+      this.src.prepend(this.toolbar);
+    }
+    if (this.toolbar) this.toolbar.hidden = !show;
+  }
+
+  format(action) {
+    if (!this.editor || this.editor.cfg.readOnly || this.editor.cfg.kind !== 'markdown') return;
+    if (!this.editor.format(action) && action === 'formatTable') toast('请将光标放在要对齐的 Markdown 表格里');
+    this.editor.focus();
   }
 
   // ---------- 保存（F3-04、F3-06） ----------
@@ -999,6 +1029,7 @@ export class DocView {
       // 换了扩展名：类型、高亮语言、只读按新文件重新确定，和重新打开这个文件一致
       Object.assign(d, kindOfPath(path));
       this.el.dataset.kind = d.kind;
+      this.updateToolbar();
       if (this.editor) {
         this.editor.setLanguage(d.kind, d.lang);
         this.editor.setReadOnly(d.readonly);

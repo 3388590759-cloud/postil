@@ -338,6 +338,19 @@ pub fn set_dirty<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, dirty:
     }
 }
 
+#[tauri::command]
+pub async fn save_editor_image<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, path: String, encoded: String) -> Result<String, String> {
+    let c = core(&app);
+    let key = crate::util::path_key(&path);
+    let open = c.lock().win(window.label()).is_some_and(|w| w.tabs.iter()
+        .filter_map(|t| t.path.as_deref()).any(|p| crate::util::path_key(p) == key));
+    if !open { return Err("文档已经关闭，请重新粘贴图片".into()); }
+    let dir = c.settings.lock().unwrap_or_else(|e| e.into_inner())["editor"]["imageDirectory"]
+        .as_str().unwrap_or("./assets").to_owned();
+    tauri::async_runtime::spawn_blocking(move || crate::editor_image::save(Path::new(&path), &dir, &encoded))
+        .await.map_err(|e| e.to_string())?
+}
+
 /// 保存文档（F3-04、F3-06）：按指定编码写出；不是强制覆盖时先检查磁盘上的文件是否已被外部修改。
 /// 保存成功后通知其他窗口：没有未保存修改的同一文件重新读取
 #[tauri::command]
