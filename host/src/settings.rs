@@ -36,6 +36,7 @@ pub fn defaults() -> Value {
             "snapshotCount": 50,
             "snapshotDays": 30
         },
+        "export": { "wordStyle": "simple", "wordTemplate": "", "wordMath": "image" },
         "plantuml": { "mode": "off", "jar": "", "server": "", "approvedServer": "" },
         "appearance": {
             // 主题（F12-01、F12-05）：postil 默认主题 · report 正式报告；更新版本加的主题名原样保留，页面不认识时按默认主题显示
@@ -121,6 +122,11 @@ pub fn sanitize(v: &mut Value) {
     let def = defaults();
     let mut out = def.clone();
     merge(&mut out, v);
+    if !out["export"].is_object() { out["export"] = def["export"].clone(); }
+    let word = &mut out["export"];
+    if !matches!(word["wordStyle"].as_str(),Some("simple"|"formal"|"custom")) { word["wordStyle"]="simple".into(); }
+    if !matches!(word["wordMath"].as_str(),Some("image"|"office")) { word["wordMath"]="image".into(); }
+    if !word["wordTemplate"].is_string() { word["wordTemplate"]="".into(); }
     if !out["plantuml"].is_object() {
         out["plantuml"] = def["plantuml"].clone();
     }

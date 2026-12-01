@@ -24,7 +24,7 @@ import { reviewMenu, openReview, templateDialog, storageMenu } from './handoff.j
 import { runAi, manageTemplates } from './ai_cli.js';
 import { useReveal } from './filetree.js';
 import {
-  copyRich, buildExportHtml, exportHtml, exportLongImage, exportPdf, printDocument,
+  copyRich, buildExportHtml, exportHtml, exportLongImage, exportPdf, exportDocx, printDocument,
   useExportClipboard, usePrint, exportState,
 } from './export.js';
 import { shortcutsDialog, aiSetupDialog, aboutDialog, helpMenu } from './help.js';
@@ -832,6 +832,7 @@ function exportMenu(at = $('#export-btn'), opts = { align: 'right' }) {
     { label: '复制全文为长图', kbd: 'Ctrl+Shift+I', disabled: !doc, action: () => runCommand('copyLongImage') },
     { sep: true },
     { label: '导出 HTML…', note: '单文件离线可看', disabled: !doc, action: () => runCommand('exportHtml') },
+    { label: '导出 Word 文档…', note: '可套用模板', disabled: !doc, action: () => runCommand('exportDocx') },
     { label: '导出 PDF…', note: '带书签', disabled: !doc, action: () => runCommand('exportPdf') },
     { label: '导出长图 PNG…', disabled: !doc, action: () => runCommand('exportPng') },
     { sep: true },
@@ -884,6 +885,7 @@ function runCommand(name) {
     case 'copySectionImage': return exportLongImage(activeView(), { scope: 'section', dest: 'clipboard' }, exportHooks);
     case 'copyLongImage': return exportLongImage(activeView(), { scope: 'all', dest: 'clipboard' }, exportHooks);
     case 'exportHtml': return exportHtml(activeView(), {}, exportHooks);
+    case 'exportDocx': return exportDocx(activeView(), null, exportHooks);
     case 'exportPdf': return exportPdf(activeView(), {}, exportHooks);
     case 'exportPng': return exportLongImage(activeView(), { scope: 'all', dest: 'file' }, exportHooks);
     case 'print': return printDocument(activeView(), exportHooks);
@@ -1198,6 +1200,7 @@ window.addEventListener('contextmenu', (e) => {
       { label: '复制当前章节为长图', action: () => runCommand('copySectionImage') },
       { label: '复制全文为长图', kbd: 'Ctrl+Shift+I', action: () => runCommand('copyLongImage') },
       { label: '导出 HTML…', action: () => runCommand('exportHtml') },
+      { label: '导出 Word 文档…', action: () => runCommand('exportDocx') },
       { label: '导出 PDF…', action: () => runCommand('exportPdf') },
       { label: '打印…', kbd: 'Ctrl+P', action: () => runCommand('print') },
     );
@@ -1400,6 +1403,7 @@ window.__postil = {
   exportHtml: (path) => exportHtml(activeView(), { path }, exportHooks),
   buildExportHtml: () => { const v = activeView(); return v && v.data && !v.gated ? buildExportHtml(v, exportHooks) : null; },
   exportLongImage: (opts) => exportLongImage(activeView(), opts, exportHooks),
+  exportDocx: (opts) => exportDocx(activeView(), opts, exportHooks),
   exportPdf: (path) => exportPdf(activeView(), { path }, exportHooks),
   printDoc: () => printDocument(activeView(), exportHooks),
   /** 测试用：不改设置、强制亮色或暗色（null 恢复按设置） */

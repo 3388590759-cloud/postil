@@ -11,6 +11,7 @@ import { appearance } from './appearance.js';
 import { renderMermaidBlocks, mermaidIdle } from './mermaid.js';
 import { clearPaint as clearCommentPaint } from './rail.js';
 import { exportWikiLinks } from './wiki.js';
+import { wordBlocks, wordOptions } from './docx.js';
 
 const { htmlToImage } = window.PostilV;
 
@@ -422,6 +423,81 @@ function texOf(katexEl) {
     || '';
 }
 
+async function mathPng(k, fontCss) {
+  const r = k.getBoundingClientRect();
+  const width = Math.max(1, Math.ceil(r.width)+2);
+  const height = Math.max(1, Math.ceil(r.height)+2);
+  const data = await htmlToImage.toPng(k, {
+    width, height, pixelRatio:2, fontEmbedCSS:fontCss,
+    style:{display:'inline-block',margin:'0'},
+  });
+  if (!data?.startsWith('data:image/png;base64,') || data.length<64) throw new Error('公式图像为空');
+  return {type:'image',data,width,height,alt:texOf(k)};
+}
+
+export async function buildWordBlocks(content, mode, welcome=false) {
+  // 折叠的标注框也属于正文，须先展开才能测量其中的公式。
+  const closed = [...content.querySelectorAll('details:not([open])')];
+  closed.forEach(d => { d.open=true; });
+  const cache = new Map();
+  try {
+    await waitForImages(content);
+    await document.fonts.ready;
+    return await wordBlocks(content,mode,{
+      math: async k => mathPng(k,await katexFontFaceCss()),
+      chart: async svg => {
+        const {dataUrl,w,h}=await svgToPngDataUrl(svg);
+        return {type:'image',data:dataUrl,width:w,height:h,alt:'图表'};
+      },
+      image: async img => {
+        try {
+          if (!img.complete || !img.naturalWidth) throw Error();
+          const src=img.currentSrc || img.src;
+          const r=img.getBoundingClientRect();
+          const width=r.width || img.naturalWidth, height=r.height || img.naturalHeight;
+          let data;
+          if (isLocalAssetUrl(src) || src.startsWith('data:')) {
+            const raw=src.startsWith('data:') ? src : await urlToDataUrl(src,cache);
+            data=raw.startsWith('data:image/png;base64,') ? raw : await rasterizeDataUrlToPng(raw,img.naturalWidth,img.naturalHeight);
+          } else {
+            // 复用已显示的远程图片，遵从浏览器同源规则。
+            const canvas=document.createElement('canvas');
+            canvas.width=img.naturalWidth; canvas.height=img.naturalHeight;
+            canvas.getContext('2d').drawImage(img,0,0);
+            data=canvas.toDataURL('image/png');
+          }
+          return {type:'image',data,width,height,alt:img.alt};
+        } catch { return {type:'text',text:missingImageEl(img).textContent}; }
+      },
+    },welcome);
+  } finally { closed.forEach(d=>{d.open=false;}); }
+}
+
+export async function exportDocx(v, options=null, hooks={}) {
+  if (!checkExportable(v)) return null;
+  busy=true;
+  let restore;
+  try {
+    const opts=options || await wordOptions();
+    if (!opts || v.disposed) return null;
+    const path=opts.path || await invoke('export_save_dialog',{kind:'docx',path:v.tab.path});
+    if (!path || v.disposed) return null;
+    restore=await prepareForExport(v,hooks);
+    if (v.disposed) return null;
+    const blocks=await buildWordBlocks(v.content,opts.math,v.isWelcome());
+    if (v.disposed) return null;
+    const bytes=await invoke('write_docx',{path,source:v.tab.path,formal:!!opts.formal,template:opts.template||null,blocks});
+    lastExport={kind:'docx',path,bytes,at:Date.now()};
+    revealToast('已导出 Word 文档：'+basename(path),path);
+    return {path,bytes};
+  } catch(e) {
+    toast('导出 Word 失败：'+(e.message||e),{error:true,ms:5000});
+    return null;
+  } finally {
+    try { if (restore) await restore(); } finally { busy=false; }
+  }
+}
+
 export async function copyRich(v, hooks = {}) {
   if (!checkExportable(v)) return null;
   // 在切换浅色/隐藏浮层前先记住用户在阅读视图里的选区
@@ -508,18 +584,7 @@ export async function copyRich(v, hooks = {}) {
       const holder = node.closest('.katex-display') || node.closest('.math-inline') || node;
       const tex = texOf(l);
       try {
-        const w = Math.max(1, Math.ceil(r.width) + 2);
-        const h = Math.max(1, Math.ceil(r.height) + 2);
-        const url = await htmlToImage.toPng(l, {
-          width: w,
-          height: h,
-          pixelRatio: 2,
-          fontEmbedCSS: fontCss,
-          style: { display: 'inline-block', margin: '0' },
-        });
-        if (!url || !url.startsWith('data:image/png;base64,') || url.length < 64) {
-          throw new Error('公式图像为空');
-        }
+        const {data:url} = await mathPng(l,fontCss);
         const img = document.createElement('img');
         img.src = url;
         img.width = Math.max(1, Math.round(r.width));

@@ -13,6 +13,8 @@ mod editor_image;
 mod element_loc;
 mod discovery;
 mod snapshots;
+mod docx;
+mod word_cli;
 mod export;
 mod headless;
 mod inline;
@@ -66,10 +68,7 @@ fn main() {
         cli::Command::Validate { path, json } => std::process::exit(headless::validate_cli(&path, json)),
         cli::Command::Help => return platform::print(cli::HELP, false),
         cli::Command::Version => return platform::print(&format!("Postil {}\n", commands::VERSION), false),
-        cli::Command::Reserved(name, ver) => {
-            platform::print(&format!("`postil {name}` 将在 {ver} 版本提供。\n"), true);
-            std::process::exit(2);
-        }
+        cli::Command::Word { path, template, output, math } => std::process::exit(word_cli::run(path, template, output, math)),
         cli::Command::RegisterFileTypes | cli::Command::UnregisterFileTypes => {
             let reg = matches!(cmd, cli::Command::RegisterFileTypes);
             let exe = std::env::current_exe().unwrap_or_default();
@@ -257,6 +256,8 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::review_write,
             commands::review_info,
             commands::review_template,
+            docx::pick_word_template,
+            docx::write_docx,
             commands::export_save_dialog,
             commands::export_write_html,
             commands::export_clipboard_rich,

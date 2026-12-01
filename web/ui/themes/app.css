@@ -1157,3 +1157,9 @@ html.export-capture .content table:has(tr > :nth-child(8)) td { padding: .35em .
 html.export-capture .content table:has(tr > :nth-child(14)) { font-size: 10.5px; line-height: 1.35; }
 html.export-capture .content table:has(tr > :nth-child(14)) th,
 html.export-capture .content table:has(tr > :nth-child(14)) td { padding: .25em .35em; }
+
+.word-options { display: grid; gap: 14px; }
+.word-options select { width: 100%; padding: 6px; color: var(--fg); background: var(--ui-bg); }
+.word-options div:not([hidden]) { display: flex; align-items: center; gap: 8px; }
+.word-options span { overflow-wrap: anywhere; }
+.word-options .dlg-btn { flex-shrink: 0; }

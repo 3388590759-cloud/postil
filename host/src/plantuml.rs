@@ -159,11 +159,13 @@ pub async fn render_plantuml<R: Runtime>(
     mode: String,
     target: String,
 ) -> Result<String, String> {
+    render(&get_settings(app)["plantuml"], source, mode, target).await
+}
+
+pub async fn render(config: &serde_json::Value, source: String, mode: String, target: String) -> Result<String,String> {
     if source.len() > 1024 * 1024 {
         return Err("PlantUML 图表源码超过 1 MB".into());
     }
-    let settings = get_settings(app);
-    let config = &settings["plantuml"];
     if config["mode"].as_str() != Some(&mode) {
         return Err("PlantUML 渲染方式已更改".into());
     }

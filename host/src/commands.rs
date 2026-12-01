@@ -1032,6 +1032,7 @@ pub async fn export_save_dialog<R: Runtime>(
 ) -> Option<String> {
     let (title, filter_name, exts, ext): (&str, &str, &[&str], &str) = match kind.as_str() {
         "html" => ("导出 HTML", "HTML 网页", &["html", "htm"], "html"),
+        "docx" => ("导出 Word", "Word 文档", &["docx"], "docx"),
         "pdf" => ("导出 PDF", "PDF 文档", &["pdf"], "pdf"),
         "png" => ("导出长图", "PNG 图片", &["png"], "png"),
         _ => return None,

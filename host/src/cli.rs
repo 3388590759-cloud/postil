@@ -28,7 +28,7 @@ Postil —— Markdown 阅读、页边批注与 AI 协作
                               review-md 在同目录生成审阅文件 <文件名>.review.md 并输出它的路径
   postil mcp                  启动 stdio MCP 服务（供 Claude Code / Codex / Cursor 等 AI 工具接入）
   postil validate <文件> [--json]  渲染校验，发现错误时返回 1，参数或执行失败时返回 2
-  postil export <文件>        无界面导出（0.8 提供）
+  postil export <文件> --to docx [--template 模板.docx] [--output 输出.docx] [--math image|office]
 ";
 
 /// 一个待打开的条目：绝对路径 + 可选行号（从 1 开始，界面内部换算成从 0 开始）
@@ -54,8 +54,7 @@ pub enum Command {
     Open(OpenRequest),
     Help,
     Version,
-    /// 已规划但尚未实现的子命令：名称、计划版本
-    Reserved(&'static str, &'static str),
+    Word { path: String, template: Option<String>, output: Option<String>, math: Option<String> },
     RegisterFileTypes,
     UnregisterFileTypes,
     /// `postil review <文件> [--format prompt|review-md]`（PRD §8.6）
@@ -73,7 +72,34 @@ pub enum ReviewFormat {
     ReviewMd,
 }
 
-const RESERVED: &[(&str, &str)] = &[("export", "0.8")];
+fn parse_word(args: &[OsString], cwd: &Path) -> Result<Command,String> {
+    let (mut file, mut format, mut template, mut output, mut math) = (None,None,None,None,None);
+    let mut iter=args.iter();
+    let mut positional=false;
+    while let Some(arg)=iter.next() {
+        let s=arg.to_string_lossy();
+        if !positional && s=="--" { positional=true; continue; }
+        if !positional && s.starts_with('-') {
+            match s.as_ref() {
+                "--help" | "-h" => return Ok(Command::Help),
+                "--to" => format=Some(iter.next().ok_or("--to 缺少格式")?.to_string_lossy()),
+                "--template" | "--output" => {
+                    let p=iter.next().ok_or("缺少文件路径")?;
+                    let value=Some(path_string(&absolutize(Path::new(p),cwd)));
+                    if s=="--template" { template=value; } else { output=value; }
+                }
+                "--math" => {
+                    let value=iter.next().and_then(|p|p.to_str()).ok_or("--math 缺少格式")?;
+                    if !matches!(value,"image"|"office") { return Err("--math 应为 image 或 office".into()); }
+                    math=Some(value.into());
+                }
+                _ => return Err(format!("未知导出选项：{s}")),
+            }
+        } else if file.replace(path_string(&absolutize(Path::new(arg),cwd))).is_some() { return Err("一次只能导出一个文件".into()); }
+    }
+    if format.as_deref()!=Some("docx") { return Err("请选择导出格式 --to docx".into()); }
+    Ok(Command::Word{path:file.ok_or("缺少要导出的文件")?,template,output,math})
+}
 
 pub const VALIDATE_USAGE: &str = "用法：postil validate <文件> [--json]\n";
 
@@ -143,11 +169,11 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I, cwd: &Path) -> Result<Co
         if first == "validate" && (args.len() > 1 || !cwd.join(first).exists()) {
             return parse_validate(&args[1..], cwd);
         }
+        if first == "export" && (args.len() > 1 || !cwd.join(first).exists()) {
+            return parse_word(&args[1..], cwd);
+        }
         // 单独的同名路径仍按文件或工作区打开
         if !cwd.join(first).exists() {
-            if let Some((name, ver)) = RESERVED.iter().find(|(n, _)| *n == first) {
-                return Ok(Command::Reserved(name, ver));
-            }
             if first == "mcp" {
                 return parse_mcp(&args[1..]);
             }

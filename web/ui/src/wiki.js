@@ -156,7 +156,7 @@ export async function wikiDestination(view, node) {
   return anchor && pathKey(hit.path) === pathKey(view.tab.path) ? anchor : fileHref(hit.path, view.tab.path) + anchor;
 }
 
-export async function populateWiki(view, sequence) {
+export async function populateWiki(view, sequence, snapshotOnly = false) {
   const source = view.tab.path, workspace = view.hooks.workspace();
   const root = workspace || dirname(source).replace(/^([a-z]:)$/i, '$1\\');
   const current = () => !view.disposed && sequence === view.renderSeq;
@@ -277,6 +277,7 @@ export async function populateWiki(view, sequence) {
   }
   await populate(view.content, source, new Set([pathKey(source) + '#']), [pathKey(source)]);
   if (!current()) return;
+  if (snapshotOnly) return;
   view.wikiRefs = watchRefs;
   view.wikiSnapshot = { source, root, workspace, lookups, reads };
   view.wikiPaths = new Set(watchRefs.values());
