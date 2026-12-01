@@ -470,7 +470,14 @@ pub struct WikiRef { pub target: String, pub line: u32 }
 pub struct ParsedLink { image: bool, target: String, line: u32 }
 
 #[derive(Deserialize, Serialize)]
-pub struct Structure { headings: Vec<(u32,u8)>, links: Vec<ParsedLink>, footnotes: Vec<String> }
+#[serde(rename_all = "camelCase")]
+pub struct Structure {
+    headings: Vec<(u32,u8)>,
+    links: Vec<ParsedLink>,
+    footnotes: Vec<String>,
+    #[serde(default)]
+    comment_tails: HashSet<u32>,
+}
 
 struct AnchorRef {
     file: String,
@@ -603,8 +610,9 @@ pub fn validate_document(
             footnote_refs.push((id, ln));
         }
 
-        // 旧版渲染报告缺少 token 链接时兼容原有逐行扫描。
-        if structure.is_some() { continue; }
+        // 行首 HTML 注释后的 Markdown 不在 inline token 中。扫描已经屏蔽注释的行，
+        // 同时兼容旧版渲染报告。HTML 标签本身已经由新解析器检查。
+        if structure.is_some_and(|s| !s.comment_tails.contains(&ln)) { continue; }
         // 4. 相对链接与本地图片
         for (is_img, target) in scan_md_links_and_images(line, ln, &mut references) {
             check_ref(
@@ -617,6 +625,7 @@ pub fn validate_document(
                 &mut issues,
             );
         }
+        if structure.is_some() { continue; }
         for src in scan_html_images(line) {
             check_ref(
                 true,

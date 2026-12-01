@@ -39,7 +39,7 @@ export function documentAnchors(tokens) {
 function renderInputs(path, text, issues) {
   let anchors = [];
   const diagrams = [], maths = [], literalRanges = [], wikiRefs = [];
-  const structure = { headings: [], links: [], footnotes: [] };
+  const structure = { headings: [], links: [], footnotes: [], commentTails: [] };
   function htmlLinks(html, line) {
     if (!/<(?:a|img)\b/i.test(html)) return;
     const tpl = document.createElement('template');
@@ -64,7 +64,14 @@ function renderInputs(path, text, issues) {
       let line = (t.map?.[0] ?? row) + 1;
       if (t.type === 'heading_open') structure.headings.push([line, Number(t.tag.slice(1))]);
       if (t.type === 'footnote_open' && t.meta.label) structure.footnotes.push(t.meta.label);
-      if (t.type === 'html_block') htmlLinks(t.content,line);
+      if (t.type === 'html_block') {
+        htmlLinks(t.content,line);
+        // markdown-it 将行首注释闭合符后的 Markdown 一并放进 HTML 块，保留这段可见文字的静态检查。
+        if (t.content.trimStart().startsWith('<!--') && t.map) {
+          const endLine = t.map[1];
+          if (/-->.*\S/.test(lines[endLine-1] || '')) structure.commentTails.push(endLine);
+        }
+      }
       if (t.type === 'fence') {
         const bodyLines = (t.content.match(/\n/g) || []).length + Number(!!t.content && !t.content.endsWith('\n'));
         if (t.map[1] - t.map[0] < bodyLines + 2) {
