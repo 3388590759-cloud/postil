@@ -425,8 +425,12 @@ def t_scope(app: Postil, ws: Path):
     page.click("#sidebar .ft-scope [data-scope=workspace]")
     wait_for(lambda: ft(page)["root"]["kind"] == "workspace", what="回到工作区")
     page.click("#sidebar .side-head [data-act=locate]")
-    st = wait_for(lambda: (lambda s: s if s["root"]["kind"] == "file" and any(r["current"] for r in s["rows"]) else None)(ft(page)), what="定位")
-    assert norm(st["sel"]) == norm(out), st["sel"]
+    # 换根可以先画出当前文件。定位还要异步展开目录，并将选中项设置为目标路径。
+    def located():
+        st = ft(page)
+        return (st["root"]["kind"] == "file" and any(r["current"] for r in st["rows"])
+                and norm(st["sel"]) == norm(out))
+    wait_for(located, what="定位并选中当前文件")
     # 回到工作区里的文档：范围切换消失，根回到工作区
     page.evaluate("() => window.__postil.run('closeTab')")
     Postil.wait_loaded(page)
