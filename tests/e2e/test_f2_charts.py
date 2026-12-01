@@ -112,7 +112,7 @@ def run(exe, work, jar):
         assert options()["mode"] == "off" and "已关闭" in plant.inner_text() and not requests
         print("PASS 三种离线引擎、中文标签、实际绘制、视口懒加载、错误隔离与默认关闭")
 
-        chart("dot").locator("svg").click()
+        chart("dot").click(position={"x": 8, "y": 8})
         wait_for(lambda: page.evaluate("() => !!window.__postil.lightbox()"))
         page.keyboard.press("Escape")
         page.evaluate("() => window.__postil.setSettings({appearance:{scheme:'dark'}})")

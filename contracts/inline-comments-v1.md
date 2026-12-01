@@ -25,7 +25,7 @@ quote: 预计停机 30 分钟
 
 ## 2. 放置位置
 
-- **文字、整块、表格单元格、Mermaid 图表元素**：注释放在所属顶层 Markdown 块（段落、标题、表格、代码块、Mermaid 围栏、公式块、引用块、列表）的前一行，绝不插进表格行间、代码围栏内部或 YAML front matter 之前。同一块有多条批注时按顺序连续排在块上方。
+- **文字、整块、表格单元格、图表元素**：注释放在所属顶层 Markdown 块（段落、标题、表格、代码块、Mermaid 围栏、公式块、引用块、列表）的前一行，绝不插进表格行间、代码围栏内部或 YAML front matter 之前。同一块有多条批注时按顺序连续排在块上方。
 - **全文意见（`scope=document`）**：放在文档末尾，与正文之间保留一个空行。
 - **保留源码（PRD 原则 2）**：只增删或修改目标批注对应的注释块，其余注释和正文行保持原样；沿用文档原有的编码、BOM 与换行符（CRLF / LF / CR / 混合换行）。
 
@@ -51,7 +51,7 @@ quote: 预计停机 30 分钟
 |---|---|---|
 | `quote:` | 块内定位的原文片段（或块/元素预览）；多行时后续行缩进两格 | `quote: 预计停机 30 分钟` |
 | `replace:` | 修改建议（`kind=suggestion`）的替换文字；空值 `replace:` 表示删除原文；仅含空白或首尾带空白时写 `replace-json: " "` | `replace: 72 小时` |
-| `element:` | 图表或表格元素锚点 | `element: table-cell row=3 col=2`、`element: mermaid-node id=B`、`element: mermaid-edge id=L_A_B_0` |
+| `element:` | 图表或表格元素锚点 | `element: table-cell row=3 col=2`、`element: mermaid-node id=B`、`element: mermaid-edge id=L_A_B_0`；扩展图的 `type` 与 `id` 对应旁路格式的同名字段，带引号的标识按属性转义规则保存 |
 | `resolved:` | 已解决时的处理人与可选说明（也可由 AI 只改 `status=resolved`） | `resolved: [Claude Code 2026-11-20 10:36] 已补充演练数据` |
 
 从 V0.6.3 起，Postil 可以写入可选首行属性 `meta-b64`，以 UTF-8 JSON 的 Base64 表示保存消息 ID、精确时间、编辑信息、范围前后文与旁路扩展字段。修改意见或回复时直接编辑可读字段。解析器以可读正文、引用、替换文本和状态为准，将元数据与对应消息匹配。没有该属性的旧文档沿用原解析规则。V0.6.2 将新属性作为未知头字段保留。

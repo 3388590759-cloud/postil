@@ -706,10 +706,17 @@ html.freeze-col .content .table-wrap.frozen :is(th, td).cmt-cell.cmt-on:first-ch
 html.freeze-col .content .table-wrap.frozen :is(th, td).cmt-cell.cmt-done:first-child { background-image: none; }
 html.freeze-col .content .table-wrap.frozen.sh-l :is(th, td).cmt-cell:first-child { box-shadow: inset 0 0 0 1.5px var(--cmt-line), 8px 0 8px -8px var(--scroll-shadow); }
 html.freeze-col .content .table-wrap.frozen.sh-l :is(th, td).cmt-cell.cmt-done:first-child { box-shadow: inset 0 0 0 1px var(--cmt-done), 8px 0 8px -8px var(--scroll-shadow); }
+.content .chart-hit { fill: transparent; stroke: transparent; stroke-width: 1; cursor: pointer; }
+.content .chart-hit-line { fill: none; stroke-width: 8; pointer-events: stroke; }
+@media screen {
+  html:not(.export-prepare) .content .chart-hit:is(:hover, .cmt-el) { fill: var(--cmt-hl); stroke: var(--cmt-line); }
+  html:not(.export-prepare) .content .chart-hit:is(:hover, .cmt-el) .chart-hit-line { stroke-width: 4; }
+}
 .content g.cmt-el { filter: drop-shadow(0 0 2.5px var(--cmt-line)) drop-shadow(0 0 1px var(--cmt-line)); }
 .content g.cmt-el.cmt-on { filter: drop-shadow(0 0 4px var(--cmt-line)) drop-shadow(0 0 2px var(--cmt-line)); }
 @media screen {
-  html:not(.export-prepare) .content path.cmt-el { stroke: var(--cmt-line) !important; stroke-width: 3px !important; }
+  html:not(.export-prepare) .content :is(text, rect).cmt-el { filter: drop-shadow(0 0 2px var(--cmt-line)); }
+  html:not(.export-prepare) .content :is(path, line).cmt-el { stroke: var(--cmt-line) !important; stroke-width: 3px !important; }
 }
 .content .cmt-el.cmt-done { filter: none; }
 

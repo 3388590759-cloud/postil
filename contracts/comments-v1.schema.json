@@ -37,14 +37,14 @@
       }
     },
     "element": {
-      "description": "图表元素：Mermaid 节点或连线、表格单元格",
+      "description": "图表元素：表格单元格、节点、连线、数据项或可见标签",
       "oneOf": [
         {
           "type": "object",
           "required": ["type", "id"],
           "properties": {
-            "type": { "enum": ["mermaid-node", "mermaid-edge"] },
-            "id": { "type": "string", "description": "Mermaid 源码里的节点 id；连线是 Mermaid 生成的连线 id，形如 L_起点_终点_序号（L_A_B_0）" },
+            "type": { "enum": ["mermaid-node", "mermaid-edge", "mermaid-label", "mermaid-data", "dot-node", "dot-edge", "dot-label", "markmap-node", "markmap-edge", "markmap-label", "echarts-data", "echarts-label", "plantuml-node", "plantuml-edge", "plantuml-label"] },
+            "id": { "type": "string", "description": "图内元素标识；流程图沿用 Mermaid 节点与连线 ID，扩展图记录渲染器的语义键及重名序号" },
             "text": { "type": "string", "description": "节点或连线上的文字" }
           }
         },

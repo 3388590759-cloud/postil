@@ -6,8 +6,9 @@
 //   Ctrl+Enter 提交，Esc 取消
 import { el, toast } from './util.js';
 import { drafts } from './rail.js';
-import { topBlock, blockLines, mermaidId } from './anchor.js';
-import { autosize } from './cards.js';
+import { topBlock, blockLines } from './anchor.js';
+import { diagramAt } from './chart-elements.js';
+import { autosize, targetLabel } from './cards.js';
 
 const SHOW_DELAY = 150;
 /** 可以整块批注的顶层块（分隔线、大文档提示不行） */
@@ -39,24 +40,11 @@ export function blockForLine(v, line) {
 
 /** 表格单元格、Mermaid 节点或连线：右键和 Ctrl+Alt+M 用 */
 export function elementAt(v, target) {
-  if (!target || !v.content.contains(target)) return null;
+  if (!target || !v.content.contains(target) || target.closest('.wiki-note, .front-matter')) return null;
   const cell = target.closest('td, th');
   if (cell && cell.closest('table') && v.content.contains(cell)) return { kind: 'cell', el: cell };
   const blk = target.closest('.mermaid-block');
-  if (!blk) return null;
-  const node = target.closest('g.node');
-  const nid = node && blk.contains(node) ? mermaidId(node) : null;
-  if (nid) {
-    return { kind: 'node', el: node, block: blk, element: { type: 'mermaid-node', id: nid, text: node.textContent.replace(/\s+/g, ' ').trim() } };
-  }
-  const lab = target.closest('.edgeLabel [data-id], [data-edge][data-id]');
-  if (lab && blk.contains(lab)) {
-    const id = lab.getAttribute('data-id');
-    const path = blk.querySelector(`[data-edge][data-id="${CSS.escape(id)}"]`) || lab;
-    const label = blk.querySelector(`.edgeLabel [data-id="${CSS.escape(id)}"]`);
-    return { kind: 'edge', el: path, block: blk, element: { type: 'mermaid-edge', id, text: label ? label.textContent.replace(/\s+/g, ' ').trim() : '' } };
-  }
-  return null;
+  return blk ? diagramAt(blk, target) : null;
 }
 
 export class Composer {
@@ -441,5 +429,6 @@ function labelOf(an) {
   const e = an.element;
   if (e.type === 'table-cell') return `${e.row === 0 ? '表头' : `第 ${e.row} 行`}第 ${e.col + 1} 列：${e.text || ''}`;
   if (e.type === 'mermaid-node') return `节点 ${e.id}：${e.text || ''}`;
-  return `连线 ${e.id}${e.text ? '：' + e.text : ''}`;
+  if (e.type === 'mermaid-edge') return `连线 ${e.id}${e.text ? '：' + e.text : ''}`;
+  return `${targetLabel({ anchor: an })} · ${e.text || e.id}`;
 }

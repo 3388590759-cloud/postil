@@ -283,7 +283,7 @@ async function renderOne(block, key, scheme) {
     const id = 'postil-mm-' + (++seq);
     let mm;
     try {
-      mm = await load();
+      mm = await ensureMermaid();
       if (!current()) return false;
       const axis = await ganttAxis(mm, code);
       if (!current()) return false;

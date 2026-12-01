@@ -566,9 +566,10 @@ fn relocate_comment(masked_lf: &str, c: &Map<String, Value>, live_loc: Option<&L
         };
     }
 
-    let default_target = infer_target(c);
+    let default_target = crate::review::target_of(c);
 
-    if let Some(loc) = live_loc {
+    let disk_chart = if live_loc.is_none() { review::chart_loc(masked_lf, c) } else { None };
+    if let Some(loc) = live_loc.or(disk_chart.as_ref()) {
         let line = loc.line.or(saved_line);
         let end_line = loc.end_line.or(saved_end).filter(|e| line.is_none_or(|l| *e >= l));
         let heading = match &loc.heading {
@@ -731,29 +732,6 @@ fn relocate_comment(masked_lf: &str, c: &Map<String, Value>, live_loc: Option<&L
         lost: true,
         changed: false,
     }
-}
-
-fn infer_target(c: &Map<String, Value>) -> Option<String> {
-    let an = c.get("anchor").and_then(Value::as_object);
-    if let Some(e) = an.and_then(|a| a.get("element")).and_then(Value::as_object) {
-        let n = |k: &str| e.get(k).and_then(Value::as_u64);
-        match e.get("type").and_then(Value::as_str).unwrap_or("") {
-            "table-cell" => {
-                let (row, col) = (n("row").unwrap_or(0), n("col").unwrap_or(0) + 1);
-                return Some(if row == 0 {
-                    format!("表头第 {col} 列")
-                } else {
-                    format!("表格第 {row} 行第 {col} 列")
-                });
-            }
-            "mermaid-node" => {
-                return Some(format!("图表节点 {}", e.get("id").and_then(Value::as_str).unwrap_or("")));
-            }
-            "mermaid-edge" => return Some("图表连线".into()),
-            _ => {}
-        }
-    }
-    (c.get("scope").and_then(Value::as_str) == Some("block")).then(|| "整块".into())
 }
 
 // ---------------------------------------------------------------------------

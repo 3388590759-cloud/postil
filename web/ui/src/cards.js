@@ -95,6 +95,11 @@ export function targetLabel(c) {
   if (e && e.type === 'table-cell') return e.row === 0 ? `表头第 ${e.col + 1} 列` : `表格第 ${e.row} 行第 ${e.col + 1} 列`;
   if (e && e.type === 'mermaid-node') return `图表节点 ${e.id}`;
   if (e && e.type === 'mermaid-edge') return '图表连线';
+  if (e) {
+    const [chart, role] = (e.type || '').split('-');
+    const name = { mermaid: 'Mermaid', dot: 'Graphviz', markmap: '思维导图', echarts: 'ECharts', plantuml: 'PlantUML' }[chart];
+    if (name) return name + ({ node: '节点', edge: '连线', data: '数据项', label: '标签' }[role] || '元素');
+  }
   if (c.scope === 'block') return '整块';
   return '';
 }

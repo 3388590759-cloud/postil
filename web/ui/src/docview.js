@@ -6,6 +6,7 @@ import { invoke, log } from './ipc.js';
 import { el, esc, basename, dirname, debounce, toast, visibleText, linkTip } from './util.js';
 import { documentAnchor, markdownHeadings, renderDocument, updatePlainTableRows, toLocalPath, splitHash, slugify } from './render.js';
 import { renderMermaidBlocks, diagramActions } from './mermaid.js';
+import { elementAt } from './composer.js';
 import { diagramAction } from './health.js';
 import { LineMap, flash } from './linemap.js';
 import { openLightbox, closeLightboxOf, refreshLightbox } from './lightbox.js';
@@ -210,7 +211,7 @@ export class DocView {
       this.drawNear();
     }, { root: this.read, rootMargin: '100% 0px' });
 
-    const touch = () => { this.userTouched = true; this.reloadAnchor = null; };
+    const touch = () => { this.userTouched = true; this.reloadAnchor = null; clearTimeout(this.lbTimer); };
     for (const p of [this.read, this.src]) {
       // 编辑器的滚动容器在 .pane-source 里面，滚动事件不冒泡，源码一侧用捕获阶段收
       const capture = p === this.src;
@@ -790,6 +791,7 @@ export class DocView {
     const changed = await renderMermaidBlocks(this.content.querySelectorAll('.mermaid-block'), appearance.theme, appearance.scheme);
     this.diagramsChanged(changed);
     if (this.disposed) return false;
+    this.cmts.rail.diagramsDrawn();
     this.map.invalidate();
     this.markLayout();
     return true;
@@ -1520,6 +1522,7 @@ export class DocView {
 
   // ---------- 链接、按钮、图片和图表 ----------
   onClick(e) {
+    clearTimeout(this.lbTimer);
     const button = e.target.closest('.mermaid-action');
     const action = diagramActions.get(button);
     if (action && this.content.contains(button)) {
@@ -1564,10 +1567,21 @@ export class DocView {
       return;
     }
     // 点在批注标记上：激活它的卡片（批注栏收起时在左侧栏的批注列表里）；点别处取消激活
-    if (e.detail === 1 && this.onCommentClick(e)) return;
+    const element = e.detail === 1 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey &&
+      !e.target.closest('button, input, summary, label, img') && window.getSelection()?.isCollapsed
+      ? elementAt(this, e.target) : null;
+    if (e.detail === 1 && this.onCommentClick(e, element)) return;
+    if (element && this.tab.path) {
+      this.lbTimer = setTimeout(() => {
+        if (this.visible() && !this.disposed && this.tab.mode !== 'source' && this.content.contains(element.el) &&
+            window.getSelection()?.isCollapsed) this.hooks.composeElement(this, element);
+      }, 240);
+      return;
+    }
     // 看大图（F2-05）：稍等一下再打开，双击（跳源码）时不打开
     const zoomable = e.target.closest('img, .mermaid-block');
     if (zoomable && this.content.contains(zoomable) && !e.target.closest('.mermaid-error')) {
+      if (!window.getSelection()?.isCollapsed) return;
       clearTimeout(this.lbTimer);
       if (e.detail > 1) return;
       if (zoomable.matches('.mermaid-block') && !zoomable.querySelector('.mermaid-svg svg')) return;
@@ -1581,15 +1595,19 @@ export class DocView {
   }
 
   /** 返回 true：点的是图表里有批注的元素，不再打开看大图 */
-  onCommentClick(e) {
+  onCommentClick(e, element) {
     const cm = this.cmts;
     const sel = window.getSelection();
     if (sel && !sel.isCollapsed && String(sel)) return false;
-    const hit = cm.hitTest(e);
+    let hit = cm.hitTest(e);
+    if (element && !cm.loc.get(hit)?.range) {
+      // 标签与线段可能有不同的 DOM 节点。整块上的批注仍允许点进其中的元素。
+      hit = cm.list.find(c => cm.shown(c) && cm.loc.get(c.id)?.target === element.el)?.id;
+    }
     if (hit) {
       cm.activate(hit, { scroll: false });
       if (!cm.rail.on) this.hooks.showComments && this.hooks.showComments(this);
-      return !!e.target.closest('.mermaid-block .cmt-el');
+      return !!element || !!e.target.closest('.mermaid-block .cmt-el');
     }
     if (cm.active) cm.activate(null, { scroll: false });
     return false;

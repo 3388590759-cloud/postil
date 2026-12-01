@@ -140,7 +140,7 @@ fn nonempty(s: Option<String>) -> Option<String> {
 }
 
 /// 批注的对象（没有页面时按锚点推断）：表格单元格、图表节点和连线、整块
-fn target_of(c: &Map<String, Value>) -> Option<String> {
+pub(crate) fn target_of(c: &Map<String, Value>) -> Option<String> {
     let an = c.get("anchor").and_then(Value::as_object);
     let e = an.and_then(|a| a.get("element")).and_then(Value::as_object);
     if let Some(e) = e {
@@ -151,11 +151,23 @@ fn target_of(c: &Map<String, Value>) -> Option<String> {
                 return Some(if row == 0 { format!("表头第 {col} 列") } else { format!("表格第 {row} 行第 {col} 列") });
             }
             "mermaid-node" => return Some(format!("图表节点 {}", s_of(e, "id"))),
-            "mermaid-edge" => return Some("图表连线".into()),
-            _ => {}
+            kind => {
+                if let Some(label) = crate::comments::diagram_element_label(kind) { return Some(label.to_owned()); }
+            }
         }
     }
     (s_of(c, "scope") == "block").then(|| "整块".to_string())
+}
+
+pub(crate) fn chart_loc(text: &str, c: &Map<String, Value>) -> Option<Loc> {
+    let anchor = c.get("anchor")?;
+    let ty = anchor["element"]["type"].as_str()?;
+    crate::comments::diagram_element_label(ty)?;
+    let kind = ty.split_once('-')?.0;
+    let (line, end, changed) = crate::inline::chart_lines(text, kind, anchor["blockHash"].as_str()?,
+        anchor["line"].as_u64().unwrap_or(1) as usize)?;
+    Some(Loc { line: Some(line), end_line: Some(end), heading: Some(heading_at(text, line).unwrap_or_default()),
+        changed, ..Loc::default() })
 }
 
 /// 没有页面给的位置时：按锚点在源码里找（text 已经把 CRLF 换成 LF）。原文找得到就用找到的行（离原行号最近的一处），
@@ -163,6 +175,7 @@ fn target_of(c: &Map<String, Value>) -> Option<String> {
 fn fallback(text: &str, c: &Map<String, Value>) -> Loc {
     let masked = crate::inline::mask_postil_comments(text);
     let search = masked.as_str();
+    if let Some(loc) = chart_loc(search, c) { return loc; }
     let an = c.get("anchor").and_then(Value::as_object);
     let num = |k: &str| an.and_then(|a| a.get(k)).and_then(Value::as_u64).map(|x| x as u32);
     let mut loc = Loc { line: num("line"), end_line: num("endLine"), ..Default::default() };

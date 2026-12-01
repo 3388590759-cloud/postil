@@ -55,7 +55,9 @@ Postil 是一个跨平台的 Markdown 阅读器，带源码编辑、分屏预览
 
 ## 扩展图表
 
-在 Markdown 围栏的第一行写图表语言。`dot` 使用 Graphviz 的 DOT 语法，`markmap` 将 Markdown 标题和列表画成思维导图，`echarts` 接受标准 JSON 格式的 ECharts 配置。三个引擎均随便携包提供，图块接近阅读区域时在本机绘制。点击图表可以放大，导出单文件 HTML 时会一并嵌入图像。
+在 Markdown 围栏的第一行写图表语言。`dot` 使用 Graphviz 的 DOT 语法，`markmap` 将 Markdown 标题和列表画成思维导图，`echarts` 接受标准 JSON 格式的 ECharts 配置。三个引擎均随便携包提供，图块接近阅读区域时在本机绘制。点击图表空白处可以放大，导出单文件 HTML 时会一并嵌入图像。
+
+**给图表元素加批注**　在阅读或分屏视图单击表格单元格、Mermaid 节点或连线，输入意见后按 `Ctrl+Enter` 提交。单击已有标记可打开对应批注，再次对同一个元素添加意见可用右键菜单。Graphviz、思维导图和已渲染的 PlantUML 支持节点或连线；ECharts 支持带数据标识的图形。图中可识别的文字标签也可以批注。
 
 `plantuml` 图块默认显示源码。打开主菜单「PlantUML 渲染…」，可选择以下方式。
 

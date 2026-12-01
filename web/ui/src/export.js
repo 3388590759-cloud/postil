@@ -168,6 +168,7 @@ async function svgToPngDataUrl(svg, bg = '#ffffff') {
   const w = Math.max(1, (vb && vb.width) || r.width || 1);
   const h = Math.max(1, (vb && vb.height) || r.height || 1);
   const clone = svg.cloneNode(true);
+  clone.querySelector('.chart-hits')?.remove();
   clone.removeAttribute('style');
   clone.setAttribute('width', String(w));
   clone.setAttribute('height', String(h));
@@ -747,7 +748,7 @@ export async function buildExportHtml(v, hooks = {}, output = null) {
         throw new Error('第 ' + (Number(block.dataset.line || 0) + 1) + ' 行图表尚未绘制完成');
       }
     }
-    clone.querySelectorAll('.code-copy, .mermaid-src, .mermaid-action, .cmt-ins, .doc-gate').forEach((n) => n.remove());
+    clone.querySelectorAll('.chart-hits, .code-copy, .mermaid-src, .mermaid-action, .cmt-ins, .doc-gate').forEach((n) => n.remove());
     if (v.isWelcome()) clone.querySelectorAll('.welcome-actions').forEach((n) => n.remove());
     clone.querySelectorAll('.cursor-block, .postil-flash, .cmt-block, .cmt-cell, .cmt-el, .cmt-on, .cmt-done, .sh-l, .sh-r, .mm-tall').forEach((n) => {
       n.classList.remove('cursor-block', 'postil-flash', 'cmt-block', 'cmt-cell', 'cmt-el', 'cmt-on', 'cmt-done', 'sh-l', 'sh-r', 'mm-tall');

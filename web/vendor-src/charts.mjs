@@ -34,13 +34,34 @@ async function draw({ kind, code, scheme }) {
     const chart = ec.init(null, dark ? 'dark' : null, { renderer: 'svg', ssr: true, width: 720, height: 400 });
     try {
       chart.setOption(opt);
-      return chart.renderToSVGString({ useViewBox: true, cssAnimation: false });
+      const svg = chart.renderToSVGString({ useViewBox: true, cssAnimation: false });
+      // Resolve the SSR indices against the processed data, including dataset-backed series.
+      const items = {};
+      for (const match of svg.matchAll(/ecmeta_series_index="(\d+)" ecmeta_data_index="(\d+)"/g)) {
+        const [, s, i] = match;
+        const series = chart.getModel().getSeriesByIndex(+s);
+        if (!series) continue;
+        const values = series.getData();
+        if (+i >= values.count()) continue;
+        const seriesKey = series.option.id ?? series.option.name ?? +s;
+        const dim = values.dimensions.find(d => values.getDimensionInfo(d)?.ordinalMeta);
+        const category = dim && values.getDimensionInfo(dim).ordinalMeta.categories[values.get(dim, +i)];
+        const name = values.getName(+i) || category;
+        const raw = values.getRawDataItem(+i);
+        const key = [seriesKey, raw?.id ?? name ?? values.getRawIndex(+i)];
+        const text = [series.option.name, name, String(series.getRawValue(+i))].filter(x => x != null && x !== '').join(' · ');
+        (items[s] ??= {})[i] = { key, text };
+      }
+      return { svg, items };
     } finally { chart.dispose(); }
   }
   throw new Error('不支持的图表类型');
 }
 
 self.onmessage = async ({ data }) => {
-  try { self.postMessage({ svg: await draw(data) }); }
+  try {
+    const result = await draw(data);
+    self.postMessage(typeof result === 'string' ? { svg: result } : result);
+  }
   catch (e) { self.postMessage({ error: e.message || String(e) }); }
 };

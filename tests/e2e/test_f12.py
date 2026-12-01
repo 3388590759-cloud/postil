@@ -687,7 +687,7 @@ def t_review_diagrams(app: Postil):
         page.evaluate("()=>__postil.run('find')")
         page.fill("#find-input", "SearchNode00")
         page.wait_for_function("()=>__postil.findBar.ranges.length===1")
-        page.locator(".doc.active .mermaid-block").first.click()
+        page.locator(".doc.active .mermaid-block").first.click(position={"x": 8, "y": 8})
         page.wait_for_selector(".lightbox:not([hidden]) .node rect")
         page.keyboard.press("+")
         page.keyboard.press("ArrowRight")

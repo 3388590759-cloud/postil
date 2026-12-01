@@ -1212,7 +1212,7 @@ fn parse_element_spec(raw: &str) -> Option<Value> {
             }
             Some(Value::Object(m))
         }
-        "mermaid-node" | "mermaid-edge" => {
+        ty if crate::comments::diagram_element_label(ty).is_some() => {
             let id = get("id")?;
             let mut m = Map::new();
             m.insert("type".into(), json!(ty));
@@ -1813,7 +1813,7 @@ pub fn format_comment(c: &Map<String, Value>, extra_attrs: &[(String, String)], 
                     let col = elem.get("col").and_then(Value::as_u64).unwrap_or(0);
                     lines.push(format!("element: table-cell row={row} col={col}"));
                 }
-                "mermaid-node" | "mermaid-edge" => {
+                ty if crate::comments::diagram_element_label(ty).is_some() => {
                     let eid = elem.get("id").and_then(Value::as_str).unwrap_or("");
                     let etext = elem.get("text").and_then(Value::as_str).unwrap_or("");
                     if !etext.is_empty() && etext != quote {
@@ -2203,6 +2203,37 @@ pub(crate) fn load_from_disk_locked(paths: &Paths, doc: &Path, global_default: S
         history,
         newly_removed,
     })
+}
+
+/// 桌面关闭时用阅读视图相同的图块指纹定位。渲染标签可能不连续出现在源码中。
+pub(crate) fn chart_lines(text: &str, kind: &str, hash: &str, near: usize) -> Option<(u32, u32, bool)> {
+    let lines = split_lines_info(text);
+    let mut best = None;
+    for block in scan_blocks(&lines).into_iter().filter(|b| b.kind == BlockKind::Fence) {
+        let opening = lines[block.start_line].text;
+        let Some((ch, count, lang)) = crate::validate::opening_fence(opening) else { continue };
+        let engine = match lang.as_str() { "graphviz" => "dot", "puml" => "plantuml", other => other };
+        if engine != kind { continue; }
+        let indent = leading_spaces(opening);
+        let mut fingerprint = 0x811c9dc5u32;
+        let mut append = |value: &str| {
+            for unit in value.encode_utf16() {
+                fingerprint = (fingerprint ^ u32::from(unit)).wrapping_mul(0x01000193);
+            }
+        };
+        if kind != "mermaid" { append(kind); append("\n"); }
+        for line in &lines[block.start_line + 1..block.end_line] {
+            if crate::validate::is_closing_fence(line.text, ch, count) { break; }
+            append(&line.text[indent.min(leading_spaces(line.text))..]);
+            append("\n");
+        }
+        let changed = format!("mm-{fingerprint:x}") != hash;
+        let distance = (block.start_line + 1).abs_diff(near);
+        if changed && distance > 40 { continue; }
+        let candidate = (changed, distance, block.start_line + 1, block.end_line);
+        if best.is_none_or(|previous| candidate < previous) { best = Some(candidate); }
+    }
+    best.map(|(changed, _, start, end)| (start as u32, end as u32, changed))
 }
 
 fn block_key(lines: &[LineInfo<'_>], block: &BlockSpan) -> String {

@@ -300,7 +300,7 @@ function headingAbove(root, el) {
 /** 表格单元格 → 锚点 */
 export function anchorFromCell(idx, td) {
   const table = td.closest('table');
-  const blk = topBlock(idx.root, table);
+  const blk = table.closest('.table-wrap') || table;
   const tr = td.parentElement;
   const row = Array.prototype.indexOf.call(table.rows, tr);
   const col = Array.prototype.indexOf.call(tr.cells, td);
@@ -323,7 +323,7 @@ export function mermaidId(e) {
 /** Mermaid 节点或连线 → 锚点 */
 export function anchorFromDiagram(idx, blockEl, element) {
   const base = anchorFromBlock(idx, blockEl);
-  return { ...base, quote: element.text || base.quote, element };
+  return { ...base, quote: element.text || '', element };
 }
 
 // ---------- 重新定位 ----------
@@ -344,8 +344,8 @@ function blockAtLine(idx, expLine) {
 function matchesElementBlock(blk, elSpec) {
   if (!blk || !elSpec) return !!blk;
   if (elSpec.type === 'table-cell') return blk.matches('table, .table-wrap') || !!blk.querySelector('table');
-  if (elSpec.type === 'mermaid-node' || elSpec.type === 'mermaid-edge') return blk.classList.contains('mermaid-block');
-  return true;
+  const kind = elSpec.type?.split('-')[0];
+  return blk.matches('.mermaid-block') && (blk.dataset.chart || 'mermaid') === kind;
 }
 
 /**
@@ -377,12 +377,13 @@ export function locate(idx, c, opts = {}) {
     if (matches.length > 1) return null;
   }
   if (scope === 'block' || scope === 'element') {
-    if (attached && (scope === 'block' || matchesElementBlock(attached, an.element))) {
+    if (attached && (scope === 'block' || (matchesElementBlock(attached, an.element) &&
+        !(an.element?.type === 'table-cell' && attached.querySelectorAll('table').length > 1)))) {
       return { el: attached, exact: true, how: 'inline' };
     }
-    const blk = locateBlock(idx, an);
-    if (blk) return blk;
-    return attached ? { el: attached, exact: false, how: 'block' } : null;
+    const blk = locateBlock(idx, an, scope === 'element' ? an.element : null);
+    if (blk && (scope !== 'element' || matchesElementBlock(blk.el, an.element))) return blk;
+    return attached && scope !== 'element' ? { el: attached, exact: false, how: 'block' } : null;
   }
   const q = an.quote || '';
   if (!q) {
@@ -452,12 +453,13 @@ export function locate(idx, c, opts = {}) {
 }
 
 /** 按块定位：块指纹 → 块开头的文字（模糊）→ 所属标题 */
-function locateBlock(idx, an) {
+function locateBlock(idx, an, element = null) {
   const root = idx.root;
   const expLine = Math.max(0, (an.line || 1) - 1);
   const near = (els) => {
     let best = null, bd = Infinity;
     for (const el of els) {
+      if (el.closest('.wiki-note') || (element && !matchesElementBlock(el, element))) continue;
       const l = blockLines(el);
       const d = l ? Math.abs(l.line - expLine) : 1e9;
       if (d < bd) { bd = d; best = el; }
@@ -465,11 +467,25 @@ function locateBlock(idx, an) {
     return best;
   };
   const h = an.blockHash;
+  if (element?.type === 'table-cell') {
+    const tables = [...root.querySelectorAll('table')].filter(t => !t.closest('.wiki-note, .front-matter'));
+    const block = t => t.closest('.table-wrap') || t;
+    const same = h && near(tables.map(block).filter(el => blockHash(idx, el) === h));
+    if (same) return { el: same, exact: true, how: 'hash' };
+    const text = norm(element.text);
+    const matches = text && tables.filter(t => [...t.rows].some(row => [...row.cells].some(td => norm(td.textContent) === text)));
+    const candidates = matches?.length ? matches : tables.filter(t => headingAbove(root, t) === an.heading);
+    const el = near(candidates.map(block));
+    if (el && (matches?.length || Math.abs((blockLines(el)?.line ?? Infinity) - expLine) <= 40)) {
+      return { el, exact: false, how: 'block' };
+    }
+    return null;
+  }
   if (h && h.startsWith('mm-')) {
-    const hit = near(root.querySelectorAll(`:scope > .mermaid-block[data-hash="${CSS.escape(h.slice(3))}"]`));
+    const hit = near(root.querySelectorAll(`.mermaid-block[data-hash="${CSS.escape(h.slice(3))}"]`));
     if (hit) return { el: hit, exact: true, how: 'hash' };
     // 图改过了：同一标题下离原位置最近的图
-    const all = [...root.querySelectorAll(':scope > .mermaid-block')].filter((el) => !an.heading || headingAbove(root, el) === an.heading);
+    const all = [...root.querySelectorAll('.mermaid-block')].filter((el) => !an.heading || headingAbove(root, el) === an.heading);
     const cand = near(all);
     if (cand) {
       const l = blockLines(cand);

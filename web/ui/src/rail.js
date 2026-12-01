@@ -8,7 +8,7 @@ import { el } from './util.js';
 import { showMenu } from './menu.js';
 import { ui } from './comments.js';
 import { cardEl, bindCards, agentNamesSig } from './cards.js';
-import { mermaidId } from './anchor.js';
+import { findDiagramTarget } from './chart-elements.js';
 import { aiBar, onAiBar, reviewMenu, storageMenu } from './handoff.js';
 
 export const RAIL_W = 300;
@@ -346,21 +346,7 @@ export class Rail {
       r.exact = false;
       return cell || null;
     }
-    if (e.type === 'mermaid-node' || e.type === 'mermaid-edge') {
-      const svg = r.el.querySelector('.mermaid-svg svg');
-      if (!svg) return null;
-      const sel = e.type === 'mermaid-node' ? 'g.node' : '[data-edge][data-id]';
-      const all = [...svg.querySelectorAll(sel)];
-      let hit = all.find((x) => mermaidId(x) === e.id);
-      if (hit && e.text && e.type === 'mermaid-node' && normText(hit) !== normText({ textContent: e.text })) r.exact = false;
-      if (!hit && e.text && e.type === 'mermaid-node') {
-        const byText = all.filter((x) => normText(x) === normText({ textContent: e.text }));
-        if (byText.length === 1) hit = byText[0];
-      }
-      if (!hit) r.exact = false;
-      return hit || null;
-    }
-    return null;
+    return findDiagramTarget(r.el, e, r);
   }
 
   /** 图表画好之后：补上图表元素的标记，重新对齐 */
@@ -372,7 +358,7 @@ export class Rail {
       const r = cm.loc.get(c.id);
       if (r && r.el && r.el.classList.contains('mermaid-block') && !(r.target && r.target.isConnected)) {
         r.target = this.elementTarget(c, r);
-        if (r.target) any = true;
+        any = true;
       }
     }
     if (any) this.update();

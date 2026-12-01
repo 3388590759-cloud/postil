@@ -168,6 +168,10 @@ function compose(v, how, rect = null, kind = 'comment') {
   if (t) composer.open(v, t, kind, rect);
 }
 
+mgr.hooks.composeElement = (v, element) => {
+  if (composer.isOpen()) return;
+  compose(v, { element });
+};
 mgr.hooks.compose = (v, how, rect) => compose(v, how, rect);
 mgr.hooks.railToggle = (on) => setRail(on);
 mgr.hooks.showComments = (v) => { if (v === activeView()) sidebar.showPanel('comments'); };
@@ -1186,7 +1190,7 @@ window.addEventListener('contextmenu', (e) => {
       items.push({ label: '建议修改…', action: () => compose(v, { range: r }, null, 'suggestion') });
       items.push({ label: '提问…', action: () => compose(v, { range: r }, null, 'question') });
     }
-    if (x) items.push({ label: x.kind === 'cell' ? '批注这个单元格' : x.kind === 'node' ? '批注这个节点' : '批注这条连线', action: () => compose(v, { element: x }, at) });
+    if (x) items.push({ label: x.kind === 'cell' ? '批注这个单元格' : x.kind === 'node' ? '批注这个节点' : x.kind === 'edge' ? '批注这条连线' : x.kind === 'data' ? '批注这个数据项' : '批注这个标签', action: () => compose(v, { element: x }, at) });
     if (top) items.push({ label: '批注这一块', action: () => compose(v, { block: top }) });
     items.push({ label: '添加全文意见…', action: () => compose(v, { document: true }, at) });
     items.push(

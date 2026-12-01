@@ -1,3 +1,4 @@
+import { addChartHits } from './chart-elements.js';
 import { invoke } from './ipc.js';
 import { ask, choose } from './dialog.js';
 import { settings, setSettings } from './settings.js';
@@ -41,7 +42,7 @@ function offline(kind, code, scheme) {
     worker.onmessage = ({ data }) => {
       clearTimeout(timer);
       if (data.error) reject(new Error(data.error));
-      else resolve(data.svg);
+      else resolve(data);
     };
     worker.postMessage({ kind, code, scheme });
   });
@@ -49,7 +50,7 @@ function offline(kind, code, scheme) {
 
 // Never attach renderer-supplied markup to the application or exported HTML.
 // SVG image mode isolates scripts, external resources, links and duplicate IDs.
-function asFigure(text, label) {
+function asFigure(text, kind, items) {
   const root = new DOMParser().parseFromString(text, 'image/svg+xml').documentElement;
   if (root.localName !== 'svg' || root.namespaceURI !== SVG) throw new Error('渲染器未返回有效 SVG');
   const vb = root.viewBox.baseVal;
@@ -60,7 +61,7 @@ function asFigure(text, label) {
   figure.setAttribute('viewBox', `0 0 ${width} ${height}`);
   figure.setAttribute('width', String(width));
   figure.setAttribute('role', 'img');
-  figure.setAttribute('aria-label', label);
+  figure.setAttribute('aria-label', names[kind]);
   // 仅复制 SVG 文字标签到描述中，页内查找可定位图块，渲染器的标记仍留在隔离图片内。
   const labels = [];
   const ignored = 'defs, clipPath, mask, symbol, pattern, title, desc, [display="none"], [visibility="hidden"], [opacity="0"]';
@@ -91,6 +92,7 @@ function asFigure(text, label) {
   image.setAttribute('height', String(height));
   image.setAttribute('href', 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(text));
   figure.append(image);
+  addChartHits(figure, root, kind, items);
   return figure;
 }
 
@@ -159,10 +161,11 @@ export async function renderChart(block, key, scheme, pageKey, retry) {
         svg = await invoke('render_plantuml', { mode: prefs.mode, target, source: code });
         if (!current()) return false;
       }
-      result = asFigure(svg, names[kind]);
+      result = asFigure(svg, kind);
       if (!plantImages.has(code)) rememberPlant(code, svg);
     } else {
-      result = asFigure(await offline(kind, code, scheme), names[kind]);
+      const { svg, items } = await offline(kind, code, scheme);
+      result = asFigure(svg, kind, items);
     }
   } catch (e) {
     const message = e.message || String(e);

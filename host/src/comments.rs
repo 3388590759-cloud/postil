@@ -29,6 +29,27 @@ const LOCK_WAIT: Duration = Duration::from_secs(5);
 /// 文件不存在时的指纹
 pub const NO_FILE: &str = "none";
 
+pub(crate) fn diagram_element_label(kind: &str) -> Option<&'static str> {
+    match kind {
+        "mermaid-node" => Some("图表节点"),
+        "mermaid-edge" => Some("图表连线"),
+        "mermaid-data" => Some("Mermaid数据项"),
+        "mermaid-label" => Some("Mermaid标签"),
+        "dot-node" => Some("Graphviz节点"),
+        "dot-edge" => Some("Graphviz连线"),
+        "dot-label" => Some("Graphviz标签"),
+        "markmap-node" => Some("思维导图节点"),
+        "markmap-edge" => Some("思维导图连线"),
+        "markmap-label" => Some("思维导图标签"),
+        "echarts-data" => Some("ECharts数据项"),
+        "echarts-label" => Some("ECharts标签"),
+        "plantuml-node" => Some("PlantUML节点"),
+        "plantuml-edge" => Some("PlantUML连线"),
+        "plantuml-label" => Some("PlantUML标签"),
+        _ => None,
+    }
+}
+
 const KINDS: &[&str] = &["comment", "suggestion", "question"];
 const PRIORITIES: &[&str] = &["must", "should", "could"];
 const STATUSES: &[&str] = &["open", "resolved"];

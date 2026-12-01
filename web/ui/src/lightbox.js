@@ -140,6 +140,7 @@ function cloneDiagram(svg) {
   const w = vb && vb.width ? vb.width : r.width;
   const h = vb && vb.height ? vb.height : r.height;
   const node = svg.cloneNode(true);
+  node.querySelector('.chart-hits')?.remove();
   node.removeAttribute('style');
   node.setAttribute('width', String(w));
   node.setAttribute('height', String(h));
@@ -248,10 +249,7 @@ async function toPng(src) {
     const r = svg.getBoundingClientRect();
     w = vb && vb.width ? vb.width : r.width;
     h = vb && vb.height ? vb.height : r.height;
-    const clone = svg.cloneNode(true);
-    clone.removeAttribute('style');
-    clone.setAttribute('width', String(w));
-    clone.setAttribute('height', String(h));
+    const { node: clone } = cloneDiagram(svg);
     clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
     // 用 data: 地址而不是 blob:：带 foreignObject（Mermaid 的 HTML 标签）的 SVG 从 blob: 载入会污染画布，导不出 PNG
     url = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(clone));

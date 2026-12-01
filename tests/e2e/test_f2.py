@@ -386,7 +386,7 @@ def lightbox_steps(app: Postil, page, doc: str):
     # Mermaid：矢量图，适应窗口
     page.evaluate("(l) => window.__postil.mgr.active().view.scrollToLine(l)", LINES["mermaid"])
     wait_for(lambda: page.evaluate("() => !!document.querySelector('.doc.active .mermaid-block svg')"), what="Mermaid")
-    page.click(".doc.active .mermaid-block")
+    page.click(".doc.active .mermaid-block", position={"x": 8, "y": 8})
     st = wait_for(lambda: page.evaluate("() => window.__postil.lightbox()"), what="图表灯箱")
     assert st["vector"] and st["w"] > 50 and st["source"], st
     # 矢量图按 2 倍分辨率复制
@@ -400,7 +400,7 @@ def lightbox_steps(app: Postil, page, doc: str):
     page.mouse.click(3, 3)
     wait_for(lambda: page.evaluate("() => window.__postil.lightbox()") is None, what="点空白关闭")
     # 定位源码：关闭灯箱，切到源码，光标在图表代码的第一行
-    page.click(".doc.active .mermaid-block")
+    page.click(".doc.active .mermaid-block", position={"x": 8, "y": 8})
     wait_for(lambda: page.evaluate("() => window.__postil.lightbox()"), what="图表灯箱")
     page.click(".lightbox .lb-btn:has-text('定位源码')")
     a = wait_for(lambda: (lambda x: x if x["mode"] == "source" else None)(Postil.active(page)), what="定位源码")
