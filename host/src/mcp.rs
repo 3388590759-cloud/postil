@@ -535,7 +535,8 @@ fn fuzzy_find_line(text: &str, quote: &str, near_line: Option<u32>) -> Option<(u
 }
 
 /// Rust 侧对单条批注做重新定位（F4.4）；若已有运行中前端给出的 `live_loc` 则直接采纳
-fn relocate_comment(masked_lf: &str, c: &Map<String, Value>, live_loc: Option<&Loc>) -> Relocated {
+fn relocate_comment(masked_lf: &str, doc: &Path, c: &Map<String, Value>, live_loc: Option<&Loc>,
+    elements: &std::cell::OnceCell<crate::element_loc::Elements>) -> Relocated {
     let scope = c.get("scope").and_then(Value::as_str).unwrap_or("range");
     let an = c.get("anchor").and_then(Value::as_object);
     let orig_quote = an
@@ -568,8 +569,8 @@ fn relocate_comment(masked_lf: &str, c: &Map<String, Value>, live_loc: Option<&L
 
     let default_target = crate::review::target_of(c);
 
-    let disk_chart = if live_loc.is_none() { review::chart_loc(masked_lf, c) } else { None };
-    if let Some(loc) = live_loc.or(disk_chart.as_ref()) {
+    let disk_element = if live_loc.is_none() { crate::element_loc::locate(elements, masked_lf, doc, c) } else { None };
+    if let Some(loc) = live_loc.or(disk_element.as_ref()) {
         let line = loc.line.or(saved_line);
         let end_line = loc.end_line.or(saved_end).filter(|e| line.is_none_or(|l| *e >= l));
         let heading = match &loc.heading {
@@ -600,46 +601,6 @@ fn relocate_comment(masked_lf: &str, c: &Map<String, Value>, live_loc: Option<&L
             lost: loc.lost,
             changed: loc.changed && !loc.lost,
         };
-    }
-
-    // 表格单元格优先按表行换算
-    if let Some(elem) = an.and_then(|a| a.get("element")).and_then(Value::as_object) {
-        if elem.get("type").and_then(Value::as_str) == Some("table-cell") {
-            let row = elem.get("row").and_then(Value::as_u64).unwrap_or(0) as u32;
-            let cell_text = elem.get("text").and_then(Value::as_str).unwrap_or(&orig_quote);
-            if let Some((a, b, _)) = find_quote_with_context(masked_lf, cell_text, "", "", saved_line) {
-                let ln = line_of_byte(masked_lf, a);
-                let end = line_of_byte(masked_lf, b.saturating_sub(1).max(a));
-                return Relocated {
-                    line: Some(ln),
-                    end_line: Some(end),
-                    heading: review::heading_at(masked_lf, ln),
-                    quote: cell_text.to_string(),
-                    original_quote: orig_quote,
-                    target: default_target,
-                    anchor_status: "exact",
-                    lost: false,
-                    changed: false,
-                };
-            }
-            if let Some(l) = saved_line {
-                let at = if row == 0 { l } else { l + 1 + row };
-                let lines: Vec<&str> = masked_lf.lines().collect();
-                if (at as usize) <= lines.len() && lines[at as usize - 1].contains('|') {
-                    return Relocated {
-                        line: Some(at),
-                        end_line: Some(at),
-                        heading: review::heading_at(masked_lf, at),
-                        quote: orig_quote.clone(),
-                        original_quote: orig_quote,
-                        target: default_target,
-                        anchor_status: "changed",
-                        lost: false,
-                        changed: true,
-                    };
-                }
-            }
-        }
     }
 
     let prefix = an.and_then(|a| a.get("prefix")).and_then(Value::as_str).unwrap_or("");
@@ -987,6 +948,7 @@ impl PostilMcp {
         let mut resolved_count = 0usize;
         let mut items = Vec::new();
         let mut lost_items = Vec::new();
+        let elements = std::cell::OnceCell::new();
 
         for v in &snap.comments {
             let Some(c) = v.as_object() else { continue };
@@ -1008,7 +970,7 @@ impl PostilMcp {
                 }
             }
             let id = c.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-            let rel = relocate_comment(&masked_lf, c, live_locs.get(&id));
+            let rel = relocate_comment(&masked_lf, &doc, c, live_locs.get(&id), &elements);
             if rel.lost {
                 lost_items.push(json!({
                     "id": id,

@@ -346,7 +346,10 @@ export class Rail {
       r.exact = false;
       return cell || null;
     }
-    return findDiagramTarget(r.el, e, r);
+    const target = findDiagramTarget(r.el, e, r);
+    // 近邻同类图只是候选。绘制完成后仍无此元素，则不把整张候选图当作定位结果。
+    r.missing = !target && r.how === 'block' && !!r.el.querySelector('.mermaid-svg > svg');
+    return target;
   }
 
   /** 图表画好之后：补上图表元素的标记，重新对齐 */
@@ -358,6 +361,7 @@ export class Rail {
       const r = cm.loc.get(c.id);
       if (r && r.el && r.el.classList.contains('mermaid-block') && !(r.target && r.target.isConnected)) {
         r.target = this.elementTarget(c, r);
+        if (r.missing) cm.loc.delete(c.id);
         any = true;
       }
     }

@@ -7,8 +7,11 @@ async function draw({ kind, code, scheme }) {
     viz ??= await instance();
     const ink = dark ? '#e9edf2' : '#253043';
     const attrs = { color: ink, fontcolor: ink, fontname: 'sans-serif', fontsize: 14 };
-    return viz.renderString(code, { format: 'svg', graphAttributes: { ...attrs, bgcolor: 'transparent' },
+    const result = viz.renderFormats(code, ['svg', 'dot_json'], { graphAttributes: { ...attrs, bgcolor: 'transparent' },
       nodeAttributes: { ...attrs, fillcolor: dark ? '#374151' : '#e5e7eb' }, edgeAttributes: attrs });
+    if (result.status !== 'success') throw new Error(result.errors.map(e => e.message).join('\n'));
+    const edgeIds = (JSON.parse(result.output.dot_json).edges || []).map(e => e.id).filter(Boolean);
+    return { svg: result.output.svg, items: edgeIds };
   }
   if (kind === 'markmap') {
     const { parse } = await import('@markmap/parse');
@@ -34,25 +37,37 @@ async function draw({ kind, code, scheme }) {
     const chart = ec.init(null, dark ? 'dark' : null, { renderer: 'svg', ssr: true, width: 720, height: 400 });
     try {
       chart.setOption(opt);
-      const svg = chart.renderToSVGString({ useViewBox: true, cssAnimation: false });
-      // Resolve the SSR indices against the processed data, including dataset-backed series.
+      // SSR 默认只输出系列和下标。把图元携带的边数据类型带入 SVG，避免和节点 0 共用索引。
       const items = {};
-      for (const match of svg.matchAll(/ecmeta_series_index="(\d+)" ecmeta_data_index="(\d+)"/g)) {
-        const [, s, i] = match;
-        const series = chart.getModel().getSeriesByIndex(+s);
+      for (const el of chart.getZr().storage.getDisplayList(true)) {
+        const meta = ec.helper.getECData(el);
+        if (meta.dataIndex == null || meta.ssrType === 'legend') continue;
+        const series = chart.getModel().getSeriesByIndex(meta.seriesIndex);
         if (!series) continue;
-        const values = series.getData();
-        if (+i >= values.count()) continue;
-        const seriesKey = series.option.id ?? series.option.name ?? +s;
+        const i = meta.dataIndex, edge = meta.dataType === 'edge';
+        if (edge) meta.ssrType = 'edge';
+        const bucket = items[meta.seriesIndex] ??= {};
+        const slot = edge ? 'edge:' + i : i;
+        if (bucket[slot]) continue;
+        const values = series.getData(meta.dataType);
+        if (i >= values.count()) continue;
+        const seriesKey = series.option.id ?? series.option.name ?? meta.seriesIndex;
         const dim = values.dimensions.find(d => values.getDimensionInfo(d)?.ordinalMeta);
-        const category = dim && values.getDimensionInfo(dim).ordinalMeta.categories[values.get(dim, +i)];
-        const name = values.getName(+i) || category;
-        const raw = values.getRawDataItem(+i);
-        const key = [seriesKey, raw?.id ?? name ?? values.getRawIndex(+i)];
-        const text = [series.option.name, name, String(series.getRawValue(+i))].filter(x => x != null && x !== '').join(' · ');
-        (items[s] ??= {})[i] = { key, text };
+        const category = dim && values.getDimensionInfo(dim).ordinalMeta.categories[values.get(dim, i)];
+        const raw = values.getRawDataItem(i);
+        let name = values.getName(i) || category;
+        const oldKey = [seriesKey, raw?.id ?? name ?? values.getRawIndex(i)];
+        let key = meta.dataType === 'node' ? [seriesKey, 'node', oldKey[1]] : oldKey;
+        if (edge) {
+          const link = series.getGraph().getEdgeByIndex(i);
+          name = [link.node1, link.node2].map(n => series.getData().getName(n.dataIndex) || n.id).join(' → ');
+          key = [seriesKey, 'edge', raw?.id ?? [link.node1.id, link.node2.id]];
+        }
+        const value = series.getRawValue(i, meta.dataType);
+        const text = [series.option.name, name, value].filter(x => x != null && x !== '').join(' · ');
+        bucket[slot] = { key, text, oldKey: meta.dataType === 'node' ? oldKey : undefined };
       }
-      return { svg, items };
+      return { svg: chart.renderToSVGString({ useViewBox: true, cssAnimation: false }), items };
     } finally { chart.dispose(); }
   }
   throw new Error('不支持的图表类型');

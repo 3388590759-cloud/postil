@@ -152,35 +152,23 @@ pub(crate) fn target_of(c: &Map<String, Value>) -> Option<String> {
             }
             "mermaid-node" => return Some(format!("图表节点 {}", s_of(e, "id"))),
             kind => {
-                if let Some(label) = crate::comments::diagram_element_label(kind) { return Some(label.to_owned()); }
+                if let Some(label) = crate::comments::diagram_element_label(kind) {
+                    return Some(format!("{label} {}", s_of(e, "id")).trim_end().to_owned());
+                }
             }
         }
     }
     (s_of(c, "scope") == "block").then(|| "整块".to_string())
 }
 
-pub(crate) fn chart_loc(text: &str, c: &Map<String, Value>) -> Option<Loc> {
-    let anchor = c.get("anchor")?;
-    let ty = anchor["element"]["type"].as_str()?;
-    crate::comments::diagram_element_label(ty)?;
-    let kind = ty.split_once('-')?.0;
-    let (line, end, changed) = crate::inline::chart_lines(text, kind, anchor["blockHash"].as_str()?,
-        anchor["line"].as_u64().unwrap_or(1) as usize)?;
-    Some(Loc { line: Some(line), end_line: Some(end), heading: Some(heading_at(text, line).unwrap_or_default()),
-        changed, ..Loc::default() })
-}
-
 /// 没有页面给的位置时：按锚点在源码里找（text 已经把 CRLF 换成 LF）。原文找得到就用找到的行（离原行号最近的一处），
 /// 标题按找到的行重新取；找不到就标明 lost，行号和标题用批注时记下的
-fn fallback(text: &str, c: &Map<String, Value>) -> Loc {
-    let masked = crate::inline::mask_postil_comments(text);
-    let search = masked.as_str();
-    if let Some(loc) = chart_loc(search, c) { return loc; }
+fn fallback(search: &str, doc: &Path, c: &Map<String, Value>, elements: &std::cell::OnceCell<crate::element_loc::Elements>) -> Loc {
+    if let Some(loc) = crate::element_loc::locate(elements, search, doc, c) { return loc; }
     let an = c.get("anchor").and_then(Value::as_object);
     let num = |k: &str| an.and_then(|a| a.get(k)).and_then(Value::as_u64).map(|x| x as u32);
     let mut loc = Loc { line: num("line"), end_line: num("endLine"), ..Default::default() };
     let quote = an.and_then(|a| opt_s(a.get("quote")));
-    let elem = an.and_then(|a| a.get("element")).and_then(Value::as_object);
     if s_of(c, "scope") == "range" {
         if let Some(q) = quote {
             let hit = find_near(search, &q, loc.line).or_else(|| {
@@ -200,14 +188,6 @@ fn fallback(text: &str, c: &Map<String, Value>) -> Loc {
                 // 磁盘上的文本里找不到：标明行号和标题是批注时的
                 None => loc.lost = true,
             }
-        }
-    } else if let Some(e) = elem.filter(|e| s_of(e, "type") == "table-cell") {
-        // 表格：表头在块的第一行，分隔行之后每行一行
-        let row = e.get("row").and_then(Value::as_u64).unwrap_or(0) as u32;
-        if let Some(l) = loc.line {
-            let at = if row == 0 { l } else { l + 1 + row };
-            loc.line = Some(at);
-            loc.end_line = Some(at);
         }
     }
     loc
@@ -270,6 +250,7 @@ pub(crate) fn heading_at(text: &str, line: u32) -> Option<String> {
 /// 待处理的批注 → 条目（已解决的不交给 AI）
 fn build(doc: &Path, list: &[Value], locs: &HashMap<String, Loc>) -> Vec<Item> {
     let mut text: Option<Option<String>> = None;
+    let elements = std::cell::OnceCell::new();
     let mut out = Vec::new();
     for (order, v) in list.iter().enumerate() {
         let Some(c) = v.as_object() else { continue };
@@ -306,8 +287,8 @@ fn build(doc: &Path, list: &[Value], locs: &HashMap<String, Loc>) -> Vec<Item> {
             let loc = match locs.get(&it.id) {
                 Some(l) => l.clone(),
                 None => {
-                    let t = text.get_or_insert_with(|| crate::docs::read_doc(&doc.to_string_lossy(), None).ok().map(|d| d.text.replace("\r\n", "\n")));
-                    t.as_deref().map(|t| fallback(t, c)).unwrap_or_default()
+                    let t = text.get_or_insert_with(|| crate::docs::read_doc(&doc.to_string_lossy(), None).ok().map(|d| crate::inline::mask_postil_comments(&d.text.replace("\r\n", "\n"))));
+                    t.as_deref().map(|t| fallback(t, doc, c, &elements)).unwrap_or_default()
                 }
             };
             let num = |k: &str| an.and_then(|a| a.get(k)).and_then(Value::as_u64).map(|x| x as u32);

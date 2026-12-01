@@ -10,6 +10,7 @@ mod commands;
 mod comments;
 mod docs;
 mod editor_image;
+mod element_loc;
 mod discovery;
 mod snapshots;
 mod export;

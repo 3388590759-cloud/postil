@@ -2,6 +2,7 @@
 // F12-04：图按自然尺寸显示、绝不放大（renderOne 把 viewBox 的宽度写成 width，CSS 只允许等比缩小），
 // 图里的文字与正文同号（14px）；F12-06：配色取当前主题的 --mm-* 变量，明暗切换时一起换
 import { esc } from './util.js';
+import { stateTransitions } from './chart-elements.js';
 import { renderChart } from './charts.js';
 
 let loading = null;
@@ -264,7 +265,9 @@ function action(target, label, data) {
 
 function showSvg(target, entry) {
   target.innerHTML = entry.svg;
-  fitSvg(target.querySelector('svg'));
+  const svg = target.querySelector('svg');
+  if (svg && entry.transitions) stateTransitions.set(svg, entry.transitions);
+  fitSvg(svg);
   if (entry.issue) action(target, '已自动修复 · 查看差异', { kind: 'diff', issue: entry.issue });
 }
 
@@ -303,7 +306,15 @@ async function renderOne(block, key, scheme) {
         if (!issue?.fixed) throw e;
         rendered = await mm.render(id + '-fix', issue.fixed);
       }
-      entry = { svg: rendered.svg, issue };
+      let transitions;
+      if (rendered.svg.includes(' transition"')) {
+        const { db } = await mm.mermaidAPI.getDiagramFromText(issue?.fixed || code);
+        if (db.getRootDocV2 && db.extract) {
+          db.extract(db.getRootDocV2());
+          transitions = new Map(db.getData().edges.map(e => [e.id, [e.start, e.end]]));
+        }
+      }
+      entry = { svg: rendered.svg, issue, transitions };
       cache.set(ck, entry);
       if (cache.size > 300) cache.delete(cache.keys().next().value);
     } catch (e) {

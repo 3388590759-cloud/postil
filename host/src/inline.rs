@@ -1247,6 +1247,7 @@ pub fn parse(text: &str) -> Vec<ParsedBlock> {
     let blocks = scan_blocks(&lines);
     let mut out = Vec::new();
     let mut used_ids: HashSet<String> = HashSet::new();
+    let elements = std::cell::OnceCell::new();
 
 
     // 计算每个 PostilComment 块后面紧跟的正文块
@@ -1631,6 +1632,21 @@ pub fn parse(text: &str) -> Vec<ParsedBlock> {
         c.insert("updatedAt".into(), json!(latest_at));
 
         if let Some(meta) = &metadata { restore_metadata(&mut c, meta, &authored_times); }
+        let anchor = &mut c["anchor"];
+        if let Some(kind) = crate::element_loc::chart_kind(anchor) {
+            let hit = attached.and_then(|b| {
+                let charts = elements.get_or_init(|| crate::element_loc::Elements::parse(text, false));
+                charts.attached_chart(kind, b.start_line + 1, b.end_line, anchor)
+            });
+            if let Some(chart) = hit {
+                anchor["line"] = json!(chart.start);
+                anchor["endLine"] = json!(chart.end);
+                anchor["chartOffset"] = json!(chart.start - attached_line.unwrap() as usize);
+            } else if let Some(a) = anchor.as_object_mut() {
+                a.remove("line");
+                a.remove("endLine");
+            }
+        }
         out.push(ParsedBlock {
             byte_start,
             byte_end,
@@ -2030,6 +2046,7 @@ pub fn apply_ops_to_text(text: &str, ops: &[Op]) -> Result<AppliedText, String> 
 
     // 3. 把新增/搬移的批注插入到目标块首行（或文件末尾）
     let mut eof_docs = Vec::new();
+    let elements = std::cell::OnceCell::new();
     for (seq, (ai, extra)) in moved_or_new.into_iter().enumerate() {
         let c = &list[ai];
         let scope = c.get("scope").and_then(Value::as_str).unwrap_or("range");
@@ -2044,7 +2061,15 @@ pub fn apply_ops_to_text(text: &str, ops: &[Op]) -> Result<AppliedText, String> 
             eof_docs.push((c, extra));
         } else {
             let pos = lines[ins_line].start;
-            let mut block = format_comment(c, &extra, eol);
+            let mut c = c.clone();
+            if let Some(kind) = crate::element_loc::chart_kind(&c["anchor"]) {
+                let charts = elements.get_or_init(|| crate::element_loc::Elements::parse(text, false));
+                let target = target_line.unwrap() as usize;
+                if let Some(chart) = charts.charts.iter().find(|g| g.kind == kind && g.start <= target && target <= g.end) {
+                    c["anchor"]["chartOffset"] = json!(chart.start - 1 - ins_line);
+                }
+            }
+            let mut block = format_comment(&c, &extra, eol);
             block.push_str(eol);
             patches.push(EditPatch { start: pos, end: pos, insert: block, order: 100_000 + seq });
         }
@@ -2151,6 +2176,7 @@ pub fn strip_all_comments(text: &str) -> (String, Vec<Value>) {
         if let Some(anchor) = comment["anchor"].as_object_mut() {
             anchor.remove("inlineBlock");
             anchor.remove("inlineFirstLine");
+            anchor.remove("chartOffset");
             for key in ["line", "endLine"] {
                 if let Some(line) = anchor.get(key).and_then(Value::as_u64) {
                     if let Some(info) = lines.get(line.saturating_sub(1) as usize) {
@@ -2205,37 +2231,6 @@ pub(crate) fn load_from_disk_locked(paths: &Paths, doc: &Path, global_default: S
     })
 }
 
-/// 桌面关闭时用阅读视图相同的图块指纹定位。渲染标签可能不连续出现在源码中。
-pub(crate) fn chart_lines(text: &str, kind: &str, hash: &str, near: usize) -> Option<(u32, u32, bool)> {
-    let lines = split_lines_info(text);
-    let mut best = None;
-    for block in scan_blocks(&lines).into_iter().filter(|b| b.kind == BlockKind::Fence) {
-        let opening = lines[block.start_line].text;
-        let Some((ch, count, lang)) = crate::validate::opening_fence(opening) else { continue };
-        let engine = match lang.as_str() { "graphviz" => "dot", "puml" => "plantuml", other => other };
-        if engine != kind { continue; }
-        let indent = leading_spaces(opening);
-        let mut fingerprint = 0x811c9dc5u32;
-        let mut append = |value: &str| {
-            for unit in value.encode_utf16() {
-                fingerprint = (fingerprint ^ u32::from(unit)).wrapping_mul(0x01000193);
-            }
-        };
-        if kind != "mermaid" { append(kind); append("\n"); }
-        for line in &lines[block.start_line + 1..block.end_line] {
-            if crate::validate::is_closing_fence(line.text, ch, count) { break; }
-            append(&line.text[indent.min(leading_spaces(line.text))..]);
-            append("\n");
-        }
-        let changed = format!("mm-{fingerprint:x}") != hash;
-        let distance = (block.start_line + 1).abs_diff(near);
-        if changed && distance > 40 { continue; }
-        let candidate = (changed, distance, block.start_line + 1, block.end_line);
-        if best.is_none_or(|previous| candidate < previous) { best = Some(candidate); }
-    }
-    best.map(|(changed, _, start, end)| (start as u32, end as u32, changed))
-}
-
 fn block_key(lines: &[LineInfo<'_>], block: &BlockSpan) -> String {
     let body = lines[block.start_line..block.end_line].iter().map(|l| l.text).collect::<Vec<_>>().join("\n");
     format!("{:016x}", fnv64(body.as_bytes()))
@@ -2279,8 +2274,17 @@ pub(crate) fn relocate_anchor(text: &str, comment: &mut Value) -> Result<(), Str
         [] => return Err("正文已变化，找不到原批注位置，请重新选取或恢复原文后重试".into()),
         _ => return Err("正文中有多个可能的位置，请重新选取批注位置".into()),
     };
-    anchor.insert("line".into(), json!(target.start_line + 1));
-    anchor.insert("endLine".into(), json!(target.end_line));
+    let (mut start, mut end) = (target.start_line + 1, target.end_line);
+    if let Some(kind) = anchor.get("element").and_then(|e| e["type"].as_str())
+        .filter(|t| crate::comments::diagram_element_label(t).is_some()).and_then(|t| t.split_once('-').map(|p| p.0)) {
+        let charts = crate::element_loc::Elements::parse(text, false);
+        let chart = charts.attached_chart(kind, start, end, &Value::Object(anchor.clone()))
+            .ok_or("正文已变化，无法在原块中唯一确定图表，请重新选取批注位置")?;
+        anchor.insert("chartOffset".into(), json!(chart.start - start));
+        (start, end) = (chart.start, chart.end);
+    }
+    anchor.insert("line".into(), json!(start));
+    anchor.insert("endLine".into(), json!(end));
     Ok(())
 }
 

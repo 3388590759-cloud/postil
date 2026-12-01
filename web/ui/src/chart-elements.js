@@ -3,6 +3,8 @@ import { mermaidId } from './anchor.js';
 
 const SVG = 'http://www.w3.org/2000/svg';
 const specs = new WeakMap();
+const legacyIds = new WeakMap();
+export const stateTransitions = new WeakMap();
 const nodes = svgName => document.createElementNS(SVG, svgName);
 const norm = value => (value || '').replace(/\s+/g, ' ').trim();
 const label = el => [...el.querySelectorAll('text')].map(t => norm(t.textContent)).filter(Boolean).join(' ');
@@ -73,26 +75,34 @@ export function addChartHits(figure, root, kind, data) {
   layer.setAttribute('transform', `translate(${-vb.x} ${-vb.y})`);
   const counts = new Map();
   const covered = new Set();
-  function add(source, role, key, text) {
-    if (!key || source.closest(ignored)) return;
-    covered.add(source);
+  const legacyCounts = new Map();
+  function identifier(counts, role, key) {
     const base = JSON.stringify([role, key]);
     const n = (counts.get(base) || 0) + 1;
     counts.set(base, n);
-    const id = JSON.stringify(n === 1 ? [role, key] : [role, key, n]);
+    return n === 1 ? base : JSON.stringify([role, key, n]);
+  }
+  function add(source, role, key, text, oldKey = key) {
+    if (!key || source.closest(ignored)) return;
+    covered.add(source);
+    const id = identifier(counts, role, key);
+    const oldId = oldKey == null ? null : identifier(legacyCounts, role, oldKey);
     const g = nodes('g');
     addGeometry(g, source, root, role === 'edge');
     if (!g.childElementCount) return;
     g.classList.add('chart-hit');
+    if (oldId && oldId !== id) legacyIds.set(g, oldId);
     specs.set(g, { type: kind + '-' + role, id, text: text || String(key) });
     layer.append(g);
   }
   if (kind === 'dot') {
+    const explicit = new Set(data);
     for (const g of root.querySelectorAll('g.node, g.edge, g.cluster')) {
       const key = norm(g.querySelector(':scope > title')?.textContent);
       const text = label(g);
       const edge = g.classList.contains('edge');
-      add(g, edge ? 'edge' : 'node', edge && text ? [key, text] : key, text || key);
+      const oldKey = edge && text ? [key, text] : key;
+      add(g, edge ? 'edge' : 'node', edge && explicit.has(g.id) ? { id: g.id } : oldKey, text || key, oldKey);
     }
   } else if (kind === 'markmap') {
     const groups = [...root.querySelectorAll('g[data-node-id]')];
@@ -101,8 +111,11 @@ export function addChartHits(figure, root, kind, data) {
   } else if (kind === 'echarts') {
     for (const p of root.querySelectorAll('[ecmeta_series_index][ecmeta_data_index]')) {
       if (p.getAttribute('ecmeta_ssr_type') === 'legend') continue;
-      const item = data?.[p.getAttribute('ecmeta_series_index')]?.[p.getAttribute('ecmeta_data_index')];
-      if (item) add(p, 'data', item.key, item.text);
+      const series = data?.[p.getAttribute('ecmeta_series_index')];
+      const index = p.getAttribute('ecmeta_data_index');
+      const edge = p.getAttribute('ecmeta_ssr_type') === 'edge';
+      const item = series?.[edge ? 'edge:' + index : index];
+      if (item) add(p, 'data', item.key, item.text, edge ? series[index]?.oldKey ?? null : item.oldKey ?? item.key);
     }
   } else if (kind === 'plantuml') {
     const names = new Map();
@@ -147,10 +160,21 @@ function mermaidIndex(svg) {
     if (taskLabel && entry) targets.set(taskLabel, entry);
   }
   const labels = new Map([...svg.querySelectorAll('.edgeLabel [data-id]')].map(el => [el.dataset.id, el]));
+  const transitions = stateTransitions.get(svg);
+  const seenTransitions = new Map();
   for (const el of svg.querySelectorAll('[data-edge][data-id]')) {
     const id = el.getAttribute('data-id');
     const tag = labels.get(id);
-    const entry = add(el, 'edge', id, tag?.textContent);
+    const ends = transitions?.get(id);
+    let key = id;
+    if (ends) {
+      const signature = JSON.stringify([...ends, norm(tag?.textContent)]);
+      const n = (seenTransitions.get(signature) || 0) + 1;
+      seenTransitions.set(signature, n);
+      key = JSON.stringify(['transition', ...ends, norm(tag?.textContent), n]);
+    }
+    const entry = add(el, 'edge', key, tag?.textContent);
+    if (ends) entry.legacy = id;
     if (tag && entry) targets.set(tag, entry);
   }
   const participants = new Map(entries.filter(e => e.el.dataset.et === 'participant').map(e => [e.element.id, e]));
@@ -211,10 +235,13 @@ export function diagramAt(block, target) {
 export function findDiagramTarget(block, spec, result) {
   const svg = block.querySelector('.mermaid-svg > svg');
   if (!svg) return null;
-  const entries = block.dataset.chart ? [...svg.querySelectorAll('.chart-hit')].map(el => ({ el, element: specs.get(el) })) :
+  const entries = block.dataset.chart ? [...svg.querySelectorAll('.chart-hit')].map(el => ({ el, element: specs.get(el), legacy: legacyIds.get(el) })) :
     mermaidIndex(svg).entries;
   const candidates = entries.filter(e => e.element?.type === spec.type);
-  let hit = candidates.find(e => e.element.id === spec.id);
+  let hit = candidates.find(e => e.element.id === spec.id) || candidates.find(e => e.legacy === spec.id);
+  // 老状态图的 edge0 等编号仅在图内有效。修改过的图只能通过唯一标签恢复旧转换。
+  if (spec.type === 'mermaid-edge' && /^edge\d+$/.test(spec.id) && !result.exact &&
+      candidates.some(e => e.el.classList.contains('transition'))) hit = null;
   if (hit && spec.text && hit.element.text !== spec.text) result.exact = false;
   if (!hit && spec.text) {
     const same = candidates.filter(e => e.element.text === spec.text);

@@ -374,7 +374,7 @@ export class Comments {
         if (!r) continue;
         if (r.a != null) r.range = idx.range(r.a, r.b);
         if (c.scope === 'element' && r.el) r.target = this.rail.elementTarget(c, r);
-        this.loc.set(c.id, r);
+        if (!r.missing) this.loc.set(c.id, r);
       }
     }
     this.afterChange();
@@ -1001,6 +1001,8 @@ export class Comments {
         continue;
       }
       if (!r.el) continue;
+      // 尚未绘制的近邻图没有通过元素核对。让磁盘定位器核实当前源码。
+      if (c.scope === 'element' && r.how === 'block' && r.el.matches('.mermaid-block') && !r.target) continue;
       const w = blockWhere(idx, r.el);
       const loc = { ...w, changed };
       const el = c.anchor && c.anchor.element;

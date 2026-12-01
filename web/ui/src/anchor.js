@@ -376,6 +376,13 @@ export function locate(idx, c, opts = {}) {
       chartSource: matches.length === 1 && matches[0] === chart ? chart : null };
     if (matches.length > 1) return null;
   }
+  if (opts.inline && scope === 'element' && an.element && an.element.type !== 'table-cell') {
+    if (!attached) return null;
+    const charts = attached.matches('.mermaid-block') ? [attached] : attached.querySelectorAll('.mermaid-block');
+    const chart = [...charts].find(el => !el.closest('.wiki-note') && matchesElementBlock(el, an.element) &&
+      blockLines(el)?.line === expLine);
+    return chart ? { el: chart, exact: !an.blockHash || blockHash(idx, chart) === an.blockHash, how: 'inline' } : null;
+  }
   if (scope === 'block' || scope === 'element') {
     if (attached && (scope === 'block' || (matchesElementBlock(attached, an.element) &&
         !(an.element?.type === 'table-cell' && attached.querySelectorAll('table').length > 1)))) {
@@ -470,16 +477,15 @@ function locateBlock(idx, an, element = null) {
   if (element?.type === 'table-cell') {
     const tables = [...root.querySelectorAll('table')].filter(t => !t.closest('.wiki-note, .front-matter'));
     const block = t => t.closest('.table-wrap') || t;
-    const same = h && near(tables.map(block).filter(el => blockHash(idx, el) === h));
+    const here = tables.filter(t => headingAbove(root, t) === (an.heading || null)).map(block);
+    const same = h && near(here.filter(el => blockHash(idx, el) === h));
     if (same) return { el: same, exact: true, how: 'hash' };
-    const text = norm(element.text);
-    const matches = text && tables.filter(t => [...t.rows].some(row => [...row.cells].some(td => norm(td.textContent) === text)));
-    const candidates = matches?.length ? matches : tables.filter(t => headingAbove(root, t) === an.heading);
-    const el = near(candidates.map(block));
-    if (el && (matches?.length || Math.abs((blockLines(el)?.line ?? Infinity) - expLine) <= 40)) {
+    const el = near(here);
+    if (el && Math.abs((blockLines(el)?.line ?? Infinity) - expLine) <= 40) {
       return { el, exact: false, how: 'block' };
     }
-    return null;
+    const moved = h && tables.map(block).filter(el => blockHash(idx, el) === h);
+    return moved?.length === 1 ? { el: moved[0], exact: true, how: 'hash' } : null;
   }
   if (h && h.startsWith('mm-')) {
     const hit = near(root.querySelectorAll(`.mermaid-block[data-hash="${CSS.escape(h.slice(3))}"]`));
