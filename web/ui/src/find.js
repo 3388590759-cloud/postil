@@ -207,6 +207,8 @@ export class FindBar {
   pane(v) { return v.read; }
 
   clear() {
+    this.currentChart?.classList.remove('chart-find-current');
+    this.currentChart = null;
     this.ranges = [];
     this.idx = -1;
     this.ecount = 0;
@@ -341,7 +343,7 @@ export class FindBar {
     let lo = 0, hi = this.ranges.length;
     while (lo < hi) {
       const m = (lo + hi) >> 1;
-      const r = this.ranges[m].getBoundingClientRect();
+      const r = this.matchRect(this.ranges[m]);
       // 隐藏的（折叠的 details 里）没有位置，按在后面算
       if (r.height && r.bottom < top) lo = m + 1; else hi = m;
     }
@@ -350,12 +352,20 @@ export class FindBar {
 
   showCurrent(reveal) {
     const r = this.ranges[this.idx];
+    this.currentChart?.classList.remove('chart-find-current');
+    this.currentChart = r?.startContainer.parentElement?.closest('.chart-labels')?.closest('.mermaid-block');
+    this.currentChart?.classList.add('chart-find-current');
     if (HL) {
       if (r) CSS.highlights.set('postil-find-cur', new Highlight(r));
       else CSS.highlights.delete('postil-find-cur');
     }
     this.paint();
     if (r && reveal) this.reveal(r);
+  }
+
+  matchRect(range) {
+    const chart = range.startContainer.parentElement?.closest('.chart-labels')?.closest('.mermaid-block');
+    return (chart || range).getBoundingClientRect();
   }
 
   reveal(range) {
@@ -365,13 +375,13 @@ export class FindBar {
     // 匹配在折叠的 details 里：先展开
     let node = range.startContainer.parentElement;
     for (let d = node && node.closest('details:not([open])'); d; d = d.parentElement && d.parentElement.closest('details:not([open])')) d.open = true;
-    let rect = range.getBoundingClientRect();
+    let rect = this.matchRect(range);
     if (!rect.height && !rect.width) return;
     v.touch();
     const pr = pane.getBoundingClientRect();
     if (rect.top < pr.top + 40 || rect.bottom > pr.bottom - 40) {
       pane.scrollTop += rect.top - pr.top - pane.clientHeight * 0.35;
-      rect = range.getBoundingClientRect();
+      rect = this.matchRect(range);
     }
     // 横向：代码块、宽表格、公式等自己横向滚动的容器
     for (let e = node; e && e !== pane; e = e.parentElement) {

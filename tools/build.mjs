@@ -68,7 +68,9 @@ if (args.has('--check')) {
 
 // 第三方库缺任何一部分（包括后来加入的编辑器 cm/）就重新生成
 const vendor = path.join(root, 'web', 'ui', 'vendor');
-if (!['postil-vendor.js', 'mermaid.min.js', 'cm/editor.js', 'charts/worker.js', 'charts/ready', 'LICENSES/markdown-it-mark-4.0.0.txt'].every((f) => fs.existsSync(path.join(vendor, f)))) {
+const chartWorker = path.join(vendor, 'charts', 'worker.js');
+if (!['postil-vendor.js', 'mermaid.min.js', 'cm/editor.js', 'charts/worker.js', 'charts/ready', 'LICENSES/markdown-it-mark-4.0.0.txt'].every((f) => fs.existsSync(path.join(vendor, f))) ||
+    fs.statSync(chartWorker).mtimeMs < fs.statSync(path.join(root, 'web/vendor-src/charts.mjs')).mtimeMs) {
   execSync('node tools/fetch-vendor.mjs', { cwd: root, stdio: 'inherit' });
 }
 

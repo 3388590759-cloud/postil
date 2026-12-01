@@ -362,6 +362,20 @@ export function locate(idx, c, opts = {}) {
   if (scope === 'document') return null;
   const expLine = an.line != null ? Math.max(0, an.line - 1) : null;
   const attached = opts.inline && expLine != null ? blockAtLine(idx, expLine) : null;
+  if (scope === 'range' && c.kind === 'suggestion' && an.quote) {
+    // V0.7.9 的扩展围栏曾是普通代码块。必须在全文同词重定位之前辨认它。
+    idx.chartSources ??= [...idx.root.querySelectorAll('.mermaid-block[data-chart][data-line]')].map(el => {
+      const code = el.querySelector(':scope > .mermaid-src')?.textContent || '';
+      return { el, code, fingerprint: hash(norm(code)), ...blockLines(el) };
+    });
+    const original = idx.chartSources.find(b => expLine != null && b.line <= expLine && expLine < b.end);
+    const matches = idx.chartSources.filter(b => b.fingerprint === an.blockHash && b.code.includes(an.quote));
+    if (matches.length && idx.blocks().some(b => hash(norm(idx.text.slice(b.a, b.b))) === an.blockHash)) return null;
+    const chart = original || (matches.length === 1 && matches[0]);
+    if (chart) return { el: chart.el, exact: false, how: 'block',
+      chartSource: matches.length === 1 && matches[0] === chart ? chart : null };
+    if (matches.length > 1) return null;
+  }
   if (scope === 'block' || scope === 'element') {
     if (attached && (scope === 'block' || matchesElementBlock(attached, an.element))) {
       return { el: attached, exact: true, how: 'inline' };
@@ -423,6 +437,11 @@ export function locate(idx, c, opts = {}) {
       best = { a: i, b: i + q.length, ctx, d, full: fullP && fullS };
     }
     if (fullP && fullS) break;
+  }
+  // 行号和图块内容同时改变时，仅凭正文的同名词不足以恢复旧建议。
+  if (c.kind === 'suggestion' && an.blockHash && idx.chartSources?.some(chart => chart.code.includes(q)) && !best?.full) {
+    const target = best && topBlock(idx.root, idx.point(best.a)[0]);
+    if (!target || blockHash(idx, target) !== an.blockHash) return null;
   }
   if (best) return { a: best.a, b: best.b, exact: true, how: best.full ? 'exact' : 'quote' };
   const f = fuzzyFind(t, q, expected);

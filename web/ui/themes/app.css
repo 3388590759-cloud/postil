@@ -1076,6 +1076,7 @@ html.export-prepare .content .table-wrap::before,
 html.export-prepare .content .table-wrap::after,
 html.export-prepare .content .mermaid-block.mm-tall::before { display: none !important; }
 html.export-prepare .mermaid-action { display: none !important; }
+html:not(.export-prepare) .mermaid-block.chart-find-current { outline: 2px solid var(--accent); }
 .mermaid-action, .health-location {
   border: 1px solid var(--border); border-radius: 5px; padding: 3px 8px;
   background: var(--ui-solid); color: var(--accent); font: inherit; font-size: 12px; cursor: pointer;

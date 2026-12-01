@@ -4,7 +4,25 @@ import { settings, setSettings } from './settings.js';
 
 const SVG = 'http://www.w3.org/2000/svg';
 const names = { dot: 'Graphviz', markmap: '思维导图', echarts: 'ECharts', plantuml: 'PlantUML' };
-const plantImages = new WeakMap();
+const plantImages = new Map();
+let plantCacheSize = 0;
+export function clearPlantImages() {
+  plantImages.clear();
+  plantCacheSize = 0;
+}
+
+function rememberPlant(code, svg) {
+  const size = code.length + svg.length;
+  const limit = 8 * 1024 * 1024;
+  if (size > limit) return;
+  while (plantImages.size >= 32 || plantCacheSize + size > limit) {
+    const [key, value] = plantImages.entries().next().value;
+    plantCacheSize -= key.length + value.length;
+    plantImages.delete(key);
+  }
+  plantImages.set(code, svg);
+  plantCacheSize += size;
+}
 let worker;
 
 // The diagram scheduler calls one worker job at a time. A stuck layout can be
@@ -43,6 +61,31 @@ function asFigure(text, label) {
   figure.setAttribute('width', String(width));
   figure.setAttribute('role', 'img');
   figure.setAttribute('aria-label', label);
+  // 仅复制 SVG 文字标签到描述中，页内查找可定位图块，渲染器的标记仍留在隔离图片内。
+  const labels = [];
+  const ignored = 'defs, clipPath, mask, symbol, pattern, title, desc, [display="none"], [visibility="hidden"], [opacity="0"]';
+  const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+      if (node.matches(ignored) || node.style?.display === 'none' || node.style?.visibility === 'hidden' ||
+          node.style?.opacity === '0') return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_SKIP;
+    },
+  });
+  let lastLabel;
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const labelNode = n.parentElement.closest('text');
+    if (!labelNode) continue;
+    if (labelNode !== lastLabel && labels.length) labels.push('\n');
+    labels.push(n.data);
+    lastLabel = labelNode;
+  }
+  if (labels.length) {
+    const desc = document.createElementNS(SVG, 'desc');
+    desc.classList.add('chart-labels');
+    desc.textContent = labels.join('');
+    figure.append(desc);
+  }
   const image = document.createElementNS(SVG, 'image');
   image.setAttribute('width', String(width));
   image.setAttribute('height', String(height));
@@ -62,12 +105,30 @@ function fallback(message, code, retry) {
   if (retry) {
     const button = document.createElement('button');
     button.type = 'button';
-    button.className = 'mermaid-action';
+    button.className = 'mermaid-action chart-retry';
     button.textContent = '重新绘制';
     button.addEventListener('click', event => { event.stopPropagation(); retry(); });
     panel.append(button);
   }
   return panel;
+}
+
+// 多行说明里的 “newpage” 是标签正文。仅对独立分页命令回退。
+function hasPageBreak(code) {
+  if (!/^\s*newpage(?:\s|$)/im.test(code)) return false;
+  let endText = '';
+  for (const raw of code.replace(/\/'[\s\S]*?'\//g, '').split('\n')) {
+    const line = raw.trim().toLowerCase();
+    if (endText) {
+      if (line === 'end ' + endText || line === 'end' + endText) endText = '';
+      continue;
+    }
+    const note = /^(?:[hr]?note)\b/.exec(line);
+    if (note && !line.includes(':') && !line.includes('"')) endText = note[0];
+    else if (/^(?:title|legend|header|footer)$/.test(line)) endText = line;
+    else if (/^newpage(?:\s|$)/.test(line)) return true;
+  }
+  return false;
 }
 
 export async function renderChart(block, key, scheme, pageKey, retry) {
@@ -83,26 +144,30 @@ export async function renderChart(block, key, scheme, pageKey, retry) {
     (kind !== 'plantuml' || JSON.stringify(settings.plantuml) === sig);
   if (!current()) return false;
   let result;
+  let canRetry = false;
   try {
     if (!code.trim()) throw new Error('图表源码为空');
     if (kind === 'plantuml') {
       if (prefs.mode === 'off') throw new Error('已关闭。可在主菜单「PlantUML 渲染…」中开启');
-      const previous = plantImages.get(block);
-      if (previous?.sig === sig && previous.code === code) {
-        result = previous.figure;
-      } else {
-        const target = prefs.mode === 'local' ? prefs.jar : prefs.server;
-        const svg = await invoke('render_plantuml', { mode: prefs.mode, target, source: code });
-        if (!current()) return false;
-        result = asFigure(svg, names[kind]);
-        plantImages.set(block, { sig, code, figure: result });
+      if (hasPageBreak(code)) {
+        throw new Error('当前渲染方式只返回一页，以下保留分页图的完整源码');
       }
+      let svg = plantImages.get(code);
+      if (!svg) {
+        const target = prefs.mode === 'local' ? prefs.jar : prefs.server;
+        canRetry = true;
+        svg = await invoke('render_plantuml', { mode: prefs.mode, target, source: code });
+        if (!current()) return false;
+      }
+      result = asFigure(svg, names[kind]);
+      if (!plantImages.has(code)) rememberPlant(code, svg);
     } else {
       result = asFigure(await offline(kind, code, scheme), names[kind]);
     }
   } catch (e) {
-    result = fallback((names[kind] || '图表') + ' · ' + (e.message || String(e)), code,
-      kind === 'plantuml' && prefs.mode !== 'off' ? retry : null);
+    const message = e.message || String(e);
+    result = fallback((names[kind] || '图表') + ' · ' + message, code, canRetry ? retry : null);
+    if (canRetry && /请求失败|渲染超时|HTTP (?:408|429|5\d\d)\b/.test(message)) result.classList.add('mermaid-failed');
   }
   if (!current()) return false;
   out.replaceChildren(result);

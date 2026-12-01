@@ -8,6 +8,7 @@ let loading = null;
 let configKey = '';
 let seq = 0;
 let chain = Promise.resolve();
+let plantChain = Promise.resolve();
 const cache = new Map();
 // 仅信任由本次渲染产生的操作按钮；文档 HTML 不能伪造可写回的修复。
 export const diagramActions = new WeakMap();
@@ -330,11 +331,6 @@ async function renderOne(block, key, scheme) {
   return true;
 }
 
-/** 整篇导出也会重试上次遇到临时渲染故障的图块。 */
-export function renderMermaid(root, theme, scheme) {
-  return renderMermaidBlocks(root.querySelectorAll('.mermaid-block'), theme, scheme, true);
-}
-
 /** 返回本次实际替换过内容的块，供正在查找或查看大图的视图更新引用。 */
 export function renderMermaidBlocks(list, theme, scheme, retry = false) {
   const key = theme + '|' + scheme;
@@ -358,9 +354,10 @@ export function renderMermaidBlocks(list, theme, scheme, retry = false) {
   if (!pending.length) return Promise.resolve(changed);
   const vh = window.innerHeight;
   pending.sort((a, b) => Math.abs(a.getBoundingClientRect().top - vh / 3) - Math.abs(b.getBoundingClientRect().top - vh / 3));
-  const job = chain.then(async () => {
-    for (const b of pending) {
+  const draw = async blocks => {
+    for (const b of blocks) {
       if (pageKey() !== key) break;
+      if (!retry && document.documentElement.classList.contains('export-prepare')) break;
       if (b.dataset.rendered === key && !(retry && b.querySelector('.mermaid-failed'))) continue;
       const retryChart = () => {
         delete b.dataset.rendered;
@@ -370,10 +367,21 @@ export function renderMermaidBlocks(list, theme, scheme, retry = false) {
       const drawn = b.dataset.chart ? await renderChart(b, key, scheme, pageKey, retryChart) : await renderOne(b, key, scheme);
       if (drawn) changed.push(b);
     }
-    return changed;
-  });
-  chain = job.catch((e) => console.error(e));
-  return job;
+  };
+  const local = pending.filter(b => b.dataset.chart !== 'plantuml');
+  const plant = pending.filter(b => b.dataset.chart === 'plantuml');
+  const jobs = [];
+  if (local.length) {
+    const job = chain.then(() => draw(local));
+    chain = job.catch(e => console.error(e));
+    jobs.push(job);
+  }
+  if (plant.length) {
+    const job = plantChain.then(() => draw(plant));
+    plantChain = job.catch(e => console.error(e));
+    jobs.push(job);
+  }
+  return Promise.all(jobs).then(() => changed);
 }
 
 export function mermaidIdle() { return chain; }

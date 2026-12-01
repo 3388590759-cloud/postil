@@ -54,7 +54,9 @@ Postil 是一个跨平台的 Markdown 阅读器，带源码编辑、分屏预览
 `plantuml` 图块默认显示源码。打开主菜单「PlantUML 渲染…」，可选择以下方式。
 
 - **本机 Java**　安装 Java，选用支持 `SANDBOX` 的 PlantUML（1.2020.11 或更新），输入 `plantuml.jar` 的绝对路径。Postil 从 `JAVA_HOME` 或 `PATH` 查找 Java，以沙箱模式执行渲染。[PlantUML 官方安全配置说明](https://plantuml.com/security)
-- **自选服务器**　输入 PlantUML 服务根地址（例如 `https://example.org/plantuml`），核对目标并点击「允许并启用」。阅读或导出时，相应图块的源码会发送到这个地址。可随时从同一菜单关闭。
+- **自选服务器**　输入 PlantUML 服务根地址（例如 `https://example.org/plantuml`），核对目标并点击「允许并启用」。阅读时按视口绘制，复制选区和导出章节时只绘制相应范围内的图块。可随时从同一菜单关闭。
+
+当前版本遇到显式 `newpage` 分页命令，会在阅读视图和导出文件中显示提示及完整源码。需要逐页图像时，可将各页拆为独立的 PlantUML 围栏。
 
 ## 数据与隐私说明
 

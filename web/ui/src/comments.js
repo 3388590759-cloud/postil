@@ -9,6 +9,7 @@ import { el, toast, basename } from './util.js';
 import { settings } from './settings.js';
 import { answerDialog, ask, choose } from './dialog.js';
 import { saveView } from './save.js';
+import { parseMarkdown, chartKind } from './render.js';
 import {
   TextIndex, locate, anchorFromRange, anchorFromBlock, anchorFromCell, anchorFromDiagram, topBlock, blockLines, sourceSpan, touchesEmbed,
   rangeWhere, blockWhere, blockKind, lineOfId, norm, textOf,
@@ -598,13 +599,14 @@ export class Comments {
     if (v.wikiReady) await v.wikiReady;
     const ed = await v.ensureEditor();
     if (!ed || v.disposed) return false;
+    if (v.stale || v.editTimer || v.refreshSoon.pending()) v.update();
+    if (v.wikiReady) await v.wikiReady;
+    if (this.relocRaf || this.idxSeq !== v.renderSeq) this.relocate();
     const r = this.loc.get(id);
-    if (!r || r.a == null) { toast('找不到这条建议对应的原文，无法自动应用。可以在源码里手动修改', { error: true, ms: 5000 }); return false; }
+    if (!r || (r.a == null && !r.chartSource)) { toast('找不到这条建议对应的原文，无法自动应用。可以在源码里手动修改', { error: true, ms: 5000 }); return false; }
     const idx = this.index();
-    const quote = idx.text.slice(r.a, r.b);
-    const s = idx.lineAt(r.a), e = idx.lineAt(Math.max(r.a, r.b - 1));
-    const from = s ? s.line : 0;
-    const to = e ? e.end : from + 1;
+    const chart = r.chartSource;
+    const quote = chart ? c.anchor.quote : idx.text.slice(r.a, r.b);
     // 旧批注没有来源标记。若原定位行含嵌入，不能凭重新匹配到的同名文字写回。
     const original = c.anchor;
     const legacyMixed = original?.embedded == null && original?.line &&
@@ -619,10 +621,27 @@ export class Comments {
       toast('建议涉及嵌入内容，请打开原笔记核对并修改', { error: true });
       return false;
     }
-    if (c.thread?.[0]?.author?.client && (r.exact === false || c.anchor?.quote !== quote)) {
+    if (!chart && c.thread?.[0]?.author?.client && (r.exact === false || c.anchor?.quote !== quote)) {
       toast('建议原文已变化，请重新选择目标文字后应用', { error: true }); return false;
     }
-    const span = sourceSpan(ed.text(), from, to, quote);
+    let span;
+    if (chart) {
+      const body = chart.code.replace(/\n$/, '');
+      const offset = body.indexOf(quote);
+      const fence = parseMarkdown(ed.text()).find(t => t.type === 'fence' && t.map[0] === chart.line);
+      if (!fence || chartKind(fence.info) !== chart.el.dataset.chart || fence.map[1] !== chart.end || fence.content !== chart.code) {
+        toast('图表源码已变化，请重新核对建议', { error: true }); return false;
+      }
+      const start = ed.doc.line(Math.min(chart.line + 2, ed.doc.lines)).from;
+      const end = ed.doc.line(Math.min(chart.end - 1, ed.doc.lines)).to;
+      if (offset < 0 || body.indexOf(quote, offset + 1) >= 0 || ed.doc.sliceString(start, end) !== body) {
+        toast('旧图表建议的位置有歧义，请在源码中核对', { error: true }); return false;
+      }
+      span = { from: start + offset, to: start + offset + quote.length };
+    } else {
+      const s = idx.lineAt(r.a), e = idx.lineAt(Math.max(r.a, r.b - 1));
+      span = sourceSpan(ed.text(), s?.line ?? 0, e?.end ?? (s?.line ?? 0) + 1, quote);
+    }
     if (span.error) { toast(`无法自动应用：${span.error}。可以在源码里手动修改`, { error: true, ms: 6000 }); return false; }
     const insert = String(c.suggestion.replace ?? '').replace(/\r\n?/g, '\n');
     if (this.storage === 'sidecar' && c.thread?.[0]?.author?.client && c.anchor?.line) {

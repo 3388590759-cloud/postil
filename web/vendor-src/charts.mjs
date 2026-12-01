@@ -8,14 +8,20 @@ async function draw({ kind, code, scheme }) {
     const ink = dark ? '#e9edf2' : '#253043';
     const attrs = { color: ink, fontcolor: ink, fontname: 'sans-serif', fontsize: 14 };
     return viz.renderString(code, { format: 'svg', graphAttributes: { ...attrs, bgcolor: 'transparent' },
-      nodeAttributes: attrs, edgeAttributes: attrs });
+      nodeAttributes: { ...attrs, fillcolor: dark ? '#374151' : '#e5e7eb' }, edgeAttributes: attrs });
   }
   if (kind === 'markmap') {
     const { parse } = await import('@markmap/parse');
     const mm = await import('@markmap/render');
     const { root, frontmatter } = parse(code);
+    const folded = new Set();
+    function collectFolds(node) {
+      if (node.data?.fold || node.data?.foldAll) folded.add(node.id);
+      else node.children.forEach(collectFolds);
+    }
+    collectFolds(root);
     const measurer = mm.createCanvasMeasurer(new OffscreenCanvas(1, 1).getContext('2d'));
-    const { options } = mm.resolveRenderOptions({ measurer,
+    const { options } = mm.resolveRenderOptions({ measurer, folded,
       plugins: [mm.basicContent, mm.createImageContent({ allow: () => false }), mm.noteContent] }, frontmatter.markmap);
     return mm.toSVGString(mm.renderTree(root, options), { padding: 10, colorScheme: scheme });
   }

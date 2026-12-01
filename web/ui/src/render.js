@@ -265,6 +265,10 @@ export function isMathFence(lang, code) {
 const chartKinds = new Map(Object.entries({ dot: 'dot', graphviz: 'dot', markmap: 'markmap',
   echarts: 'echarts', plantuml: 'plantuml', puml: 'plantuml' }));
 
+export function chartKind(info) {
+  return chartKinds.get(info.trim().split(/\s+/)[0].toLowerCase());
+}
+
 function fenceRenderer(tokens, idx, options, env) {
   const t = tokens[idx];
   const info = (t.info || '').trim();
@@ -273,7 +277,7 @@ function fenceRenderer(tokens, idx, options, env) {
   // 结束行（不含）：最后一个块里的阅读位置按真实行数换算（linemap.js）
   const end = t.map ? t.map[1] : line + 1;
   let code = t.content;
-  const kind = env.chartFences !== false && chartKinds.get(lang);
+  const kind = env.chartFences !== false && chartKind(lang);
   if (lang === 'mermaid' || kind) {
     // data-key：增量渲染时按“源码哈希 + 第几次出现”配对，前面插入新图时后面画好的图不用重画
     const h = kind ? hash(kind + '\n' + code) : hash(code);

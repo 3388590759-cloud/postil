@@ -12,7 +12,7 @@ import { lightboxKey, lightboxOpen, lightboxState, closeLightbox, copyImage, use
 import { ask, choose, dialogOpen, dialogState, answerDialog } from './dialog.js';
 import { mergeOpen, mergeState, mergeAct, notifyMergeDiskChanged } from './merge.js';
 import { settings, refreshSettings, onSettings, setSettings } from './settings.js';
-import { configurePlantuml } from './charts.js';
+import { configurePlantuml, clearPlantImages } from './charts.js';
 import { loadEditor } from './editor.js';
 import { saveView, ENCODE_TARGETS } from './save.js';
 import { VERSION } from './version.js';
@@ -506,6 +506,7 @@ let lastPlantuml = JSON.stringify(settings.plantuml);
 onSettings(() => {
   const nextPlantuml = JSON.stringify(settings.plantuml);
   const plantChanged = nextPlantuml !== lastPlantuml;
+  if (plantChanged) clearPlantImages();
   lastPlantuml = nextPlantuml;
   const autoNow = !settings.follow || settings.follow.autoReload !== false;
   const resumed = !lastAutoReload && autoNow;

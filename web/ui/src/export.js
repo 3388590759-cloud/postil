@@ -8,7 +8,7 @@
 import { invoke, log } from './ipc.js';
 import { esc, basename, nextFrame, toast, textWalker } from './util.js';
 import { appearance } from './appearance.js';
-import { renderMermaid, mermaidIdle } from './mermaid.js';
+import { renderMermaidBlocks, mermaidIdle } from './mermaid.js';
 import { clearPaint as clearCommentPaint } from './rail.js';
 import { exportWikiLinks } from './wiki.js';
 
@@ -250,7 +250,7 @@ function missingImageEl(img, inline = false) {
 }
 
 // ---------- 通用：导出前准备（浅色、全篇图表、清除高亮与界面浮层） ----------
-async function prepareForExport(v, hooks = {}) {
+async function prepareForExport(v, hooks = {}, range = null) {
   const docEl = document.documentElement;
   const theme = docEl.dataset.theme || 'postil';
   const origTitle = document.title;
@@ -316,7 +316,8 @@ async function prepareForExport(v, hooks = {}) {
     }
     const cur = hooks.activeView && hooks.activeView();
     const visible = cur || v;
-    if (!visible.disposed && visible.visible()) visible.rerenderDiagrams();
+    // 捕获长图时视口会变宽、变高。按恢复后的阅读视口重新观察，避免用导出布局的可见范围发起请求。
+    if (!visible.disposed && visible.visible()) visible.watchDiagrams();
     if (cur && cur !== v && !cur.disposed) cur.cmts.rail.update();
     hooks.restoreFind && hooks.restoreFind();
     if (savedSel && !v.disposed && v.visible() && savedSel.an.isConnected && savedSel.fn.isConnected) {
@@ -329,7 +330,8 @@ async function prepareForExport(v, hooks = {}) {
   };
 
   try {
-    await renderMermaid(v.content, theme, 'light');
+    const diagrams = [...v.content.querySelectorAll('.mermaid-block')];
+    await renderMermaidBlocks(range ? diagrams.filter(b => range.intersectsNode(b)) : diagrams, theme, 'light', true);
     if (v.disposed) return restore;
     await mermaidIdle();
     if (v.disposed) return restore;
@@ -432,10 +434,12 @@ export async function copyRich(v, hooks = {}) {
   let restore = null;
   let live = [];
   try {
-    restore = await prepareForExport(v, hooks);
+    restore = await prepareForExport(v, hooks, range);
     if (v.disposed) return null;
     const content = v.content;
-    if (range && !range.commonAncestorContainer.isConnected) range = null;
+    if (range && (range.collapsed || !content.contains(range.commonAncestorContainer))) {
+      throw new Error('选区已变化，请重新选择后复制');
+    }
     live = Array.from(content.querySelectorAll('*'));
     live.forEach((n, i) => n.setAttribute('data-rid', String(i)));
 
@@ -828,8 +832,18 @@ export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', pa
       v.update();
     }
     const sec = scope === 'section' ? currentSection(v) : null;
+    let sectionRange = null;
+    if (sec) {
+      sectionRange = document.createRange();
+      sectionRange.selectNodeContents(v.content);
+      sectionRange.setStartBefore(sec.start);
+      if (sec.end) sectionRange.setEndBefore(sec.end);
+    }
     toast('正在生成长图…', { ms: 10000 });
-    restore = await prepareForExport(v, hooks);
+    restore = await prepareForExport(v, hooks, sectionRange);
+    if (sec && (!sec.start.isConnected || (sec.end && !sec.end.isConnected))) {
+      throw new Error('章节已变化，请重新导出');
+    }
     if (v.disposed) { toast('原文档已关闭，已取消生成长图'); return null; }
     await invoke('export_capture_begin', { width: 960, height: 1000 });
     metricsSet = true;

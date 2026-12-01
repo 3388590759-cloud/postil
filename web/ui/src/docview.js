@@ -752,7 +752,7 @@ export class DocView {
   }
 
   drawNear() {
-    if (!this.near.size) return;
+    if (!this.near.size || document.documentElement.classList.contains('export-prepare')) return;
     renderMermaidBlocks(this.near, appearance.theme, appearance.scheme).then((changed) => {
       if (this.disposed) return;
       this.diagramsChanged(changed);
