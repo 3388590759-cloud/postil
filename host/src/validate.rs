@@ -466,6 +466,12 @@ pub async fn document_health(path: String, text: String, workspace: Option<PathB
 #[derive(Deserialize, Serialize)]
 pub struct WikiRef { pub target: String, pub line: u32 }
 
+#[derive(Deserialize, Serialize)]
+pub struct ParsedLink { image: bool, target: String, line: u32 }
+
+#[derive(Deserialize, Serialize)]
+pub struct Structure { headings: Vec<(u32,u8)>, links: Vec<ParsedLink>, footnotes: Vec<String> }
+
 struct AnchorRef {
     file: String,
     fragment: String,
@@ -482,7 +488,7 @@ fn has_anchor(anchors: &HashSet<String>, fragment: &str) -> bool {
 
 pub fn validate_document(
     doc: &Path, text: &str, renderer_issues: Vec<RendererIssue>, self_anchors: &HashSet<String>,
-    (workspace, wiki_refs): (Option<&Path>, &[WikiRef]),
+    (workspace, wiki_refs, structure): (Option<&Path>, &[WikiRef], Option<&Structure>),
     read_anchors: impl Fn(Vec<String>) -> Result<Vec<HashSet<String>>, String>,
 ) -> Result<ValidateResult, String> {
     let mut issues: Vec<Issue> = renderer_issues.into_iter().map(|r| Issue {
@@ -524,6 +530,14 @@ pub fn validate_document(
     let mut definitions = HashMap::new();
     let mut references = Vec::new();
 
+    let mut parsed_headings = HashMap::new();
+    if let Some(s) = structure {
+        parsed_headings.extend(s.headings.iter().copied());
+        footnote_defs.extend(s.footnotes.iter().cloned());
+        for link in &s.links {
+            check_ref(link.image, &link.target, link.line, base_dir, self_anchors, &mut linked, &mut issues);
+        }
+    }
     for (idx, raw) in lines.iter().enumerate().skip(start_i) {
         let line = raw.trim_end_matches('\r');
         let ln = (idx + 1) as u32;
@@ -558,7 +572,9 @@ pub fn validate_document(
         }
 
         // 1. 标题层级跳跃
-        if let Some((level, _)) = heading_at(line, lines.get(idx + 1).copied()) {
+        let level = if structure.is_some() { parsed_headings.get(&ln).copied() }
+            else { heading_at(line, lines.get(idx + 1).copied()).map(|(n,_)|n) };
+        if let Some(level) = level {
             if prev_heading > 0 && level > prev_heading + 1 {
                 issues.push(Issue {
                     kind: "heading-skip".into(),
@@ -587,6 +603,8 @@ pub fn validate_document(
             footnote_refs.push((id, ln));
         }
 
+        // 旧版渲染报告缺少 token 链接时兼容原有逐行扫描。
+        if structure.is_some() { continue; }
         // 4. 相对链接与本地图片
         for (is_img, target) in scan_md_links_and_images(line, ln, &mut references) {
             check_ref(
@@ -807,7 +825,7 @@ mod tests {
         let headings = |src: &str| -> HashSet<String> {
             src.lines().filter_map(|l| parse_atx_heading(l).map(|(_, title)| slugify(title))).collect()
         };
-        validate_document(doc, text, vec![], &headings(text), (None, &[]), |docs| {
+        validate_document(doc, text, vec![], &headings(text), (None, &[], None), |docs| {
             Ok(docs.iter().map(|s| headings(s)).collect())
         }).unwrap()
     }

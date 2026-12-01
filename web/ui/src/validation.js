@@ -39,6 +39,19 @@ export function documentAnchors(tokens) {
 function renderInputs(path, text, issues) {
   let anchors = [];
   const diagrams = [], maths = [], literalRanges = [], wikiRefs = [];
+  const structure = { headings: [], links: [], footnotes: [] };
+  function htmlLinks(html, line) {
+    if (!/<(?:a|img)\b/i.test(html)) return;
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html.replace(/<(a|img)\b|\n/gi, (m, tag) => {
+      if (!tag) { line++; return m; }
+      return '<' + tag + ' data-postil-validate-line="' + line + '"';
+    });
+    for (const n of tpl.content.querySelectorAll('a[href], img[src]')) {
+      const image = n.tagName === 'IMG';
+      structure.links.push({ image, target:n.getAttribute(image?'src':'href'), line:Number(n.dataset.postilValidateLine) });
+    }
+  }
   if (/\.(mmd|mermaid)$/i.test(path)) {
     diagrams.push({ line: 1, code: text.replace(/\r\n?/g, '\n') });
   } else if (/\.(md|markdown|mdown|mkd|mkdn|mdx)$/i.test(path)) {
@@ -49,6 +62,9 @@ function renderInputs(path, text, issues) {
     for (const t of tokens) {
       if (t.type === 'tr_open') row = t.map?.[0] ?? 0;
       let line = (t.map?.[0] ?? row) + 1;
+      if (t.type === 'heading_open') structure.headings.push([line, Number(t.tag.slice(1))]);
+      if (t.type === 'footnote_open' && t.meta.label) structure.footnotes.push(t.meta.label);
+      if (t.type === 'html_block') htmlLinks(t.content,line);
       if (t.type === 'fence') {
         const bodyLines = (t.content.match(/\n/g) || []).length + Number(!!t.content && !t.content.endsWith('\n'));
         if (t.map[1] - t.map[0] < bodyLines + 2) {
@@ -77,6 +93,12 @@ function renderInputs(path, text, issues) {
         for (const child of t.children || []) {
           const ref = child.attrGet('data-wiki-embed') ?? child.attrGet('data-wiki-link');
           if (ref) wikiRefs.push({ target: ref, line });
+          else if (child.type === 'link_open' || child.type === 'image') {
+            const image = child.type === 'image';
+            const target = child.attrGet(image?'src':'href');
+            const sourceLine = image ? child.attrGet('data-src-line') : child.meta?.sourceLine;
+            if (target) structure.links.push({image,target,line:sourceLine==null?line:Number(sourceLine)+1});
+          } else if (child.type === 'html_inline') htmlLinks(child.content,line);
           if (child.type === 'math_inline' || child.type === 'math_block') {
             const input = child.type === 'math_inline' ? inlineMathInput(child.content) : { tex: child.content, display: true };
             maths.push({ line: (child.meta?.sourceLine ?? line - 1) + 1, ...input });
@@ -87,12 +109,12 @@ function renderInputs(path, text, issues) {
       }
     }
   }
-  return { diagrams, maths, literalRanges, anchors, wikiRefs };
+  return { diagrams, maths, literalRanges, anchors, wikiRefs, structure };
 }
 
 export async function validateRenderInMemory(path, text) {
   const issues = [];
-  const { diagrams: mmBlocks, maths, literalRanges, anchors, wikiRefs } = renderInputs(path, text, issues);
+  const { diagrams: mmBlocks, maths, literalRanges, anchors, wikiRefs, structure } = renderInputs(path, text, issues);
   if (mmBlocks.length) {
     try {
       const mm = await ensureMermaid();
@@ -139,5 +161,5 @@ export async function validateRenderInMemory(path, text) {
       }
     }
   }
-  return { checked: true, issues, literalRanges, anchors, wikiRefs };
+  return { checked: true, issues, literalRanges, anchors, wikiRefs, structure };
 }

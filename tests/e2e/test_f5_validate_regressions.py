@@ -166,6 +166,12 @@ def run(exe, work):
         assert all("#line" in issue["message"] for issue in report["issues"])
         passed(8, "同页及跨文档的多行标题、重复标题、HTML ID 通过，仅错误末行锚点告警")
 
+        nested = doc("嵌套结构.md", "# 一级\n\n> ### 三级\n\n[![图](missing.png)](missing.md)\n\n"
+                     '<a href="missing.html">链接</a>\n\n> [^a]: 注\n\n引用 [^a]\n')
+        assert locations(three(nested, 1)) == [
+            ("heading-skip", 3), ("broken-link", 5), ("missing-image", 5), ("broken-link", 7)]
+        passed(10, "引用标题、嵌套图片、HTML 坏链和引用内脚注在三个入口一致")
+
         (work / "validate").mkdir(exist_ok=True)
         assert not cli(good, 0)["issues"]
         assert locations(cli(bad, 1)) == [("mermaid", 5)]

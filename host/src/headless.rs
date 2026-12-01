@@ -29,13 +29,15 @@ pub struct RenderReport {
     pub wiki_refs: Vec<validate::WikiRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anchor_sets: Vec<HashSet<String>>,
+    #[serde(default)]
+    pub structure: Option<validate::Structure>,
 }
 
 impl RenderReport {
     pub fn finish(mut self, path: &Path, text: &str, workspace: Option<&Path>) -> Result<validate::ValidateResult, String> {
         if !self.checked { return Err(self.error.unwrap_or_else(|| "渲染校验未完成".into())); }
         // 掩掉解析器识别出的完整区块，保留行号供链接、标题和脚注诊断使用。
-        let refs = (workspace, self.wiki_refs.as_slice());
+        let refs = (workspace, self.wiki_refs.as_slice(), self.structure.as_ref());
         if self.literal_ranges.is_empty() { return validate::validate_document(path, text, self.issues, &self.anchors, refs, linked_anchors); }
         self.literal_ranges.sort_unstable();
         let mut ranges = self.literal_ranges.into_iter().peekable();
@@ -82,7 +84,7 @@ fn run_worker() -> Result<(), String> {
                 .build();
             if let Err(e) = result {
                 let _ = app.state::<mpsc::Sender<RenderReport>>().send(RenderReport {
-                    checked: false, issues: vec![], literal_ranges: vec![], anchors: HashSet::new(), wiki_refs: vec![], anchor_sets: vec![], error: Some(format!("后台渲染器无法启动：{e}")),
+                    checked: false, issues: vec![], literal_ranges: vec![], anchors: HashSet::new(), wiki_refs: vec![], anchor_sets: vec![], structure: None, error: Some(format!("后台渲染器无法启动：{e}")),
                 });
                 app.handle().exit(2);
             }

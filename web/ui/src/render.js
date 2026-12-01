@@ -170,6 +170,7 @@ function imgLines(state) {
         ln += (c.content.match(/\n/g) || []).length;
       }
       else if (c.type === 'image' || c.type === 'wiki_embed_open') c.attrSet('data-src-line', String(ln));
+      else if (c.type === 'link_open') c.meta = { ...c.meta, sourceLine: ln };
       else if (c.type === 'html_inline') {
         c.content = markHtmlImgs(c.content, ln);
         ln += (c.content.match(/\n/g) || []).length;
