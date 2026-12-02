@@ -67,7 +67,8 @@ export class TabManager {
   // ---------- 状态上报 ----------
   serialize(t) {
     const line = t.view && t.id === this.activeId && t.view.data ? t.view.currentLine() : t.line;
-    const out = { ...t.extra, id: t.id, path: t.path, mode: t.mode, line: Math.round(line * 100) / 100, zoom: t.zoom };
+    const mode = t.view?.modeBeforeFocus ?? t.mode;
+    const out = { ...t.extra, id: t.id, path: t.path, mode, line: Math.round(line * 100) / 100, zoom: t.zoom };
     if (t.encoding) out.encoding = t.encoding;
     if (t.logPage != null) out.logPage = t.logPage;
     if (t.seen) out.seen = t.seen;

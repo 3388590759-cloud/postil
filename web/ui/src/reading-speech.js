@@ -27,10 +27,17 @@ function* blockSentences(parts) {
 }
 
 function* sentences(root, selection) {
-  const walker = textWalker(root, SKIP);
+  const walker = textWalker(root, SKIP, 'br');
   let previous = null, parts = [], size = 0;
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     if (selection && !selection.intersectsNode(node)) continue;
+    if (node.nodeName === 'BR') {
+      yield* blockSentences(parts);
+      parts = [];
+      size = 0;
+      previous = null;
+      continue;
+    }
     const block = node.parentElement.closest(TEXT_BLOCK) || root;
     if (block !== previous && node.data.trim()) {
       yield* blockSentences(parts);

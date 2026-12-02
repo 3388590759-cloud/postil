@@ -1,8 +1,8 @@
 import { appearance } from './appearance.js';
 import { invoke } from './ipc.js';
 import { renderMermaidBlocks } from './mermaid.js';
-import { parseMarkdown } from './render.js';
-import { el, nextFrame, pathKey, toast } from './util.js';
+import { parseMarkdown, slugify } from './render.js';
+import { el, hash, nextFrame, openDetails, pathKey, toast } from './util.js';
 
 const HEADINGS = ':scope > :is(h1,h2,h3,h4)';
 const FOCUS_BLOCKS = 'p,li,h1,h2,h3,h4,h5,h6,pre,table,summary,.mermaid-block,.math-block';
@@ -11,12 +11,61 @@ export function readingAvailable(view) {
   return !!(view?.data?.kind === 'markdown' && !view.gated && !view.error);
 }
 
-export function readingSectionKey(heading) {
-  return heading.id || heading.textContent.trim();
+function repeatedKeys(keys) {
+  const seen = new Set(), repeated = new Set();
+  for (const key of keys) {
+    if (seen.has(key)) repeated.add(key);
+    seen.add(key);
+  }
+  return repeated;
+}
+
+function sectionKeys(view) {
+  const headings = [...view.content.querySelectorAll(HEADINGS)];
+  if (!headings.length) return new Map();
+  const text = view.text();
+  const lines = text.split(/\r\n?|\n/);
+  const signatures = headings.map((h, i) => {
+    const start = Number(h.dataset.line);
+    const next = Number(headings[i + 1]?.dataset.line);
+    const end = Number.isInteger(next) ? Math.max(start + 1, next) : lines.length;
+    const source = Number.isInteger(start) ? lines.slice(start, end).join('\n').trimEnd() : '';
+    return JSON.stringify([h.localName, h.textContent.trim(), source.length, hash(source)]);
+  });
+  const repeated = repeatedKeys(signatures);
+  const revision = repeated.size ? hash(text) : null;
+  return new Map(headings.map((h, i) => {
+    const key = signatures[i];
+    // 完全相同的章节只在同一修订内按顺序区分。
+    return [h, repeated.has(key) ? JSON.stringify([key, revision, i]) : key];
+  }));
 }
 
 function savedSections(key) {
-  try { return new Set(JSON.parse(localStorage.getItem(key) || '[]')); } catch { return new Set(); }
+  try {
+    const value = JSON.parse(localStorage.getItem(key));
+    return Array.isArray(value) ? new Set(value) : null;
+  } catch { return null; }
+}
+
+function storeSections(key, sections) {
+  try { localStorage.setItem(key, JSON.stringify([...sections])); } catch { /* 存储不可用时保留本次记录 */ }
+}
+
+function migrateSections(key, view) {
+  const sections = new Set();
+  const legacy = savedSections('postil:read-sections:' + pathKey(view.tab.path));
+  if (!legacy) return sections;
+  const headings = [...view.content.querySelectorAll('h1,h2,h3,h4,h5,h6')];
+  const oldId = (h) => h.id || h.textContent.trim();
+  const duplicates = repeatedKeys(headings.map(oldId));
+  const names = repeatedKeys(headings.map(h => slugify(h.textContent)));
+  for (const [heading, id] of view.readSectionKeys) {
+    const old = oldId(heading);
+    if (legacy.has(old) && !duplicates.has(old) && !names.has(slugify(heading.textContent))) sections.add(id);
+  }
+  storeSections(key, sections);
+  return sections;
 }
 
 function speakerNotes(text) {
@@ -89,8 +138,8 @@ export class ReadingView {
     this.progress.hidden = true;
     document.body.append(this.progress);
     window.addEventListener('storage', (e) => {
-      if (!this.view || this.sectionStore() !== e.key) return;
-      this.view.readSections = savedSections(e.key);
+      if (!e.key || this.sectionKey !== e.key) return;
+      this.view.readSections = savedSections(e.key) || new Set();
       this.onSections();
     });
   }
@@ -103,9 +152,9 @@ export class ReadingView {
       this.view?.read.removeEventListener('scroll', this.scroll);
       this.view?.content.removeEventListener('pointerdown', this.pointer);
       this.resize.disconnect();
-      this.sections?.disconnect();
+      this.watchSections(null);
       this.view = view;
-      this.sectionObserverKey = null;
+      this.sectionKey = null;
       if (view) {
         view.read.addEventListener('scroll', this.scroll, { passive: true });
         view.content.addEventListener('pointerdown', this.pointer);
@@ -118,33 +167,43 @@ export class ReadingView {
     this.schedule();
   }
 
-  sectionStore() { return `postil:read-sections:${pathKey(this.view.tab.path)}`; }
-
   observeSections() {
     const v = this.view;
-    const key = this.available() ? this.sectionStore() : null;
-    const observe = !!key && v.tab.mode !== 'source' && this.mode !== 'present';
-    if (key === this.sectionObserverKey && this.sectionSeq === v?.renderSeq && observe === this.observing) return;
+    const key = this.available() ? 'postil:read-sections-v2:' + pathKey(v.tab.path) : null;
+    const changedFile = this.sectionKey !== key;
+    const changed = changedFile || this.sectionSeq !== v?.renderSeq;
+    if (changed) {
+      this.sectionKey = key;
+      this.sectionSeq = v?.renderSeq;
+      if (v) {
+        v.readSectionKeys = key ? sectionKeys(v) : null;
+        if (changedFile) v.readSections = key ? savedSections(key) ?? migrateSections(key, v) : null;
+        this.onSections();
+      }
+    }
+    if (this.mode === 'present') return;
+    const root = key && v.tab.mode !== 'source' ? v.read : null;
+    if (changed || root !== this.sectionRoot) this.watchSections(root, v?.readSectionKeys);
+  }
+
+  watchSections(root, keys) {
     this.sections?.disconnect();
-    this.sectionObserverKey = key;
-    this.sectionSeq = v?.renderSeq;
-    this.observing = observe;
-    if (!key) return;
-    v.readSections = savedSections(key);
-    this.onSections();
-    if (!observe) return;
+    this.sections = null;
+    this.sectionRoot = root;
+    if (!root || !keys?.size) return;
+    const v = this.view, key = this.sectionKey;
     const observer = new IntersectionObserver((entries) => {
-      if (this.sections !== observer || this.view !== v || v.tab.mode === 'source' || this.mode === 'present') return;
+      if (this.sections !== observer) return;
       const now = entries.filter(e => e.isIntersecting && e.intersectionRect.height > 0)
-        .map(e => readingSectionKey(e.target)).filter(k => k && !v.readSections.has(k));
+        .map(e => keys.get(e.target)).filter(k => !v.readSections.has(k));
       if (!now.length) return;
-      for (const k of savedSections(key)) v.readSections.add(k);
+      for (const k of savedSections(key) || []) v.readSections.add(k);
       for (const k of now) v.readSections.add(k);
-      try { localStorage.setItem(key, JSON.stringify([...v.readSections])); } catch { /* 存储不可用时仍保留本次记录 */ }
+      storeSections(key, v.readSections);
       this.onSections();
-    }, { root: v.read });
+    }, { root });
     this.sections = observer;
-    for (const h of v.content.querySelectorAll(HEADINGS)) observer.observe(h);
+    for (const h of keys.keys()) observer.observe(h);
   }
 
   rendered(view) {
@@ -165,7 +224,10 @@ export class ReadingView {
       this.progress.setAttribute('aria-valuenow', Math.round(progress * 100));
     }
     if (this.mode !== 'focus') return;
-    if (this.pinned && v.content.contains(this.pinned)) return;
+    if (this.pinned && v.content.contains(this.pinned)) {
+      this.focusBlock(this.pinned);
+      return;
+    }
     const { read, map } = v;
     const top = read.scrollTop;
     const line = map.yToLine(top + read.clientHeight * 0.35);
@@ -176,9 +238,10 @@ export class ReadingView {
 
   focusBlock(block, pin = true) {
     if (pin) this.pinned = block;
-    if (block === this.currentBlock) return;
-    this.currentBlock?.classList.remove('reading-focus-current');
-    this.currentBlock = block;
+    if (block !== this.currentBlock) {
+      this.currentBlock?.classList.remove('reading-focus-current');
+      this.currentBlock = block;
+    }
     block?.classList.add('reading-focus-current');
   }
 
@@ -208,11 +271,10 @@ export class ReadingView {
       document.body.classList.add(`reading-${mode}`);
       if (mode === 'present') {
         this.position = position;
-        this.observeSections();
         this.showPresentation(slides);
       }
       else {
-        this.previousMode = v.tab.mode;
+        v.modeBeforeFocus = v.tab.mode;
         if (v.tab.mode !== 'read') v.setMode('read');
         v.read.focus({ preventScroll: true });
       }
@@ -239,9 +301,11 @@ export class ReadingView {
     this.focusBlock(null);
     for (const node of this.inert || []) node.inert = false;
     this.inert = null;
-    if (mode === 'focus' && view?.tab.mode === 'read' && this.previousMode !== 'read') view.setMode(this.previousMode);
-    this.previousMode = null;
-    this.sectionObserverKey = null;
+    if (mode === 'focus' && view) {
+      const previous = view.modeBeforeFocus;
+      view.modeBeforeFocus = null;
+      if (previous && !view.disposed && view.tab.mode === 'read') view.setMode(previous);
+    }
     this.observeSections();
     this.schedule();
     this.returnFocus?.focus({ preventScroll: true });
@@ -280,14 +344,28 @@ export class ReadingView {
       const link = e.target.closest('a[href]');
       if (!link) return;
       e.preventDefault();
-      const hash = link.hash.slice(1);
-      if (link.getAttribute('href').startsWith('#') && hash) {
-        const target = [...this.slide.querySelectorAll('[id]')].find(n => n.id === hash || encodeURIComponent(n.id) === hash);
-        target?.scrollIntoView({ block: 'nearest' });
-      }
+      const href = link.getAttribute('href').trim();
+      if (href.startsWith('#') && href.length > 1) this.slideAnchor(href.slice(1));
     });
     this.paintSlide();
     this.slide.focus();
+  }
+
+  slideAnchor(fragment) {
+    const target = this.view.findAnchor(fragment);
+    if (!target) return;
+    const page = this.slides.findIndex(slide => slide.nodes.some(node => node.contains(target)));
+    if (page < 0) return;
+    if (page !== this.index) {
+      this.index = page;
+      this.paintSlide();
+      this.slide.focus({ preventScroll: true });
+    }
+    const name = target.id || target.getAttribute('name');
+    const clone = this.view.findAnchor(name ? encodeURIComponent(name) : fragment, this.slide);
+    if (!clone) return;
+    openDetails(clone);
+    clone.scrollIntoView({ block: 'nearest' });
   }
 
   rebuildSlides() {
@@ -308,7 +386,13 @@ export class ReadingView {
   paintSlide(top = 0) {
     const { nodes, notes } = this.slides[this.index];
     const content = document.createDocumentFragment();
-    for (const node of nodes) content.append(node.cloneNode(true));
+    const keys = new Map();
+    for (const node of nodes) {
+      const clone = node.cloneNode(true);
+      content.append(clone);
+      const key = this.view.readSectionKeys?.get(node);
+      if (key) keys.set(clone, key);
+    }
     this.slide.replaceChildren(content);
     this.slide.querySelectorAll('.cmt-ins,.chart-hits').forEach(n => n.remove());
     this.slide.scrollTop = top;
@@ -319,6 +403,7 @@ export class ReadingView {
     this.counter.textContent = `${this.index + 1} / ${this.slides.length}`;
     this.prev.disabled = this.index === 0;
     this.next.disabled = this.index === this.slides.length - 1;
+    this.watchSections(this.slide, keys);
     renderMermaidBlocks(this.slide.querySelectorAll('.mermaid-block:not([data-rendered])'), appearance.theme, appearance.scheme);
   }
 

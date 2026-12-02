@@ -3,7 +3,7 @@
 // 源码编辑（F3）：编辑器按需创建，未保存状态、保存、编码与换行转换、崩溃恢复备份、分屏同步；
 // 批注（F4）：每个视图一个 Comments（comments.js），批注栏放在阅读视图里
 import { invoke, log } from './ipc.js';
-import { el, esc, basename, dirname, debounce, toast, visibleText, linkTip } from './util.js';
+import { el, esc, basename, dirname, debounce, toast, visibleText, linkTip, openDetails } from './util.js';
 import { documentAnchor, markdownHeadings, renderDocument, updatePlainTableRows, toLocalPath, splitHash, slugify } from './render.js';
 import { renderMermaidBlocks, diagramActions } from './mermaid.js';
 import { elementAt } from './composer.js';
@@ -96,13 +96,6 @@ function keepNode(from, to) {
 }
 
 const nodeKey = (n) => (n.getAttribute && (n.getAttribute('data-key') || n.id)) || undefined;
-
-/** 展开包住 el 的所有折叠 details；返回是否展开了 */
-function openDetails(el) {
-  let n = 0;
-  for (let d = el.closest('details:not([open])'); d; d = d.parentElement && d.parentElement.closest('details:not([open])')) { d.open = true; n++; }
-  return n > 0;
-}
 
 export class DocView {
   /**
@@ -1754,10 +1747,10 @@ export class DocView {
   }
 
   /** 按 id 或 name 找锚点，兼容百分号编码和 GitHub 风格的 slug */
-  findAnchor(id) {
+  findAnchor(id, root = this.content) {
     let raw = id;
     try { raw = decodeURIComponent(id); } catch { /* 保留原样 */ }
-    return documentAnchor(this.content, raw);
+    return documentAnchor(root, raw);
   }
 
   scrollToAnchor(id) {

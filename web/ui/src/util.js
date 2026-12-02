@@ -97,10 +97,13 @@ export const fmtInt = (n) => Number(n || 0).toLocaleString('zh-CN');
  * 遍历 root 下的文字节点，跳过匹配 skip 的元素（连同其子树）。
  * 统计字数、目录取标题文字、页内查找共用；不克隆节点，几 MB 的文档也不卡
  */
-export function textWalker(root, skip) {
+export function textWalker(root, skip, include) {
   return document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-    acceptNode: (n) => (n.nodeType === 3 ? NodeFilter.FILTER_ACCEPT
-      : skip && n.matches(skip) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP),
+    acceptNode: (n) => {
+      if (n.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+      if (skip && n.matches(skip)) return NodeFilter.FILTER_REJECT;
+      return include && n.matches(include) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+    },
   });
 }
 
@@ -109,6 +112,16 @@ export function visibleText(root, skip) {
   const w = textWalker(root, skip);
   for (let n = w.nextNode(); n; n = w.nextNode()) parts.push(n.data);
   return parts.join('');
+}
+
+/** 展开目标所在的折叠块，返回布局是否改变。 */
+export function openDetails(el) {
+  let opened = false;
+  for (let d = el.closest('details:not([open])'); d; d = d.parentElement?.closest('details:not([open])')) {
+    d.open = true;
+    opened = true;
+  }
+  return opened;
 }
 
 /** 左下角的链接去向提示；text 为空时隐藏 */
