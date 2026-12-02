@@ -439,6 +439,8 @@ export async function buildWordBlocks(content, mode, welcome=false) {
   // 折叠的标注框也属于正文，须先展开才能测量其中的公式。
   const closed = [...content.querySelectorAll('details:not([open])')];
   closed.forEach(d => { d.open=true; });
+  const lazy = [...content.querySelectorAll('img[loading="lazy" i]')];
+  lazy.forEach(img => { img.loading='eager'; });
   const cache = new Map();
   try {
     await waitForImages(content);
@@ -470,7 +472,10 @@ export async function buildWordBlocks(content, mode, welcome=false) {
         } catch { return {type:'text',text:missingImageEl(img).textContent}; }
       },
     },welcome);
-  } finally { closed.forEach(d=>{d.open=false;}); }
+  } finally {
+    lazy.forEach(img => { img.loading='lazy'; });
+    closed.forEach(d=>{d.open=false;});
+  }
 }
 
 export async function exportDocx(v, options=null, hooks={}) {

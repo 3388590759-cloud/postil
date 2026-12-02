@@ -3,6 +3,7 @@ import { choose } from './dialog.js';
 import { invoke } from './ipc.js';
 import { settings, setSettings } from './settings.js';
 import { el, esc } from './util.js';
+import { documentAnchor } from './render.js';
 
 export async function wordOptions() {
   const prefs = settings.export || {};
@@ -77,9 +78,18 @@ export async function wordBlocks(content, mathMode, media, welcome = false) {
   clone.querySelectorAll('*').forEach((n,i)=>live.set(n,originals[i]));
   clone.querySelectorAll('button,script,style,.chart-hits,.cmt-ins,.doc-gate,.code-head,.ln,.footnote-backref,details.front-matter,[hidden]:not(.mermaid-src)').forEach(n=>n.remove());
   if (welcome) clone.querySelectorAll('.welcome-actions').forEach(n=>n.remove());
-  clone.querySelectorAll('.ct-zh,.ct-en').forEach(n=>{
-    if (getComputedStyle(live.get(n)).display==='none') n.remove();
+  clone.querySelectorAll('*').forEach(n=>{
+    if (n.parentElement && !n.matches('.mermaid-src') && getComputedStyle(live.get(n)).display==='none') n.remove();
   });
+  const headings = new Map([...clone.querySelectorAll('h1[id],h2[id],h3[id],h4[id],h5[id],h6[id]')]
+    .map((n,i) => [n,i+1]));
+  function linkTarget(href) {
+    if (!href.startsWith('#')) return href;
+    let id = href.slice(1);
+    try { id = decodeURIComponent(id); } catch { return null; }
+    const bookmark = headings.get(documentAnchor(clone,id));
+    return bookmark ? '#PostilHeading' + bookmark : null;
+  }
   let listId = 0;
   const para = (runs,style='Normal') => ({type:'paragraph',style,runs});
   const text = (s,props={}) => ({type:'text',text:s,...props});
@@ -96,21 +106,64 @@ export async function wordBlocks(content, mathMode, media, welcome = false) {
       }
       return [await media.math(k)];
     }
-    if (n.tagName==='IMG') return [await media.image(live.get(n))];
+    if (n.tagName==='IMG' || n.localName==='svg') {
+      const run = n.localName==='svg' ? await media.chart(live.get(n)) : await media.image(live.get(n));
+      return [{...run,link:props.link}];
+    }
     if (n.tagName==='BR') return [text('\n',props)];
     if (n.matches('input[type=checkbox]')) return [text(n.checked?'☑ ':'☐ ',props)];
     if (n.matches('strong,b,th')) props={...props,bold:true};
     if (n.matches('em,i')) props={...props,italic:true};
     if (n.matches('del,s')) props={...props,strike:true};
+    if (n.matches('mark')) props={...props,highlight:true};
     if (n.matches('sup,sub')) props={...props,vertical:n.tagName==='SUP'?'superscript':'subscript'};
     if (n.matches('code')) props={...props,code:true};
-    if (n.matches('a[href]')) props={...props,link:n.getAttribute('href')};
+    if (n.matches('a[href]')) props={...props,link:linkTarget(n.getAttribute('href'))};
     const runs=[];
     for (const child of n.childNodes) runs.push(...await inline(child,props));
     return runs;
   }
 
-  async function flow(parent,level=0,props={}) {
+  async function tableRows(table,props) {
+    const rows=[];
+    let section, pending;
+    for (const tr of table.rows) {
+      if (section!==tr.parentElement) {
+        section=tr.parentElement;
+        pending=new Map();
+      }
+      const cells=[];
+      let column=0;
+      function continuations() {
+        while (pending.has(column)) {
+          const cell=pending.get(column);
+          cells.push({span:cell.span,merge:'continue',blocks:[]});
+          if (--cell.remaining===0) pending.delete(column);
+          column+=cell.span;
+        }
+      }
+      for (const td of tr.cells) {
+        continuations();
+        const span=td.colSpan;
+        const available=section.rows.length-tr.sectionRowIndex;
+        const height=Math.min(td.rowSpan || available,available);
+        const blocks=await flow(td,null,{...props,bold:td.tagName==='TH'||props.bold});
+        cells.push({span,merge:height>1?'restart':null,blocks});
+        if (height>1) pending.set(column,{span,remaining:height-1});
+        column+=span;
+      }
+      // 短行仍要补出其右侧从上一行延续的合并格。
+      for (const start of [...pending.keys()].sort((a,b)=>a-b)) {
+        if (start<column) continue;
+        while (column<start) { cells.push({span:1,blocks:[]}); column++; }
+        continuations();
+      }
+      rows.push(cells);
+    }
+    return rows;
+  }
+
+  async function flow(parent,parentList=null,props={}) {
     const blocks=[];
     let pending=[];
     function flush() {
@@ -128,27 +181,29 @@ export async function wordBlocks(content, mathMode, media, welcome = false) {
         else blocks.push(para([text(n.querySelector('.mermaid-src')?.textContent || n.textContent)],'Code'));
       } else if (n.matches('table')) {
         flush();
-        const rows=[];
-        for (const tr of n.rows) {
-          const cells=[];
-          for (const td of tr.cells) cells.push(await flow(td,level,{...props,bold:td.tagName==='TH'||props.bold}));
-          rows.push(cells);
-        }
-        blocks.push({type:'table',header:!!n.tHead,rows});
+        blocks.push({type:'table',header:!!n.tHead,rows:await tableRows(n,props)});
       } else if (n.matches('ol,ul')) {
         flush();
-        const list={id:++listId,ordered:n.tagName==='OL',start:n.tagName==='OL'?n.start:1,level};
+        const level=Math.min((parentList?.level ?? -1)+1,8);
+        const spec={ordered:n.tagName==='OL',start:n.tagName==='OL'?n.start:1};
+        const existing=parentList?.levels[level];
+        const share=parentList && !parentList.used &&
+          (!existing || existing.ordered===spec.ordered && existing.start===spec.start);
+        const levels=share ? parentList.levels : (parentList?.levels.slice(0,level) || []);
+        levels[level]=spec;
+        const list={id:share?parentList.id:++listId,level,levels};
+        if (parentList) parentList.used=true;
         for (const li of n.children) {
           if (li.tagName!=='LI') continue;
-          const group=await flow(li,level+1,props);
+          const group=await flow(li,{...list,used:false},props);
           if (group[0]?.type!=='paragraph'||group[0].list) group.unshift(para([]));
           Object.assign(group[0],{list,style:'ListParagraph'});
           blocks.push(...group);
         }
       } else if (n.matches('h1,h2,h3,h4,h5,h6,p,summary,.math-block')) {
-        flush(); blocks.push({...para(await inline(n,props),n.matches('h1,h2,h3,h4,h5,h6')?'Heading'+n.tagName[1]:'Normal'),center:n.matches('.math-block')});
+        flush(); blocks.push({...para(await inline(n,props),n.matches('h1,h2,h3,h4,h5,h6')?'Heading'+n.tagName[1]:'Normal'),bookmark:headings.get(n),center:n.matches('.math-block')});
       } else if (n.matches('div,section,article,blockquote,details,aside,nav,figure,header,footer,main,.wiki-note')) {
-        flush(); blocks.push(...await flow(n,level,props));
+        flush(); blocks.push(...await flow(n,parentList,props));
       } else { pending.push(...await inline(n,props)); }
     }
     flush();

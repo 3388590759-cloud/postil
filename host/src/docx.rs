@@ -288,9 +288,12 @@ fn make(blocks: &[Block], template: Option<&str>, formal: bool) -> Result<Vec<u8
         + start;
     document.insert_str(pos, &ns);
     parse(&document)?;
-    parts.insert(main, document.into_bytes());
+    parts.insert(main.clone(), document.into_bytes());
     parts.insert(rel_path, rels.finish()?.into_bytes());
     parts.insert("[Content_Types].xml".into(), types.into_bytes());
+    if template.is_some() {
+        package::retain_document(&mut parts, &main)?;
+    }
     package::pack(parts)
 }
 

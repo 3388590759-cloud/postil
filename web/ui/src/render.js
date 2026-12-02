@@ -155,15 +155,21 @@ function markHtmlImgs(html, line) {
 
 function imgLines(state) {
   let row = null;
+  const footnoteLines = new Map();
+  let footnoteLine;
   for (const t of state.tokens) {
     if (t.type === 'tr_open') row = t.map;
     if (t.type === 'tr_close') row = null;
-    const map = t.map || row;
+    if (t.type === 'footnote_open') footnoteLine = footnoteLines.get(t.meta.id);
+    if (t.type === 'footnote_close') footnoteLine = undefined;
+    const map = t.map || row || (footnoteLine == null ? null : [footnoteLine]);
     if (!map) continue;
     if (t.type === 'html_block') { t.content = markHtmlImgs(t.content, t.map[0]); continue; }
     if (t.type !== 'inline' || !t.children) continue;
     let ln = map[0];
     for (const c of t.children) {
+      if (c.postilLineOffset != null) ln = map[0] + c.postilLineOffset;
+      if (c.type === 'footnote_ref' && c.meta.label == null) footnoteLines.set(c.meta.id, ln);
       if (c.type === 'softbreak' || c.type === 'hardbreak') ln++;
       else if (c.type === 'math_inline' || c.type === 'math_block') {
         c.meta = { ...c.meta, sourceLine: ln };
@@ -172,6 +178,7 @@ function imgLines(state) {
       else if (c.type === 'image' || c.type === 'wiki_embed_open') c.attrSet('data-src-line', String(ln));
       else if (c.type === 'link_open') c.meta = { ...c.meta, sourceLine: ln };
       else if (c.type === 'html_inline') {
+        c.meta = { ...c.meta, sourceLine: ln };
         c.content = markHtmlImgs(c.content, ln);
         ln += (c.content.match(/\n/g) || []).length;
       }
@@ -341,6 +348,24 @@ function htmlBlockLines(tokens, idx) {
 
 function createMd() {
   const md = new MarkdownIt({ html: true, linkify: true, typographer: false });
+  // 记录解析器实际读到的位置。代码跨度中的换行随后会被规范为空格，
+  // 行内脚注的子 token 会被脚注插件移至文末，两者都无法从最终文字反推行号。
+  const located = new Set(['html_inline','link_open','image','wiki_embed_open','footnote_ref']);
+  md.inline.State = class extends md.inline.State {
+    push(type, tag, nesting) {
+      const token = super.push(type, tag, nesting);
+      if (located.has(type)) {
+        this.nextLineBreak ??= this.src.indexOf('\n');
+        this.sourceLineOffset ??= 0;
+        while (this.nextLineBreak >= 0 && this.nextLineBreak < this.pos) {
+          this.sourceLineOffset++;
+          this.nextLineBreak = this.src.indexOf('\n', this.nextLineBreak + 1);
+        }
+        token.postilLineOffset = this.sourceLineOffset;
+      }
+      return token;
+    }
+  };
   const origValidate = md.validateLink.bind(md);
   md.validateLink = (url) => /^file:/i.test(url.trim()) || origValidate(url);
 

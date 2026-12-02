@@ -138,6 +138,10 @@ pub fn target(source: &str, rels: &str, kind: &str) -> Result<Option<String>, St
         return Err(format!("模板部件 {kind} 必须内嵌"));
     }
     let dest = r.attribute("Target").ok_or("模板部件缺少目标")?;
+    Ok(Some(part_path(source, dest)?))
+}
+
+fn part_path(source: &str, dest: &str) -> Result<String, String> {
     let mut segs = Vec::new();
     if !dest.starts_with('/') {
         if let Some((dir, _)) = source.rsplit_once('/') {
@@ -153,7 +157,97 @@ pub fn target(source: &str, rels: &str, kind: &str) -> Result<Option<String>, St
             s => segs.push(s),
         }
     }
-    Ok(Some(segs.join("/")))
+    Ok(segs.join("/"))
+}
+
+// 从新主文档出发保留其实际依赖。页眉与样文可以共用同一图片，因此不能按旧媒体文件名删除。
+pub fn retain_document(parts: &mut Parts, main: &str) -> Result<(), String> {
+    use std::collections::HashSet;
+    let document = xml(parts, main)?;
+    let tree = parse(&document)?;
+    let strict_r = super::Format { strict: true }.uri(R);
+    let ids: HashSet<_> = tree
+        .descendants()
+        .flat_map(|n| n.attributes())
+        .filter(|a| a.namespace() == Some(R) || a.namespace() == Some(strict_r.as_str()))
+        .map(|a| a.value())
+        .collect();
+    let mut keep = HashSet::from(["[Content_Types].xml".to_owned()]);
+    let mut queue = vec![String::new()];
+    while let Some(source) = queue.pop() {
+        let path = if source.is_empty() {
+            "_rels/.rels".into()
+        } else {
+            rel_path(&source)
+        };
+        if !parts.contains_key(&path) {
+            continue;
+        }
+        keep.insert(path.clone());
+        let rels = xml(parts, &path)?;
+        let doc = parse(&rels)?;
+        let root = doc.root_element();
+        let mut retained = String::new();
+        let mut changed = false;
+        for rel in children(root) {
+            let kind = rel
+                .attribute("Type")
+                .unwrap_or("")
+                .rsplit('/')
+                .next()
+                .unwrap_or("");
+            let implicit = matches!(
+                kind,
+                "styles"
+                    | "stylesWithEffects"
+                    | "settings"
+                    | "webSettings"
+                    | "numbering"
+                    | "fontTable"
+                    | "theme"
+                    | "themeOverride"
+            );
+            if source.is_empty() && kind != "officeDocument"
+                || source == main
+                    && !implicit
+                    && !rel.attribute("Id").is_some_and(|id| ids.contains(id))
+            {
+                changed = true;
+                continue;
+            }
+            if rel.attribute("TargetMode") != Some("External") {
+                let target =
+                    part_path(&source, rel.attribute("Target").ok_or("模板关系缺少目标")?)?;
+                if !parts.contains_key(&target) {
+                    return Err(format!("模板缺少关联部件 {target}"));
+                }
+                if keep.insert(target.clone()) {
+                    queue.push(target);
+                }
+            }
+            retained.push_str(&rels[rel.range()]);
+        }
+        // 有效页眉、样式等的关系文件也保留原始编码和空白。
+        if changed {
+            parts.insert(path, inner(&rels, root, &retained).into_bytes());
+        }
+    }
+    parts.retain(|name, _| keep.contains(name));
+    let types = xml(parts, "[Content_Types].xml")?;
+    let doc = parse(&types)?;
+    let root = doc.root_element();
+    let entries = children(root)
+        .filter(|n| {
+            n.attribute("PartName")
+                .is_none_or(|p| keep.contains(p.trim_start_matches('/')))
+        })
+        .map(|n| &types[n.range()])
+        .collect::<String>();
+    parts.insert(
+        "[Content_Types].xml".into(),
+        inner(&types, root, &entries).into_bytes(),
+    );
+    Ok(())
 }
 
 pub struct Relations {

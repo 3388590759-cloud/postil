@@ -172,6 +172,18 @@ def run(exe, work):
             ("heading-skip", 3), ("broken-link", 5), ("missing-image", 5), ("broken-link", 7)]
         passed(10, "引用标题、嵌套图片、HTML 坏链和引用内脚注在三个入口一致")
 
+        offsets = doc("源码行.md", "# Main\n\n中文起始\n下一行 <img src='bad.png'> 和 <a href='bad.md'>说明</a>\n\n"
+                      "Text before `one\ncode` [bad](code.md) ![bad](code.png)\n\n普通引用[^n]。\n\n"
+                      "[^n]: [普通](normal.md)\n\n行内脚注^[one [missing](inline.md)]。\n\n<!-- note\n--> [tail](tail.md)\n")
+        report = three(offsets, 1)
+        expected = [4, 4, 7, 7, 11, 13, 16]
+        assert [i["line"] for i in report["issues"]] == expected, report
+        for index in (0, 2, 5):
+            health().locator(".health-location").nth(index).click()
+            wait_for(lambda: Postil.active(page)["srcCursor"] + 1 == expected[index])
+            page.evaluate("() => __postil.setMode('read')")
+        passed(11, "中文软换行、跨行代码、行内脚注及对照坏链三端行号和面板跳转")
+
         (work / "validate").mkdir(exist_ok=True)
         assert not cli(good, 0)["issues"]
         assert locations(cli(bad, 1)) == [("mermaid", 5)]

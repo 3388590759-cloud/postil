@@ -2,7 +2,7 @@
 use crate::{docs, docx, paths::Paths, platform};
 use serde::Serialize;
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{mpsc, Mutex},
 };
 use tauri::{Manager, State, WebviewUrl, WebviewWindowBuilder};
@@ -20,6 +20,30 @@ fn word_input(state: State<Mutex<Option<Input>>>) -> Option<Input> {
 }
 
 type Report = Result<Vec<docx::WordBlock>, String>;
+
+// 只给当前导出实际引用的项目图片授权。符号链接解析后的目标也必须位于项目内。
+#[tauri::command]
+fn word_images(
+    app: tauri::AppHandle,
+    root: State<PathBuf>,
+    paths: Vec<PathBuf>,
+) -> Result<(), String> {
+    let canonical_root = root.canonicalize().map_err(|e| e.to_string())?;
+    for path in paths {
+        if !crate::wiki::is_image(&path) || !path.starts_with(root.inner()) {
+            continue;
+        }
+        let Ok(real) = path.canonicalize() else {
+            continue;
+        };
+        if real.starts_with(&canonical_root) && crate::wiki::is_image(&real) && real.is_file() {
+            app.asset_protocol_scope()
+                .allow_file(real)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
 #[tauri::command]
 fn word_done(
     app: tauri::AppHandle,
@@ -62,6 +86,16 @@ fn export(
     let formal = word["wordStyle"] == "formal";
     let output = output.unwrap_or_else(|| crate::cli::path_string(&source.with_extension("docx")));
     let dir = source.parent().ok_or("文档目录无效")?.to_owned();
+    let project = dir
+        .ancestors()
+        .find(|p| p.join(".git").exists())
+        .map(Path::to_owned)
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .filter(|p| p.parent().is_some() && dir.starts_with(p))
+        })
+        .unwrap_or_else(|| dir.clone());
     let plantuml = settings["plantuml"].clone();
     let input = Input {
         doc,
@@ -70,11 +104,13 @@ fn export(
     };
     let (tx, rx) = mpsc::channel::<Report>();
     let app = tauri::Builder::default()
+        .manage(project)
         .manage(Mutex::new(Some(input)))
         .manage(tx)
         .manage(plantuml)
         .invoke_handler(tauri::generate_handler![
             word_input,
+            word_images,
             word_done,
             render_plantuml,
             crate::wiki::wiki_lookup,

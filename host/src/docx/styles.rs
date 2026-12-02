@@ -86,6 +86,7 @@ fn builtin(role: &str, id: &str, normal: &str, formal: bool) -> String {
 // 公司模板常用基于“标题 1”或“正文”的自定义样式。优先沿样文的样式继承链确定实际使用的 ID。
 fn example_styles(body: Node<'_, '_>, defs: &[Node<'_, '_>]) -> HashMap<String, String> {
     let mut roles = HashMap::new();
+    let mut body_rank = 0;
     for p in children(body).filter(|n| super::word_tag(*n, "p")) {
         let Some(pr) = children(p).find(|n| super::word_tag(*n, "pPr")) else {
             continue;
@@ -125,10 +126,30 @@ fn example_styles(body: Node<'_, '_>, defs: &[Node<'_, '_>]) -> HashMap<String, 
                 .and_then(outline);
             if role.is_none() {
                 role = match name.as_str() {
-                    "normal" | "bodytext" | "正文" => Some("Normal".into()),
+                    "bodytext" | "normal" | "正文" => {
+                        // 内置 Quote 等专用样式也继承 Normal，不能据此推断普通正文。
+                        let rank = if name == "bodytext" {
+                            3
+                        } else if current == id {
+                            2
+                        } else if defs.iter().any(|&d| {
+                            attr(d, "styleId") == Some(id)
+                                && matches!(attr(d, "customStyle"), Some("1" | "true" | "on"))
+                        }) {
+                            1
+                        } else {
+                            0
+                        };
+                        if rank > body_rank {
+                            roles.insert("Normal".into(), id.to_owned());
+                            body_rank = rank;
+                        }
+                        break;
+                    }
                     "code" | "sourcecode" | "postilcode" | "代码" => Some("Code".into()),
                     "listparagraph" | "列表段落" => Some("ListParagraph".into()),
-                    "title" | "subtitle" | "caption" | "标题" | "副标题" | "题注" => break,
+                    "title" | "subtitle" | "caption" | "quote" | "intensequote" | "标题"
+                    | "副标题" | "题注" | "引用" | "明显引用" => break,
                     _ => None,
                 };
             }

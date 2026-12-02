@@ -105,7 +105,7 @@ function renderInputs(path, text, issues) {
             const target = child.attrGet(image?'src':'href');
             const sourceLine = image ? child.attrGet('data-src-line') : child.meta?.sourceLine;
             if (target) structure.links.push({image,target,line:sourceLine==null?line:Number(sourceLine)+1});
-          } else if (child.type === 'html_inline') htmlLinks(child.content,line);
+          } else if (child.type === 'html_inline') htmlLinks(child.content,(child.meta?.sourceLine ?? line-1)+1);
           if (child.type === 'math_inline' || child.type === 'math_block') {
             const input = child.type === 'math_inline' ? inlineMathInput(child.content) : { tex: child.content, display: true };
             maths.push({ line: (child.meta?.sourceLine ?? line - 1) + 1, ...input });
