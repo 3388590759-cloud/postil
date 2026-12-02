@@ -91,6 +91,16 @@ fn export(
         .find(|p| p.join(".git").exists())
         .map(Path::to_owned)
         .or_else(|| {
+            let bytes = std::fs::read(paths.session_file()).ok()?;
+            let session: crate::model::Session = serde_json::from_slice(&bytes).ok()?;
+            session
+                .windows
+                .into_iter()
+                .filter_map(|window| window.workspace.map(PathBuf::from))
+                .filter(|p| p.parent().is_some() && dir.starts_with(p))
+                .max_by_key(|p| p.components().count())
+        })
+        .or_else(|| {
             std::env::current_dir()
                 .ok()
                 .filter(|p| p.parent().is_some() && dir.starts_with(p))

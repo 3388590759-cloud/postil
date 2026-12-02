@@ -1,6 +1,7 @@
 """V0.7.16 Word 审查回归，在 Windows 便携包上核对 Word 结构和资源。"""
 import argparse
 import hashlib
+import json
 import subprocess
 import tempfile
 from io import BytesIO
@@ -31,6 +32,10 @@ TEXT = """# Index
 ## 结果
 
 <div style="display:none"><p>HIDDEN_SAMPLE</p></div>
+
+<div style="visibility:hidden">HIDDEN_PARENT<span style="visibility:visible">VISIBLE_CHILD</span></div>
+
+<div style="opacity:0"><p>HIDDEN_OPACITY</p></div>
 
 <details><summary>展开细节</summary><p>VISIBLE_DETAILS</p></details>
 
@@ -77,7 +82,7 @@ def fixture(root):
 def verify(path, root):
     d = Document(path)
     paragraphs = {p.text: p for p in d.paragraphs}
-    assert 'VISIBLE_DETAILS' in paragraphs and 'HIDDEN_SAMPLE' not in paragraphs
+    assert 'VISIBLE_DETAILS' in paragraphs and any('VISIBLE_CHILD' in t for t in paragraphs)
     p = paragraphs['Status critical!']
     assert p.style.name == 'Body Text'
     assert [r.text for r in p.runs if r.font.highlight_color is not None] == ['critical']
@@ -94,7 +99,7 @@ def verify(path, root):
         xml = etree.fromstring(z.read("word/document.xml"))
         def xp(q):
             return xml.xpath(q, namespaces=NS)
-        assert not any('HIDDEN_SAMPLE' in t for t in xp('//w:t/text()'))
+        assert not any('HIDDEN_' in t for t in xp('//w:t/text()'))
         assert xp('//w:gridSpan/@w:val') == ['2']
         assert xp('//w:vMerge/@w:val') == ['restart', 'continue']
         assert xp('//w:tr[3]/w:tc[3]//w:t/text()') == ['30']
@@ -149,6 +154,15 @@ def word_verify(path):
             target = next(l.SubAddress for l in internal if l.TextToDisplay == '跳第二节')
             bookmark = d.Bookmarks(target).Range
             assert bookmark.Start >= d.Tables(1).Range.End and bookmark.Text == '结果'
+            # 在本次隐藏的 Word 实例内编辑，直接验证正常回车续写的层级与编号。
+            insertion = next(p.Range.Duplicate for p in d.ListParagraphs if p.Range.Text.strip() == 'Second')
+            insertion.End -= 1
+            insertion.Collapse(0)
+            insertion.Select()
+            word.Selection.TypeParagraph()
+            word.Selection.TypeText('Inserted')
+            fmt = word.Selection.Paragraphs(1).Range.ListFormat
+            assert (fmt.ListLevelNumber,fmt.ListString) == (2,'5.')
         finally:
             d.Close(False)
     finally:
@@ -168,6 +182,20 @@ def run(exe, work, use_word):
     assert proc.returncode == 0, (proc.stdout,proc.stderr)
     verify(out,root)
     print('PASS CLI 模板裁剪、合并格、正文过滤、三种图片、样式、书签、图片链接、列表和高亮',flush=True)
+    # 从项目外启动 CLI 时，可使用这份文档所属的已保存桌面工作区。
+    elsewhere = root / 'elsewhere'
+    elsewhere.mkdir()
+    saved = root / 'saved-data'
+    saved.mkdir()
+    (saved/'session.json').write_text(json.dumps({'windows':[{'workspace':str(workspace)}]}),encoding='utf-8')
+    images = src.with_name('resources.md')
+    images.write_text('![parent](../徽标.png)\n\n![outside](../../outside.png)',encoding='utf-8')
+    proc = subprocess.run([exe,'export',images,'--to','docx'],cwd=elsewhere,
+                          env={**env,'POSTIL_DATA_DIR':str(saved)},capture_output=True,timeout=60,
+                          creationflags=CREATE_NO_WINDOW)
+    assert proc.returncode == 0, proc.stderr
+    saved_doc = Document(images.with_suffix('.docx'))
+    assert len(saved_doc.inline_shapes)==1 and saved_doc.paragraphs[-1].text=='[图片缺失：outside]'
     if use_word:
         word_verify(out)
         print('PASS Microsoft Word 单元格列号、书签落点、图片链接、混合列表层级和续号',flush=True)

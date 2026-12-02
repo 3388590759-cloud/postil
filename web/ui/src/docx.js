@@ -76,11 +76,18 @@ export async function wordBlocks(content, mathMode, media, welcome = false) {
   const live = new WeakMap();
   const originals = content.querySelectorAll('*');
   clone.querySelectorAll('*').forEach((n,i)=>live.set(n,originals[i]));
-  clone.querySelectorAll('button,script,style,.chart-hits,.cmt-ins,.doc-gate,.code-head,.ln,.footnote-backref,details.front-matter,[hidden]:not(.mermaid-src)').forEach(n=>n.remove());
+  clone.querySelectorAll('button,script,style,.chart-hits,.cmt-ins,.doc-gate,.code-head,.ln,.footnote-backref,details.front-matter,[hidden]').forEach(n=>n.remove());
   if (welcome) clone.querySelectorAll('.welcome-actions').forEach(n=>n.remove());
-  clone.querySelectorAll('*').forEach(n=>{
-    if (n.parentElement && !n.matches('.mermaid-src') && getComputedStyle(live.get(n)).display==='none') n.remove();
-  });
+  // visibility 可由后代重新设为 visible；先处理子节点，再保留真正显示的后代。
+  for (const n of [...clone.querySelectorAll('*')].reverse()) {
+    const style=getComputedStyle(live.get(n));
+    if (style.display==='none' || style.opacity==='0' || style.contentVisibility==='hidden') {
+      n.remove();
+    } else if (style.visibility==='hidden' || style.visibility==='collapse') {
+      while (n.firstElementChild) n.before(n.firstElementChild);
+      n.remove();
+    }
+  }
   const headings = new Map([...clone.querySelectorAll('h1[id],h2[id],h3[id],h4[id],h5[id],h6[id]')]
     .map((n,i) => [n,i+1]));
   function linkTarget(href) {
@@ -178,7 +185,7 @@ export async function wordBlocks(content, mathMode, media, welcome = false) {
         flush();
         const svg=live.get(n).querySelector(':scope > .mermaid-svg svg');
         if (svg) blocks.push({...para([await media.chart(svg)]),center:true});
-        else blocks.push(para([text(n.querySelector('.mermaid-src')?.textContent || n.textContent)],'Code'));
+        else blocks.push(para([text(live.get(n).querySelector(':scope > .mermaid-src')?.textContent || n.textContent)],'Code'));
       } else if (n.matches('table')) {
         flush();
         blocks.push({type:'table',header:!!n.tHead,rows:await tableRows(n,props)});
