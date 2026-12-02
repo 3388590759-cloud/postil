@@ -141,11 +141,21 @@ pub async fn read_doc<R: Runtime>(app: AppHandle<R>, path: String, encoding: Opt
     let paths = core(&app).paths.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = crate::snapshots::lock(&path);
+        if let Some(data) = crate::log_view::large_doc(&path, encoding.as_deref())? {
+            return Ok(data);
+        }
         let mut data = crate::docs::read_doc(&path, encoding.as_deref())?;
         data.changes = record_follow(&core(&app), &data, None, true, false);
         crate::inline::remember_encoding(&paths, Path::new(&path), encoding.as_deref())?;
         Ok(data)
     })
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn read_log_page(path: String, encoding: Option<String>, page: Option<u64>) -> Result<crate::log_view::Page, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::log_view::read_page(&path, encoding.as_deref(), page))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -189,6 +199,14 @@ pub async fn check_doc<R: Runtime>(
     let inc = include_doc.unwrap_or(true);
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = crate::snapshots::lock(&path);
+        if let Some(doc) = crate::log_view::large_doc(&path, encoding.as_deref())? {
+            let same = expect_hash.as_deref() == Some(doc.hash.as_str());
+            return Ok(crate::docs::CheckRes {
+                status: if same { "unchanged" } else { "changed" },
+                hash: Some(doc.hash.clone()),
+                doc: (inc && !same).then_some(doc),
+            });
+        }
         let mut res = crate::docs::check_doc(&path, expect_hash.as_deref(), encoding.as_deref(), true)?;
         if let Some(doc) = &mut res.doc {
             doc.changes = record_follow(&core(&app), doc, if inc { displayed_hash.as_deref().or(expect_hash.as_deref()) } else { None }, false, false);
@@ -268,7 +286,7 @@ pub async fn pick_and_open<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<
         d = d
             .set_title("打开文件")
             .add_filter("Markdown", &["md", "markdown", "mdown", "mkd", "mdx"])
-            .add_filter("图表与数据", &["mmd", "dot", "csv", "tsv", "json", "yaml", "yml", "log", "txt"])
+            .add_filter("图表、数据和其他文档", &["mmd", "mermaid", "dot", "gv", "csv", "tsv", "json", "yaml", "yml", "log", "txt", "html"])
             .add_filter("所有文件", &["*"]);
         d.blocking_pick_files()
             .unwrap_or_default()

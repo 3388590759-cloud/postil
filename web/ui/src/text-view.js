@@ -1,0 +1,159 @@
+import { invoke } from './ipc.js';
+import { el, extname, fmtInt, toast } from './util.js';
+
+export function textFormat(path) {
+  const ext = extname(path);
+  return ext === 'txt' || ext === 'log' ? ext : null;
+}
+
+export class TextControls {
+  constructor(view, type) {
+    this.view = view;
+    this.type = type;
+    this.page = 0;
+    this.follow = false;
+    this.locked = false;
+    this.generation = 0;
+    this.bar = el('div', 'format-view-bar f10-text-bar');
+    this.readOnly = this.button('只读', () => {
+      this.locked = !this.locked;
+      this.sync();
+    });
+    if (type === 'log') {
+      this.prev = this.button('上一块', () => this.openPage((this.result?.index ?? 0) - 1));
+      this.next = this.button('下一块', () => this.openPage((this.result?.index ?? 0) + 1));
+      this.jump = el('input', 'f10-log-jump', { type: 'number', min: '1', placeholder: '块号', 'aria-label': '块号，回车跳转' });
+      this.jump.addEventListener('keydown', e => {
+        if (e.key !== 'Enter' || !this.result || !this.jump.value) return;
+        e.preventDefault();
+        const index = Math.floor(Number(this.jump.value)) - 1;
+        this.openPage(Math.max(0, Math.min(this.result.pages - 1, index)));
+      });
+      this.bar.append(this.jump);
+      this.end = this.button('到末尾', () => this.goEnd());
+      this.tail = this.button('跟随末尾', () => this.setFollow(!this.follow));
+      this.status = el('span', 'format-view-info', { role: 'status' });
+      this.bar.append(this.status);
+    }
+    view.src.prepend(this.bar);
+  }
+
+  button(text, action) {
+    const b = el('button', 'format-view-btn', { type: 'button', text });
+    b.addEventListener('click', action);
+    this.bar.append(b);
+    return b;
+  }
+
+  get readonly() { return this.locked || this.follow; }
+
+  sync() {
+    const v = this.view;
+    const paged = !!v.data?.paged;
+    this.readOnly.setAttribute('aria-pressed', String(v.isReadonly()));
+    this.readOnly.disabled = paged || v.dirty || this.follow;
+    if (this.type === 'log') {
+      this.prev.hidden = this.next.hidden = this.jump.hidden = !paged;
+      this.prev.disabled = this.follow || !this.result || this.result.index === 0;
+      this.next.disabled = this.follow || !this.result || this.result.index + 1 >= this.result.pages;
+      this.jump.disabled = this.follow || !this.result;
+      this.tail.disabled = v.dirty;
+      this.tail.setAttribute('aria-pressed', String(this.follow));
+    }
+    v.editor?.setReadOnly(v.isReadonly());
+    v.hooks.status(v);
+  }
+
+  reset() {
+    this.generation++;
+    this.pending = null;
+    this.result = null;
+    this.sync();
+    if (this.status) this.status.textContent = this.view.data?.paged ? '正在读取日志…' : '';
+  }
+
+  setFollow(value) {
+    this.follow = value;
+    clearInterval(this.timer);
+    this.generation++;
+    this.pending = null;
+    this.sync();
+    if (!value) return;
+    this.goEnd();
+    this.timer = setInterval(() => {
+      if (!this.view.visible()) return;
+      if (this.view.data?.paged) this.reload();
+      else if (!this.view.data || !this.view.dirty) this.view.checkExternal({ force: true, reason: 'log-tail' });
+    }, 1200);
+  }
+
+  async goEnd() {
+    const v = this.view;
+    if (v.data?.paged) return this.openPage(null, true);
+    if (!v.dirty) await v.checkExternal({ force: true, reason: 'log-tail' });
+    if (!v.disposed) {
+      if (v.data?.paged) return this.openPage(null, true);
+      this.scrollEnd();
+    }
+  }
+
+  scrollEnd() {
+    const ed = this.view.editor;
+    if (ed) ed.setCursor(ed.doc.lines - 1, ed.doc.line(ed.doc.lines).length, { scroll: 'end', focus: false });
+  }
+
+  openPage(page, atEnd = false) {
+    this.page = page;
+    return this.readPage(atEnd, true);
+  }
+
+  reload() {
+    if (this.follow) this.page = null;
+    return this.readPage(this.follow, false);
+  }
+
+  readPage(atEnd, navigate) {
+    const v = this.view, d = v.data;
+    if (!d?.paged || !v.editor) return Promise.resolve(false);
+    if (this.pending && !navigate) return this.pending;
+    const generation = ++this.generation;
+    const current = () => !v.disposed && v.data === d && generation === this.generation;
+    const p = invoke('read_log_page', { path: d.path, encoding: v.tab.encoding || null, page: this.page }).then(page => {
+      if (!current()) return false;
+      if (this.page != null) this.page = page.index;
+      const changed = !this.result || this.result.start !== page.start || this.result.text !== page.text;
+      if (changed) v.editor.reset(page.text, { preserveScroll: !navigate, keepSelection: !navigate });
+      if (atEnd && (navigate || changed || this.status.dataset.error)) this.scrollEnd();
+      this.result = page;
+      d.size = page.size;
+      d.mtime = page.mtime;
+      d.lossy = page.lossy;
+      d.encoding = page.encoding;
+      d.bom = page.bom;
+      this.jump.max = page.pages;
+      this.jump.value = this.page == null ? '' : page.index + 1;
+      delete this.status.dataset.error;
+      const block = this.page == null ? '文件末尾' : '第 ' + fmtInt(page.index + 1) + ' / ' + fmtInt(page.pages) + ' 块';
+      const size = (page.size / 1024 / 1024).toFixed(1) + ' MB';
+      this.status.textContent = block + ' · ' + size;
+      this.sync();
+      return changed;
+    }).catch(error => {
+      if (!current()) return false;
+      this.status.dataset.error = '1';
+      this.status.textContent = String(error);
+      if (navigate) toast(String(error), { error: true });
+      return false;
+    }).finally(() => {
+      if (this.pending === p) this.pending = null;
+    });
+    this.pending = p;
+    return p;
+  }
+
+  dispose() {
+    this.generation++;
+    clearInterval(this.timer);
+    this.bar.remove();
+  }
+}

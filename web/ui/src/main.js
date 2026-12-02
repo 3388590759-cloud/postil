@@ -165,6 +165,7 @@ const composer = new Composer({ getView: () => activeView(), reveal: (v) => { if
 /** 新建批注：how = { document } | { block } | { range } | { element } */
 function compose(v, how, rect = null, kind = 'comment') {
   if (!v || !v.data) return;
+  if (v.data.paged) { toast('分块日志仅供查看'); return; }
   const t = composer.targetFor(v, how);
   if (t) composer.open(v, t, kind, rect);
 }
@@ -562,7 +563,7 @@ function updateChrome(t) {
   const mode = tab && tab.path ? tab.mode : null;
   for (const b of document.querySelectorAll('#modes button')) {
     b.classList.toggle('on', b.dataset.mode === mode);
-    b.disabled = !mode;
+    b.disabled = !mode || (!!d?.paged && b.dataset.mode !== 'source');
   }
   // 状态栏
   const sb = $('#statusbar');
@@ -572,13 +573,13 @@ function updateChrome(t) {
   const eol = d ? (view.eolOverride || d.eol) : '';
   $('#sb-eol').textContent = eol + (d && view.eolOverride ? ' *' : '');
   $('#sb-eol').title = d && view.eolOverride ? `换行符：已转换为 ${view.eolOverride}，保存后生效` : '换行符：点击转换';
-  $('#sb-ro').textContent = d && d.readonly ? '只读' : '';
+  $('#sb-ro').textContent = view?.isReadonly() ? '只读' : '';
   $('#sb-mode').textContent = mode ? MODE_NAMES[mode] : '';
   const s = view && view.stats;
   $('#sb-words').textContent = !s ? '' : s.lines != null ? `${fmtInt(s.lines)} 行` : `${fmtInt(s.chars)} 字 · 约 ${s.minutes} 分钟`;
   $('#sb-zoom').textContent = d ? Math.round((tab.zoom || 1) * 100) + '%' : '';
-  $('#cmt-btn').disabled = !d;
-  $('#export-btn').disabled = !d;
+  $('#cmt-btn').disabled = !d || !!d.paged;
+  $('#export-btn').disabled = !d || !!d.paged;
   updateFollowStatus(view);
   updateCmtCount(view);
   updatePos(view);
@@ -594,7 +595,7 @@ function updatePos(view) {
     const box = $('#sb-pos');
     if (!v || !v.editor || v.tab.mode === 'read') { box.textContent = ''; return; }
     const c = v.editor.cursor();
-    box.textContent = `行 ${fmtInt(c.line + 1)}，列 ${c.col + 1}` + (c.selected ? `（已选 ${fmtInt(c.selected)}）` : '');
+    box.textContent = `${v.data?.paged ? '块内行' : '行'} ${fmtInt(c.line + 1)}，列 ${c.col + 1}` + (c.selected ? `（已选 ${fmtInt(c.selected)}）` : '');
   });
 }
 
@@ -772,6 +773,11 @@ async function openFind(replace) {
   const v = activeView();
   if (!v || !v.data) return;
   const src = sourceContext(v);
+  if (!src && !replace && v.formatPreview?.search) {
+    v.formatPreview.search.focus();
+    v.formatPreview.search.select();
+    return;
+  }
   if (src && !v.editor) await v.ensureEditor();
   find.open({ editor: src && !!v.editor, replace: replace && src });
 }
@@ -923,7 +929,7 @@ function mainMenu() {
     { label: '打印…', kbd: 'Ctrl+P', disabled: !doc, action: () => runCommand('print') },
     { sep: true },
     { label: '查找…', kbd: 'Ctrl+F', disabled: !doc, action: () => runCommand('find') },
-    { label: '替换…', kbd: 'Ctrl+H', disabled: !src || v.data.readonly, action: () => { if (v.tab.mode === 'split') v.editor && v.editor.focus(); runCommand('replace'); } },
+    { label: '替换…', kbd: 'Ctrl+H', disabled: !src || v.isReadonly(), action: () => { if (v.tab.mode === 'split') v.editor && v.editor.focus(); runCommand('replace'); } },
     { label: '转到行…', kbd: 'Ctrl+G', disabled: !doc, action: () => runCommand('gotoLine') },
     { label: sidebar.shown() ? '收起侧栏' : '显示侧栏', kbd: 'Ctrl+B', action: () => runCommand('sidebar') },
     { label: '文件夹树', action: () => runCommand('fileTree') },
@@ -1007,7 +1013,7 @@ async function encodingMenu() {
     { sep: true },
     { title: '转换编码并保存' },
     ...ENCODE_TARGETS.map((t) => ({
-      label: t.label, checked: d.encoding === t.encoding && !!d.bom === t.bom, disabled: d.readonly,
+      label: t.label, checked: d.encoding === t.encoding && !!d.bom === t.bom, disabled: v.isReadonly(),
       action: () => saveView(v, { encoding: t.encoding, bom: t.bom }),
     })),
   ], { x: r.left, y: r.top - 4 });
@@ -1021,8 +1027,8 @@ function eolMenu() {
   const r = $('#sb-eol').getBoundingClientRect();
   showMenu([
     { title: d.eol === 'Mixed' ? '文件里混用了多种换行符' : `文件的换行符：${d.eol}` },
-    { label: 'CRLF（Windows）', checked: cur === 'CRLF', disabled: d.readonly, action: () => v.setEol('CRLF') },
-    { label: 'LF（Unix / macOS）', checked: cur === 'LF', disabled: d.readonly, action: () => v.setEol('LF') },
+    { label: 'CRLF（Windows）', checked: cur === 'CRLF', disabled: v.isReadonly(), action: () => v.setEol('CRLF') },
+    { label: 'LF（Unix / macOS）', checked: cur === 'LF', disabled: v.isReadonly(), action: () => v.setEol('LF') },
     { sep: true },
     { title: '转换后保存时整篇改用新的换行符' },
   ], { x: r.left, y: r.top - 4 });
@@ -1136,7 +1142,7 @@ window.addEventListener('blur', () => {
 /** 源码编辑器里的右键菜单 */
 function editorMenu(v, e) {
   const ed = v.editor;
-  const ro = v.data.readonly;
+  const ro = v.isReadonly();
   const sel = ed.selectedText();
   const line = ed.cursor().line;
   showMenu([

@@ -22,11 +22,13 @@ pub struct DocData {
     pub eol: String,
     pub size: u64,
     pub mtime: u64,
-    /// markdown | mermaid | code
+    /// markdown | mermaid | code（其他格式按扩展名选择阅读视图）
     pub kind: String,
     /// kind = code 时的高亮语言
     pub lang: String,
     pub readonly: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub paged: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changes: Option<crate::snapshots::Changes>,
     /// 文件内容的指纹（字节数 + FNV-1a）：保存前据此判断磁盘上的文件有没有被外部修改
@@ -52,6 +54,7 @@ const TYPES: &[(&str, &str, &str, bool)] = &[
     ("yml", "code", "yaml", false),
     ("log", "code", "plaintext", false),
     ("txt", "code", "plaintext", false),
+    ("html", "code", "html", false),
 ];
 
 pub fn kind_of(path: &Path) -> (&'static str, &'static str, bool) {
@@ -124,6 +127,7 @@ fn build_doc(path: &str, bytes: &[u8], mtime: u64, forced: Option<&str>) -> DocD
         kind: kind.into(),
         lang: lang.into(),
         readonly,
+        paged: false,
         hash,
     }
 }
@@ -165,7 +169,7 @@ pub fn check_doc(path: &str, expect_hash: Option<&str>, forced: Option<&str>, in
     Ok(CheckRes { status: "changed", hash: Some(hash), doc })
 }
 
-fn mtime_of(meta: &fs::Metadata) -> u64 {
+pub(crate) fn mtime_of(meta: &fs::Metadata) -> u64 {
     meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
@@ -209,7 +213,7 @@ pub(crate) fn read_retry(p: &Path) -> std::io::Result<Vec<u8>> {
     Err(last.unwrap())
 }
 
-fn io_msg(e: &io::Error) -> String {
+pub(crate) fn io_msg(e: &io::Error) -> String {
     match e.kind() {
         io::ErrorKind::NotFound => "文件不存在".into(),
         io::ErrorKind::PermissionDenied => "没有权限读取，或文件正被其他程序独占".into(),
@@ -248,7 +252,7 @@ pub const ENCODINGS: &[(&str, &str)] = &[
     ("Windows-1252", "windows-1252"),
 ];
 
-fn display_name(enc: &'static Encoding) -> String {
+pub(crate) fn display_name(enc: &'static Encoding) -> String {
     ENCODINGS
         .iter()
         .find(|(_, l)| Encoding::for_label(l.as_bytes()) == Some(enc))
@@ -256,31 +260,29 @@ fn display_name(enc: &'static Encoding) -> String {
         .unwrap_or_else(|| enc.name().to_string())
 }
 
-pub fn decode(bytes: &[u8], forced: Option<&str>) -> Decoded {
+pub(crate) fn detect_encoding(bytes: &[u8], forced: Option<&str>, complete: bool) -> (&'static Encoding, usize) {
     let bom = Encoding::for_bom(bytes);
     if let Some(name) = forced {
         let label = ENCODINGS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, l)| *l).unwrap_or(name);
         if let Some(enc) = Encoding::for_label(label.trim().as_bytes()) {
-            let (body, has_bom) = match bom {
-                Some((b, n)) if b == enc => (&bytes[n..], true),
-                _ => (bytes, false),
-            };
-            let (text, lossy) = enc.decode_without_bom_handling(body);
-            return Decoded { text: text.into_owned(), name: display_name(enc), bom: has_bom, lossy };
+            return (enc, bom.filter(|(b, _)| *b == enc).map_or(0, |(_, n)| n));
         }
     }
     if let Some((enc, n)) = bom {
-        let (text, lossy) = enc.decode_without_bom_handling(&bytes[n..]);
-        return Decoded { text: text.into_owned(), name: display_name(enc), bom: true, lossy };
+        return (enc, n);
     }
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return Decoded { text: s.to_string(), name: "UTF-8".into(), bom: false, lossy: false };
+    if std::str::from_utf8(bytes).map_or_else(|e| !complete && e.error_len().is_none(), |_| true) {
+        return (UTF_8, 0);
     }
     let mut det = chardetng::EncodingDetector::new();
-    det.feed(bytes, true);
-    let enc = det.guess(None, true);
-    let (text, lossy) = enc.decode_without_bom_handling(bytes);
-    Decoded { text: text.into_owned(), name: display_name(enc), bom: false, lossy }
+    det.feed(bytes, complete);
+    (det.guess(None, true), 0)
+}
+
+pub fn decode(bytes: &[u8], forced: Option<&str>) -> Decoded {
+    let (enc, bom) = detect_encoding(bytes, forced, true);
+    let (text, lossy) = enc.decode_without_bom_handling(&bytes[bom..]);
+    Decoded { text: text.into_owned(), name: display_name(enc), bom: bom != 0, lossy }
 }
 
 pub fn detect_eol(text: &str) -> &'static str {

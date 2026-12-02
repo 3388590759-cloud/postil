@@ -4,7 +4,7 @@
 // - 被外部删除时询问重新创建并保存 / 另存为 / 取消；
 // - 用户的修改不会丢，别人的修改也不会被悄悄覆盖。
 import { invoke } from './ipc.js';
-import { basename, toast } from './util.js';
+import { basename, pathKey, toast } from './util.js';
 import { choose } from './dialog.js';
 import { openMergeDialog } from './merge.js';
 
@@ -54,13 +54,17 @@ async function finishSaved(v, res, { text, path, as, auto, encoding, converting,
 async function doSave(v, opts) {
   const { as = false, auto = false, force = false } = opts;
   const d = v.data;
+  if (d?.paged || (v.logDraft && !as)) {
+    if (!auto) toast(d.paged ? '分块日志仅供查看' : '请将恢复的日志草稿另存为');
+    return false;
+  }
   if (!d || !(await v.cmts.syncReopens())) return false;
   while (v.pendingPaste) await v.pendingPaste;
   const encoding = opts.encoding || d.encoding;
   const bom = opts.bom ?? (opts.encoding ? opts.encoding.startsWith('UTF-16') : d.bom);
   const converting = encoding !== d.encoding || bom !== d.bom;
-  if (d.readonly && !as) {
-    if (!auto) toast('这种文件只能查看；要保存修改，请用“另存为”');
+  if (v.isReadonly() && !as) {
+    if (!auto) toast('当前文档为只读');
     return false;
   }
   if (!as && !converting && !v.dirty) {
@@ -84,6 +88,10 @@ async function doSave(v, opts) {
     // opts.path：已经选好的位置（测试用）；否则弹出系统的另存为对话框
     path = opts.path || await invoke('save_dialog', { path });
     if (!path) return false;
+    if (v.logDraft && pathKey(path) === pathKey(v.tab.path)) {
+      toast('请为日志草稿选择另一个文件');
+      return false;
+    }
   }
   v.beginSave();
   const text = v.outputText();

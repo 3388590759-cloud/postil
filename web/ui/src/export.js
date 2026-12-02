@@ -6,11 +6,12 @@
 // 5. 打印（Ctrl+P）：浅色准备 + 全篇图表渲染 + print.css 分页打印
 // 所有导出默认不包含批注标记、批注栏、查找高亮、光标块及界面元素（PRD F8-11）
 import { invoke, log } from './ipc.js';
-import { esc, basename, nextFrame, toast, textWalker } from './util.js';
+import { el, esc, basename, nextFrame, toast, textWalker } from './util.js';
 import { appearance } from './appearance.js';
 import { renderMermaidBlocks, mermaidIdle, renderMermaidVector } from './mermaid.js';
 import { clearPaint as clearCommentPaint } from './rail.js';
 import { exportWikiLinks } from './wiki.js';
+import { renderDocument } from './render.js';
 import { wordBlocks, wordOptions } from './docx.js';
 import { platformNames, preparePaste, preserveListStarts, finishPaste, tableFigure, tableTsv } from './export-platform.js';
 import { standaloneChart, withDiagramFallback } from './export-svg.js';
@@ -59,6 +60,10 @@ export function docTitle(v) {
 function checkExportable(v) {
   if (!v || !v.data) {
     toast('没有可导出的文档');
+    return false;
+  }
+  if (v.data.paged) {
+    toast('分块日志仅供查看');
     return false;
   }
   if (v.gated) {
@@ -299,6 +304,16 @@ async function prepareForExport(v, hooks = {}, range = null) {
     if (pending === v.wikiReady) break;
   }
 
+  // Interactive data views may hold only a few visible rows or a sandbox.
+  // Whole-document exports use the complete source, as before.
+  const preview = !range && v.formatPreview?.root;
+  let source;
+  if (preview?.parentNode === v.content) {
+    source = el('div', 'format-export-source');
+    source.append(renderDocument(v.text(), { kind: v.data.kind, lang: v.data.lang, fragment: true }));
+    preview.replaceWith(source);
+  }
+
   // 清除所有 CSS Custom Highlight（查找与批注，导出默认不带批注，PRD F8-11）
   clearCommentPaint();
   if (HL) {
@@ -316,6 +331,9 @@ async function prepareForExport(v, hooks = {}, range = null) {
   const restore = async () => {
     if (restored) return;
     restored = true;
+    if (source?.parentNode === v.content && v.formatPreview?.root === preview) {
+      source.replaceWith(preview);
+    }
     v.el.classList.remove('export-target');
     docEl.classList.remove('export-capture', 'export-prepare');
     if (hooks.restoreTitle) hooks.restoreTitle();

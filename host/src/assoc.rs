@@ -23,6 +23,8 @@ pub const FILE_TYPES: &[(&str, &str, &str)] = &[
     (".yaml", "Postil.Yaml", "YAML 数据"),
     (".yml", "Postil.Yaml", "YAML 数据"),
     (".log", "Postil.Log", "日志文件"),
+    (".txt", "Postil.Text", "纯文本文档"),
+    (".html", "Postil.Html", "HTML 文档"),
 ];
 
 pub const APP_NAME: &str = "Postil";

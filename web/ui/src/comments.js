@@ -593,7 +593,7 @@ export class Comments {
     const c = this.byId(id);
     const v = this.v;
     if (!c || c.kind !== 'suggestion' || !c.suggestion || c.status === 'resolved') return false;
-    if (!v.data || v.data.readonly) { toast('这种文件只能查看，不能应用修改建议'); return false; }
+    if (!v.data || v.isReadonly()) { toast('当前文档为只读，不能应用修改建议'); return false; }
     if (this.error) { toast('批注文件格式有误，为免覆盖它，暂时不能修改批注', { error: true, ms: 5000 }); return false; }
     if (this.readonly) { toast('批注文件是更新版本的 Postil 写的，这个版本只能查看', { error: true, ms: 5000 }); return false; }
     if (v.wikiReady) await v.wikiReady;

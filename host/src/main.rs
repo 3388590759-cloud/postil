@@ -9,6 +9,7 @@ mod cli;
 mod commands;
 mod comments;
 mod docs;
+mod log_view;
 mod editor_image;
 mod element_loc;
 mod discovery;
@@ -199,6 +200,7 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::show_window,
             commands::report_window,
             commands::read_doc,
+            commands::read_log_page,
             commands::check_doc,
             commands::watch_status,
             commands::follow_read,

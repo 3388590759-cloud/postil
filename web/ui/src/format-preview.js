@@ -1,0 +1,372 @@
+import { debounce, el, extname, fmtInt, toast } from './util.js';
+import { loadEditor } from './editor.js';
+
+export function extraFormat(path) {
+  const ext = extname(path);
+  if (ext === 'csv' || ext === 'tsv') return 'table';
+  if (ext === 'json' || ext === 'yaml' || ext === 'yml') return 'tree';
+  if (ext === 'html') return 'html';
+  return null;
+}
+
+function button(text, click, cls = 'format-view-btn') {
+  const node = el('button', cls, { type: 'button', text });
+  node.addEventListener('click', click);
+  return node;
+}
+
+function search(placeholder) {
+  return el('input', 'format-view-search', { type: 'search', placeholder, 'aria-label': placeholder });
+}
+
+function showError(parent, view, message, line, col = 1) {
+  parent.replaceChildren(el('p', 'format-view-error', { text: message }),
+    button('定位到第 ' + line + ' 行', () => view.revealSource(line - 1, col - 1)));
+}
+
+const ROW = 28;
+const BUFFER_ROWS = 8;
+const DELIMITER_NAMES = { ',': '逗号', '\t': '制表符', ';': '分号', '|': '竖线' };
+
+class TablePreview {
+  constructor(view) {
+    this.view = view;
+    this.root = el('div', 'format-view format-table');
+    this.search = search('筛选表格');
+    this.column = el('select', '', { 'aria-label': '筛选列' });
+    this.info = el('span', 'format-view-info', { role: 'status' });
+    this.scroller = el('div', 'f10-grid-scroll', { tabindex: '0', 'aria-label': '表格' });
+    this.grid = el('div', 'f10-grid', { role: 'table' });
+    this.header = el('div', 'f10-grid-head f10-grid-row', { role: 'row' });
+    this.body = el('div', 'f10-grid-body', { role: 'rowgroup' });
+    this.slice = el('div', 'f10-grid-slice', { role: 'presentation' });
+    this.error = el('div', 'format-view-error');
+    this.error.hidden = true;
+    this.body.append(this.slice);
+    this.grid.append(this.header, this.body);
+    this.scroller.append(this.grid);
+    const bar = el('div', 'format-view-bar');
+    bar.append(this.search, this.column, this.info);
+    this.root.append(bar, this.scroller, this.error);
+    this.worker = new Worker(new URL('./delimited_worker.js', import.meta.url), { type: 'module' });
+    this.worker.onmessage = ({ data }) => this.receive(data);
+    this.worker.onerror = () => this.failed('表格解析进程无法运行。可切到源码查看。');
+    this.resize = new ResizeObserver(() => this.queueRows());
+    this.resize.observe(this.scroller);
+    this.scroller.addEventListener('scroll', () => this.queueRows(), { passive: true });
+    this.filterSoon = debounce(() => this.filter(), 100);
+    this.search.addEventListener('input', this.filterSoon);
+    this.column.addEventListener('change', () => this.filter());
+    this.revision = this.seq = this.count = this.raf = 0;
+    this.sort = -1;
+  }
+
+  update(text, path) {
+    if (this.text === text && this.path === path) return;
+    this.text = text;
+    this.path = path;
+    this.ready = false;
+    this.info.textContent = '正在解析…';
+    this.error.hidden = true;
+    this.scroller.hidden = false;
+    this.worker.postMessage({ type: 'parse', revision: ++this.revision, text, preferred: extname(path) === 'tsv' ? '\t' : ',' });
+  }
+
+  receive(data) {
+    if (data.revision !== this.revision) return;
+    if (data.type === 'error') { this.failed(data.message, data.line); return; }
+    if (data.type === 'parse') {
+      this.ready = true;
+      this.total = data.total;
+      this.delimiter = data.delimiter;
+      const column = this.column.value;
+      this.column.replaceChildren(el('option', '', { value: '-1', text: '全部列' }));
+      this.columns = Array.from({ length: data.columns }, (_, i) => data.headers[i] || '列 ' + (i + 1));
+      this.grid.style.setProperty('--f10-columns', String(Math.max(1, data.columns)));
+      this.grid.setAttribute('aria-colcount', data.columns);
+      for (const [i, title] of this.columns.entries()) this.column.append(el('option', '', { value: i, text: title }));
+      this.column.value = Number(column) < data.columns && column !== '' ? column : '-1';
+      if (this.sort >= data.columns) this.sort = -1;
+      this.header.replaceChildren(...this.columns.map((name, col) => {
+        const cell = el('div', 'f10-grid-cell', { role: 'columnheader' });
+        cell.append(button(name, () => {
+          this.descending = this.sort === col ? !this.descending : false;
+          this.sort = col;
+          this.sortState();
+          this.filter();
+        }, 'f10-sort'));
+        cell.firstChild.setAttribute('aria-label', name);
+        cell.firstChild.title = name;
+        return cell;
+      }));
+      this.sortState();
+      this.filter(false);
+      return;
+    }
+    if (data.seq !== this.seq) return;
+    if (data.type === 'filter') {
+      this.count = data.count;
+      this.info.textContent = (this.count !== this.total ? fmtInt(this.count) + ' / ' : '') +
+        fmtInt(this.total) + ' 行 · ' + DELIMITER_NAMES[this.delimiter];
+      this.grid.setAttribute('aria-rowcount', this.count + 1);
+      this.body.style.height = this.count * ROW + 'px';
+      this.slice.replaceChildren();
+      this.range = null;
+      this.paint();
+    } else if (data.type === 'rows' && data.start === this.range?.[0]) {
+      this.slice.style.transform = 'translateY(' + data.start * ROW + 'px)';
+      this.slice.replaceChildren(...data.values.map((cells, row) => {
+        const item = el('div', 'f10-grid-row', { role: 'row', 'aria-rowindex': data.start + row + 2 });
+        for (let col = 0; col < this.columns.length; col++) {
+          const text = cells[col] ?? '';
+          item.append(el('div', 'f10-grid-cell', { role: 'cell', text, title: text }));
+        }
+        return item;
+      }));
+    }
+  }
+
+  failed(message, line) {
+    this.ready = false;
+    this.scroller.hidden = true;
+    this.error.hidden = false;
+    this.info.textContent = '';
+    if (line) showError(this.error, this.view, message, line);
+    else this.error.textContent = message;
+  }
+
+  sortState() {
+    [...this.header.children].forEach((col, i) => {
+      if (i === this.sort) col.setAttribute('aria-sort', this.descending ? 'descending' : 'ascending');
+      else col.removeAttribute('aria-sort');
+    });
+  }
+
+  filter(reset = true) {
+    if (!this.ready) return;
+    if (reset) this.scroller.scrollTop = 0;
+    this.worker.postMessage({ type: 'filter', seq: ++this.seq, revision: this.revision,
+      query: this.search.value.trim().toLowerCase(), column: Number(this.column.value),
+      sort: this.sort, descending: this.descending });
+  }
+
+  queueRows() {
+    if (!this.raf) this.raf = requestAnimationFrame(() => { this.raf = 0; this.paint(); });
+  }
+
+  paint() {
+    if (!this.ready || !this.scroller.clientHeight) return;
+    const start = Math.max(0, Math.floor(this.scroller.scrollTop / ROW) - BUFFER_ROWS);
+    const end = Math.min(this.count, start + Math.ceil(this.scroller.clientHeight / ROW) + BUFFER_ROWS * 2);
+    if (this.range?.[0] === start && this.range[1] === end) return;
+    this.range = [start, end];
+    this.worker.postMessage({ type: 'rows', seq: this.seq, revision: this.revision, start, end });
+  }
+
+  dispose() {
+    this.worker.terminate();
+    this.resize.disconnect();
+    this.filterSoon.cancel();
+    cancelAnimationFrame(this.raf);
+  }
+}
+
+class RawNumber {
+  constructor(source) { this.source = source; }
+}
+
+function compound(value) {
+  return value !== null && typeof value === 'object' && !(value instanceof RawNumber) && !(value instanceof Date);
+}
+
+function scalar(value) {
+  if (value instanceof RawNumber) return value.source;
+  if (value instanceof Date) return value.toISOString();
+  return typeof value === 'string' ? JSON.stringify(value) : String(value);
+}
+
+function childPath(path, key, array) {
+  if (array) return path + '[' + key + ']';
+  if (/^[A-Za-z_$][\w$]*$/.test(key)) return path + '.' + key;
+  return path + '[' + JSON.stringify(key) + ']';
+}
+
+async function syntaxLocation(error, text) {
+  if (error.mark) return [error.mark.line + 1, error.mark.column + 1];
+  const m = /\(line (\d+) column (\d+)\)/.exec(error.message);
+  if (m) return [+m[1], +m[2]];
+  // Some WebView versions omit the marker for malformed literals and unexpected EOF.
+  let offset = text.length;
+  if (!/end of (?:JSON|input)/i.test(error.message)) {
+    const editor = await loadEditor();
+    editor.json().language.parser.parse(text).iterate({ enter(node) {
+      if (node.type.isError) offset = Math.min(offset, node.from);
+    } });
+  }
+  const lines = text.slice(0, offset).split(/\r\n?|\n/);
+  return [lines.length, lines.at(-1).length + 1];
+}
+
+class TreePreview {
+  constructor(view) {
+    this.view = view;
+    this.root = el('div', 'format-view format-tree');
+    this.search = search('搜索键名、路径或值');
+    this.info = el('span', 'format-view-info', { role: 'status' });
+    this.body = el('div', 'f10-tree');
+    this.open = new Set(['$']);
+    this.valid = false;
+    const bar = el('div', 'format-view-bar');
+    bar.append(this.search, this.info);
+    this.root.append(bar, this.body);
+    this.searchSoon = debounce(() => this.render(), 130);
+    this.search.addEventListener('input', this.searchSoon);
+  }
+
+  async update(text, path) {
+    if (this.text === text && this.path === path) return;
+    this.text = text;
+    this.path = path;
+    this.valid = false;
+    try {
+      if (extname(path) === 'json') {
+        this.value = JSON.parse(text, (_, value, token) =>
+          typeof value === 'number' && token?.source ? new RawNumber(token.source) : value);
+      } else {
+        const docs = window.PostilV.loadYamlDocuments(text);
+        this.value = docs.length === 1 ? docs[0] : docs;
+      }
+      this.valid = true;
+      this.render();
+    } catch (error) {
+      this.info.textContent = '语法错误';
+      const [line, col] = await syntaxLocation(error, text).catch(() => [1, 1]);
+      if (this.text === text && this.path === path && !this.valid) {
+        showError(this.body, this.view, error.reason || error.message, line, col);
+      }
+    }
+  }
+
+  render() {
+    if (!this.valid) return;
+    const query = this.search.value.trim().toLowerCase();
+    // A shared YAML alias is traversed once. Its other occurrences remain
+    // searchable by key/path, including aliases pointing to an ancestor.
+    const matched = new Set();
+    const branches = new Set();
+    if (query) {
+      const visited = new WeakSet();
+      const todo = [{ value: this.value, path: '$', key: '$', parent: null }];
+      while (todo.length) {
+        const node = todo.pop();
+        const { value, path, key } = node;
+        const branch = compound(value);
+        if (key.toLowerCase().includes(query) || path.toLowerCase().includes(query) ||
+          (!branch && scalar(value).toLowerCase().includes(query))) {
+          matched.add(path);
+          for (let p = node.parent; p && !branches.has(p.path); p = p.parent) branches.add(p.path);
+        }
+        if (!branch || visited.has(value)) continue;
+        visited.add(value);
+        for (const [k, child] of Object.entries(value).reverse()) {
+          todo.push({ value: child, path: childPath(path, k, Array.isArray(value)), key: k, parent: node });
+        }
+      }
+    }
+    this.info.textContent = query ? fmtInt(matched.size) + ' 个匹配' : '';
+    this.body.replaceChildren();
+    if (query && !matched.size) return;
+    this.body.append(this.node(this.value, '$', '$', null, !!query, matched, branches));
+  }
+
+  node(value, key, path, parent, filtered, matches, branches) {
+    const array = Array.isArray(value);
+    let cyclic = false;
+    for (let p = parent; compound(value) && p; p = p.parent) {
+      if (p.value === value) { cyclic = true; break; }
+    }
+    const items = compound(value) && !cyclic ? Object.entries(value) : null;
+    const row = el(items?.length ? 'summary' : 'div', 'f10-tree-row' + (matches.has(path) ? ' f10-tree-match' : ''));
+    row.append(el('span', 'f10-tree-key', { text: key }),
+      el('span', items ? 'f10-tree-count' : 'f10-tree-value', {
+        text: items ? (array ? '[' + items.length + ']' : '{' + items.length + '}') : cyclic ? '循环引用' : scalar(value),
+      }));
+    const copy = button('复制路径', e => {
+      e.preventDefault();
+      navigator.clipboard.writeText(path).then(() => toast('已复制路径'), () => toast('复制失败', { error: true }));
+    });
+    copy.title = path;
+    row.append(copy);
+    if (!items?.length) return row;
+    const details = el('details', 'f10-tree-branch');
+    details.append(row);
+    const visible = filtered ? items.filter(([k]) => {
+      const p = childPath(path, k, array);
+      return matches.has(p) || branches.has(p);
+    }) : items;
+    const add = () => {
+      const list = el('div', 'f10-tree-children');
+      let i = 0;
+      const more = button('显示更多', () => append());
+      const append = () => {
+        const end = Math.min(i + 200, visible.length);
+        const part = document.createDocumentFragment();
+        for (; i < end; i++) {
+          const [k, child] = visible[i];
+          part.append(this.node(child, k, childPath(path, k, array), { value, parent }, filtered, matches, branches));
+        }
+        more.remove();
+        list.append(part);
+        if (i < visible.length) list.append(more);
+      };
+      append();
+      details.append(list);
+    };
+    details.open = filtered ? branches.has(path) : this.open.has(path);
+    if (details.open) add();
+    details.addEventListener('toggle', () => {
+      if (details.open && details.childElementCount === 1) add();
+      if (!filtered) {
+        if (details.open) this.open.add(path);
+        else this.open.delete(path);
+      }
+    });
+    return details;
+  }
+
+  dispose() { this.searchSoon.cancel(); }
+}
+
+let htmlSanitizer;
+class HtmlPreview {
+  constructor() {
+    this.root = el('div', 'format-view format-html');
+    this.frame = el('iframe', '', { title: '隔离 HTML 预览', sandbox: '', referrerpolicy: 'no-referrer' });
+    this.root.append(this.frame);
+  }
+
+  update(text) {
+    if (text === this.text) return;
+    this.text = text;
+    htmlSanitizer ??= window.PostilV.DOMPurify(window);
+    const doc = htmlSanitizer.sanitize(text, {
+      WHOLE_DOCUMENT: true, RETURN_DOM: true,
+      USE_PROFILES: { html: true, svg: true, mathMl: true },
+      FORBID_TAGS: ['script', 'iframe', 'frame', 'frameset', 'object', 'embed', 'meta', 'base', 'link', 'form', 'template'],
+      FORBID_ATTR: ['href', 'xlink:href', 'action', 'formaction', 'target', 'srcdoc', 'ping', 'autofocus'],
+    });
+    const head = doc.querySelector('head');
+    const csp = el('meta', '', { 'http-equiv': 'Content-Security-Policy',
+      content: "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'" });
+    head.prepend(csp);
+    this.frame.srcdoc = '<!doctype html>' + doc.outerHTML;
+  }
+
+  dispose() { this.frame.remove(); }
+}
+
+export function createFormatPreview(type, view) {
+  if (type === 'table') return new TablePreview(view);
+  if (type === 'tree') return new TreePreview(view);
+  return new HtmlPreview();
+}

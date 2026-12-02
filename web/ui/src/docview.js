@@ -21,10 +21,12 @@ import { captureAnchor, restoreAnchor, captureSourceAnchor, restoreSourceAnchor 
 import { ChangeMarks } from './changes.js';
 import { appearance } from './appearance.js';
 import { populateWiki, rememberWikiFolds, wikiDestination } from './wiki.js';
+import { createFormatPreview, extraFormat } from './format-preview.js';
+import { textFormat, TextControls } from './text-view.js';
 
 const { morphdom } = window.PostilV;
 
-const DOC_EXT = /\.(md|markdown|mdown|mkd|mkdn|mdx|mmd|mermaid|dot|gv|csv|tsv|json|ya?ml|log|txt)$/i;
+const DOC_EXT = /\.(md|markdown|mdown|mkd|mkdn|mdx|mmd|mermaid|dot|gv|csv|tsv|json|ya?ml|log|txt|html)$/i;
 export const isDocPath = (p) => DOC_EXT.test(String(p).split(/[?#]/)[0]);
 
 /** 显示高度超过阅读区高度的这个比例的图表，提示点击看大图（F12-04） */
@@ -71,7 +73,7 @@ function kindOfPath(p) {
   const ext = String(p).split('.').pop().toLowerCase();
   const readonly = ext === 'mdx';
   if (['mmd', 'mermaid'].includes(ext)) return { kind: 'mermaid', lang: '', readonly };
-  const code = { dot: 'dot', gv: 'dot', csv: 'plaintext', tsv: 'plaintext', json: 'json', yaml: 'yaml', yml: 'yaml', log: 'plaintext', txt: 'plaintext' };
+  const code = { dot: 'dot', gv: 'dot', csv: 'plaintext', tsv: 'plaintext', json: 'json', yaml: 'yaml', yml: 'yaml', log: 'plaintext', txt: 'plaintext', html: 'html' };
   return code[ext] ? { kind: 'code', lang: code[ext], readonly } : { kind: 'markdown', lang: '', readonly };
 }
 
@@ -277,6 +279,7 @@ export class DocView {
       this.error = String(e);
     }
     if (this.disposed) return;
+    this.updateTextControls(first);
     if (this.data) {
       this.baseHash = this.data.hash;
       this.baseText = this.data.text;
@@ -284,13 +287,17 @@ export class DocView {
       this.eolOverride = null;
       this.clearExternalState();
       // 重新读取（换编码重新解码、别的窗口保存了同一文件）：编辑器内容整体换成新读到的
-      if (this.editor) this.editor.reset(this.data.text);
+      if (this.editor) {
+        this.editor.setReadOnly(this.isReadonly());
+        this.editor.reset(this.data.text);
+        if (this.data.paged) this.textControls.reload();
+      }
       this.updateDirty();
     }
     // 已经显示过的文档（换编码重新读取）走增量渲染，保留阅读位置和画好的图
-    if (had && this.data) this.update(); else this.render();
+    if (had && this.data && !this.data.paged) this.update(); else this.render();
     let cmtsP = null;
-    if (this.data) cmtsP = this.cmts.load();
+    if (this.data && !this.data.paged) cmtsP = this.cmts.load();
     this.loadMs = performance.now() - t0;
     this.loadedAt = Date.now();
     this.el.dataset.loaded = '1';
@@ -357,6 +364,8 @@ export class DocView {
     if (this.disposed || !this.tab.path) return false;
     // 后台标签还没做过首次加载：等切过去时 ensureLoaded 直接读最新版
     if (!this.data && !this.error) return false;
+    if (this.data?.paged) return this.textControls.reload();
+    if (this.textControls?.follow && !this.dirty) force = true;
     const ver0 = ver ?? (this.editor ? this.editor.version : 0);
     const req = { force, discard, reason, ver: ver0 };
     // 本窗口正在保存：等保存落盘后再核对，避免把自己的 ReplaceFileW 误判成外部修改
@@ -387,7 +396,7 @@ export class DocView {
         displayedHash: this.data?.hash,
       });
       const changes = res.doc?.changes;
-      if (res.doc && displayedText != null && (!changes || changes.needsBase ||
+      if (res.doc && !res.doc.paged && displayedText != null && (!changes || changes.needsBase ||
           (res.doc.hash !== this.data?.hash && (!changes.baseTextHash || changes.baseTextHash !== this.data?.changes?.textHash)))) {
         res.doc.changes = { ...changes, edits: await invoke('follow_diff', { before: displayedText, after: res.doc.text }) };
       }
@@ -488,14 +497,24 @@ export class DocView {
     this.eolOverride = null;
     // 编辑基准已和磁盘一致：冲突时暂停的自动保存恢复
     this.autoPaused = false;
+    if (doc.paged) {
+      this.updateTextControls(false);
+      this.editor?.reset('');
+      this.render();
+      if (this.editor) this.textControls.reload();
+      this.updateDirty();
+      this.hooks.status(this);
+      return;
+    }
 
     if (this.editor) {
       // 外部重载清空旧版本的撤销历史，避免按 Ctrl+Z 把弃用或重写前的编辑混回新内容；光标和选区留在原来那段文字上
       this.editor.cfg.kind = doc.kind;
       this.editor.cfg.lang = doc.lang;
-      this.editor.cfg.readOnly = !!doc.readonly;
+      this.editor.cfg.readOnly = this.isReadonly();
       this.editor.reset(doc.text, { preserveScroll: false, keepSelection: true });
-      if (srcAnchor) restoreSourceAnchor(this.editor, srcAnchor);
+      if (this.textControls?.follow) this.textControls.scrollEnd();
+      else if (srcAnchor) restoreSourceAnchor(this.editor, srcAnchor);
       this.updateDirty();
       this.hooks.cursor && this.hooks.cursor(this);
     }
@@ -611,6 +630,22 @@ export class DocView {
   }
 
   // ---------- 渲染 ----------
+  clearFormatPreview() {
+    this.formatPreview?.dispose();
+    this.formatPreview = null;
+    delete this.content.dataset.format;
+  }
+
+  renderFormat(type) {
+    if (this.content.dataset.format !== type) {
+      this.clearFormatPreview();
+      this.content.dataset.format = type;
+      this.formatPreview = createFormatPreview(type, this);
+    }
+    if (this.formatPreview.root.parentNode !== this.content) this.content.replaceChildren(this.formatPreview.root);
+    this.formatPreview.update(this.text(), this.data.path);
+  }
+
   /** 首次渲染：整篇替换，然后按记住的行号 / 命令行行号 / 跨文档锚点定位 */
   render() {
     rememberWikiFolds(this);
@@ -619,6 +654,7 @@ export class DocView {
     this.sync.clearCursor();
     this.cmts.beforeMorph();
     if (this.error) {
+      this.clearFormatPreview();
       this.el.dataset.kind = 'error';
       this.content.innerHTML = `<div class="doc-error"><h2>无法打开这个文件</h2><p>${esc(this.error)}</p><p class="doc-error-path">${esc(this.tab.path)}</p></div>`;
       const replacement = this.hooks.portableReplacement?.(this);
@@ -635,10 +671,16 @@ export class DocView {
     const d = this.data;
     this.el.dataset.kind = d.kind;
     this.updateToolbar();
-    this.gated = d.size > LARGE_DOC && !this.forceRender;
+    const format = extraFormat(d.path);
+    this.gated = !d.paged && format !== 'table' && d.size > LARGE_DOC && !this.forceRender;
     const t0 = performance.now();
-    if (this.gated) this.content.replaceChildren(this.gateEl());
-    else this.content.replaceChildren(renderDocument(this.text(), { kind: d.kind, lang: d.lang, baseDir: dirname(d.path), fragment: true }));
+    if (format && !this.gated) this.renderFormat(format);
+    else {
+      this.clearFormatPreview();
+      if (d.paged) this.content.replaceChildren();
+      else if (this.gated) this.content.replaceChildren(this.gateEl());
+      else this.content.replaceChildren(renderDocument(this.text(), { kind: d.kind, lang: d.lang, baseDir: dirname(d.path), fragment: true }));
+    }
     this.stale = false;
     this.renderMs = performance.now() - t0;
     this.afterContent();
@@ -691,11 +733,14 @@ export class DocView {
     if (this.gated) { this.computeStats(); this.stale = false; return; }
     if (!this.content.firstChild) { this.render(); return; }
     const d = this.data;
+    const format = extraFormat(d.path);
     const t0 = performance.now();
     // 光标所在块的高亮类、批注的标记不参与比对，渲染完再加回来
     this.sync.clearCursor();
     this.cmts.beforeMorph();
-    if (d.kind !== 'markdown' || this.wikiReady || !updatePlainTableRows(this.content, previous, this.text())) {
+    if (format) this.renderFormat(format);
+    else if (d.kind !== 'markdown' || this.wikiReady || !updatePlainTableRows(this.content, previous, this.text())) {
+      this.clearFormatPreview();
       const box = document.createElement('article');
       box.append(renderDocument(this.text(), { kind: d.kind, lang: d.lang, baseDir: dirname(d.path), fragment: true }));
       morphdom(this.content, box, { childrenOnly: true, getNodeKey: nodeKey, onBeforeElUpdated: keepNode });
@@ -877,7 +922,7 @@ export class DocView {
       text: d.text,
       kind: d.kind,
       lang: d.lang,
-      readOnly: d.readonly,
+      readOnly: this.isReadonly(),
       wrap: settings.editor.wordWrap,
       vim: settings.editor.vim,
       zoom: this.tab.zoom || 1,
@@ -887,6 +932,7 @@ export class DocView {
       },
     });
     this.updateToolbar();
+    if (d.paged) this.textControls.reload();
     if (this.tab.mode !== 'read' && this.visible()) {
       const r = this.pendingReveal;
       this.pendingReveal = null;
@@ -930,6 +976,7 @@ export class DocView {
     const d = this.stagedReopens != null || !!(this.editor && (this.editor.isDirty() || (this.editor.rawBase != null && this.outputText(true) !== this.baseText))) || !!this.eolOverride || (!!this.data && this.data.hash == null);
     if (d === this.dirty) return;
     this.dirty = d;
+    this.textControls?.sync();
     this.marks.paint();
     if (!d) this.dropBackup();
     this.hooks.dirty && this.hooks.dirty(this);
@@ -963,6 +1010,22 @@ export class DocView {
       this.src.prepend(this.toolbar);
     }
     if (this.toolbar) this.toolbar.hidden = !show;
+  }
+
+  isReadonly() { return !!(this.data?.readonly || this.textControls?.readonly); }
+
+  updateTextControls(first = false) {
+    const type = this.data && textFormat(this.data.path);
+    if (type !== this.textControls?.type) {
+      this.textControls?.dispose();
+      this.textControls = type ? new TextControls(this, type) : null;
+    }
+    if (this.data?.paged || (first && type && this.tab.mode === 'read')) {
+      this.tab.mode = 'source';
+      this.applyMode();
+      this.hooks.changed(this, true);
+    }
+    this.textControls?.reset();
   }
 
   format(action) {
@@ -1030,11 +1093,13 @@ export class DocView {
       this.updateWelcomeClass();
       // 换了扩展名：类型、高亮语言、只读按新文件重新确定，和重新打开这个文件一致
       Object.assign(d, kindOfPath(path));
+      this.logDraft = false;
+      this.updateTextControls();
       this.el.dataset.kind = d.kind;
       this.updateToolbar();
       if (this.editor) {
         this.editor.setLanguage(d.kind, d.lang);
-        this.editor.setReadOnly(d.readonly);
+        this.editor.setReadOnly(this.isReadonly());
       }
       this.hooks.renamed && this.hooks.renamed(this);
       // 批注跟到新文件（新文件已经有批注时不动）
@@ -1074,7 +1139,7 @@ export class DocView {
 
   /** 转换换行符（状态栏）：记为未保存的修改，保存时整篇按新的换行符写出 */
   async setEol(eol) {
-    if (!this.data || this.data.readonly) return;
+    if (!this.data || this.isReadonly()) return;
     const ed = await this.ensureEditor();
     if (!ed) return;
     this.eolOverride = eol === this.data.eol ? null : eol;
@@ -1192,6 +1257,18 @@ export class DocView {
 
   /** 把备份的内容放进编辑器（可以撤销），记为未保存 */
   async applyBackup(b) {
+    if (this.data?.paged) {
+      // A draft made before the file grew can be recovered into an editable
+      // buffer and saved separately, without writing a partial log to disk.
+      this.logDraft = true;
+      this.data = null;
+      this.textControls.dispose();
+      this.textControls = null;
+      this.editor?.destroy();
+      this.editor = this.editorP = null;
+      this.srcMsg.hidden = false;
+      delete this.pendingReveal;
+    }
     if (!this.data) {
       // 文件已经不在：按备份新建一份内存里的文档，保存时提示重新创建或另存为。
       // 原文（含各处的换行符）、编码、BOM 按备份里记下的源文件信息；V0.3.0 的备份没有这些，按原来的方式从空文档开始
@@ -1204,6 +1281,7 @@ export class DocView {
       this.baseHash = b.base || 'missing';
       this.baseText = f && typeof f.baseRaw === 'string' ? f.baseRaw : null;
       this.content.replaceChildren();
+      this.updateTextControls();
     }
     const ed = await this.ensureEditor();
     if (!ed || this.disposed) return;
@@ -1460,6 +1538,7 @@ export class DocView {
     this.cmts.shownAgain();
     this.marks.paint();
     this.marks.jumpIfVisible();
+    if (this.textControls?.follow) this.textControls.goEnd();
     if (this.data && !this.dirty && !document.hidden) this.marks.remember();
   }
 
@@ -1467,6 +1546,7 @@ export class DocView {
   applyMode() { this.el.dataset.mode = this.tab.mode; this.marks.paint(); }
 
   setMode(mode) {
+    if (this.data?.paged && mode !== 'source') return;
     if (mode === this.tab.mode) return;
     const line = this.currentLine();
     this.tab.mode = mode;
@@ -1505,7 +1585,7 @@ export class DocView {
   // ---------- 统计 ----------
   computeStats() {
     const d = this.data;
-    if (!d) { this.stats = null; return; }
+    if (!d || d.paged) { this.stats = null; return; }
     if (d.kind !== 'markdown') {
       const t = this.text();
       let n = 1;
@@ -1755,6 +1835,8 @@ export class DocView {
   }
 
   dispose() {
+    this.clearFormatPreview();
+    this.textControls?.dispose();
     clearTimeout(this.wikiTimer);
     this.marks.dispose();
     this.disposed = true;

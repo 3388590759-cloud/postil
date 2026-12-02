@@ -459,7 +459,7 @@ export function renderMarkdown(text, baseDir, fragment = false, chartFences = tr
   return box.innerHTML;
 }
 
-/** 非 Markdown 文件：整篇当作一个代码块或 Mermaid 图来显示（F10 的专用视图做好之前的兜底） */
+/** 文档图和源码使用与 Markdown 围栏一致的渲染器。 */
 export function renderDocument(text, { kind, lang, baseDir, fragment = false }) {
   if (kind === 'markdown') return renderMarkdown(text, baseDir, fragment);
   const body = String(text || '').replace(/\r\n?/g, '\n');
@@ -467,6 +467,7 @@ export function renderDocument(text, { kind, lang, baseDir, fragment = false }) 
   let longest = 2;
   for (const m of body.matchAll(/`{3,}/g)) if (m[0].length > longest) longest = m[0].length;
   const fence = '`'.repeat(longest + 1);
+  const chart = kind === 'mermaid' || lang === 'dot';
   const info = kind === 'mermaid' ? 'mermaid' : (lang || 'text');
-  return renderMarkdown(`${fence}${info}\n${body}\n${fence}\n`, baseDir, fragment, false);
+  return renderMarkdown(`${fence}${info}\n${body}\n${fence}\n`, baseDir, fragment, chart);
 }

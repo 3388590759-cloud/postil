@@ -425,6 +425,7 @@ export class SourceEditor {
     if (scroll) this.scrollGen++;
     if (scroll === 'third') effects.push(CM.EditorView.scrollIntoView(pos, { y: 'start', yMargin: Math.round(v.scrollDOM.clientHeight / 3) }));
     else if (scroll === 'nearest') effects.push(CM.EditorView.scrollIntoView(pos, { y: 'nearest', yMargin: 48 }));
+    else if (scroll === 'end') effects.push(CM.EditorView.scrollIntoView(pos, { y: 'end' }));
     if (flash) effects.push(K.flashEffect.of(l.from));
     v.dispatch({ selection: { anchor: pos }, effects, userEvent: 'select' });
     if (focus) v.focus();
@@ -516,6 +517,7 @@ export class SourceEditor {
   }
 
   setReadOnly(on) {
+    if (this.cfg.readOnly === !!on) return;
     this.cfg.readOnly = !!on;
     this.view.dispatch({ effects: [this.roC.reconfigure(CM.EditorState.readOnly.of(!!on)), this.vimC.reconfigure(this.vimExtension())] });
   }

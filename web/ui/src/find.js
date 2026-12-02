@@ -109,7 +109,7 @@ export class FindBar {
 
   canReplace() {
     const v = this.getView();
-    return this.target === 'editor' && !!(v && v.editor && v.data && !v.data.readonly);
+    return this.target === 'editor' && !!(v && v.editor && v.data && !v.isReadonly());
   }
 
   showReplace(on) {

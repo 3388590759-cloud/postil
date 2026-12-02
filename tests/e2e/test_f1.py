@@ -193,13 +193,13 @@ def t_single_instance(app: Postil):
     return f"耗时 {[round(x) for x in lat]} ms"
 
 
-@case("其他格式的兜底显示：.json 代码块、.mmd 图表")
+@case("其他格式：.json 数据树、.mmd 图表")
 def t_kinds(app: Postil):
     _, page = page_with_path(app, "data.json")
     page.evaluate("(p) => window.__postil.mgr.activatePath(p)", sample("data.json"))
     a = Postil.wait_loaded(page, "data.json")
     assert a["kind"] == "code"
-    assert page.evaluate("() => !!document.querySelector('.doc.active code.language-json .hljs-attr')")
+    assert page.locator(".doc.active .f10-tree-key").all_text_contents() == ["$", "name", "modes"]
     st = page.evaluate("() => window.__postil.status()")
     assert any(s.endswith("行") for s in st), st
     page.evaluate("(p) => window.__postil.mgr.activatePath(p)", sample("flow.mmd"))
