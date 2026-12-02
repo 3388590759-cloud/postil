@@ -18,6 +18,9 @@ export const SHORTCUT_GROUPS = [
       ['下一处 / 上一处改动（阅读）', ['N', 'Shift+N']],
       ['站内跳转后退 / 前进', ['Alt+←', 'Alt+→']],
       ['放大 / 缩小 / 恢复 100%', ['Ctrl+=', 'Ctrl+-', 'Ctrl+0']],
+      ['演示模式', ['F5']],
+      ['演示翻页 / 显示备注 / 退出', ['← / →', 'N', 'Esc']],
+      ['专注模式', ['F11']],
     ],
   },
   {
@@ -93,7 +96,7 @@ export async function shortcutsDialog() {
   const foot = el('div', 'sc-note');
   foot.append(
     el('p', '', { text: '在主菜单的“编辑器”分组中可开启格式工具栏和 Vim 键位，也可设置粘贴图片目录。源码中按 Alt+↓ 或 Alt+↑ 可以移动行。' }),
-    el('p', '', { text: '后续计划：快捷键自定义与 Notepad++ / VS Code / Typora 三套预设将在 0.8 提供；下一处改动（N / Shift+N）在 0.6、演示模式（F5）与专注模式（F11）在 0.9、命令面板（Ctrl+Shift+P）在 1.0 提供。' }),
+    el('p', '', { text: '后续计划包括快捷键自定义、Notepad++ / VS Code / Typora 预设和命令面板（Ctrl+Shift+P）。' }),
   );
   wrap.append(grid, foot);
   await ask({

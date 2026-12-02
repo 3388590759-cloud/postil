@@ -3098,6 +3098,7 @@ dependencies = [
  "tokio",
  "toml_edit 0.25.20+spec-1.1.0",
  "webview2-com",
+ "windows",
  "windows-core",
  "windows-sys 0.60.2",
  "winreg 0.55.0",

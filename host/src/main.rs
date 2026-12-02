@@ -28,6 +28,7 @@ mod paths;
 mod platform;
 mod plantuml;
 mod review;
+mod reading;
 mod settings;
 mod store;
 mod tree;
@@ -198,6 +199,8 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
         .invoke_handler(tauri::generate_handler![
             commands::init_window,
             commands::show_window,
+            reading::reading_fullscreen,
+            reading::reading_speech,
             commands::report_window,
             commands::read_doc,
             commands::read_log_page,

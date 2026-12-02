@@ -6,6 +6,7 @@ import { CommentList } from './commentlist.js';
 import { FileTree } from './filetree.js';
 import { RecentFiles } from './recent.js';
 import { ui } from './comments.js';
+import { readingSectionKey } from './reading.js';
 
 const KEY = 'postil.sidebar';
 const MIN_W = 160, MAX_W = 520, DEF_W = 248;
@@ -423,6 +424,18 @@ export class Sidebar {
       frag.append(row);
     });
     box.replaceChildren(frag);
+    this.updateVisited();
+  }
+
+  updateVisited() {
+    const sections = this.view?.readSections;
+    for (const [i, row] of this.rows) {
+      const item = this.items[i];
+      const read = !!sections?.has(readingSectionKey(item.el));
+      row.classList.toggle('toc-visited', read);
+      row.setAttribute('aria-label', read ? `${item.text}（已读）` : item.text);
+      row.title = read ? `${item.text}（已读）` : item.text;
+    }
   }
 
   onClick(e) {

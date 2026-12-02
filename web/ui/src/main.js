@@ -32,12 +32,16 @@ import { shortcutsDialog, aiSetupDialog, aboutDialog, helpMenu } from './help.js
 import { agentNamesSig } from './cards.js';
 import { handleMcpRequest, buildReaderContext } from './mcp_bridge.js';
 import { showHealth } from './health.js';
+import { ReadingView, readingAvailable } from './reading.js';
+import { ReadingSpeech } from './reading-speech.js';
 
 const foundFiles = new Map();
 let noticePath = null;
 let noticeTimer = 0;
 const MODE_NAMES = { read: '阅读', source: '源码', split: '分屏' };
 let init = null;
+const reading = new ReadingView(() => sidebar.updateVisited());
+const speech = new ReadingSpeech();
 let readyResolve;
 const ready = new Promise((r) => { readyResolve = r; });
 
@@ -52,12 +56,14 @@ const mgr = new TabManager({
     }
     updateChrome(t);
     sidebar.setView(t && t.view);
+    reading.setView(t?.view || null);
+    speech.retarget(t?.view);
     find.retarget();
     composer.retarget();
     if (!(t && t.view)) clearPaint();
   },
   onCommand: (name) => runCommand(name),
-  onRendered: () => { sidebar.refresh(); find.retarget(); },
+  onRendered: (view) => { reading.rendered(view); speech.retarget(view); sidebar.refresh(); find.retarget(); },
   onCursor: (v) => updatePos(v),
   onEdited: (v) => find.edited(v),
   extraState: () => ({ side: sidebar.prefs() }),
@@ -870,6 +876,8 @@ function runCommand(name) {
     case 'saveAs': return save({ as: true });
     case 'reload': { const v = activeView(); return v ? manualReload(v) : null; }
     case 'health': return showHealth(activeView());
+    case 'present': return openReadingMode('present');
+    case 'focus': return openReadingMode('focus');
     case 'autoReload': return toggleAutoReload();
     case 'sidebar': return sidebar.toggle();
     case 'fileTree': return sidebar.showPanel('files');
@@ -900,6 +908,16 @@ function runCommand(name) {
   }
 }
 
+function openReadingMode(mode) {
+  if (reading.available()) {
+    find.close();
+    composer.close();
+    composer.hideTools();
+    speech.stop();
+  }
+  return reading.toggle(mode);
+}
+
 function setAutoSave(mode) {
   setSettings({ editor: { autoSave: mode } }).then(() => {
     toast(mode === 'off' ? '已关闭自动保存' : mode === 'afterDelay' ? `停止输入 ${settings.editor.autoSaveDelay / 1000} 秒后自动保存` : '窗口失去焦点时自动保存');
@@ -909,6 +927,8 @@ function setAutoSave(mode) {
 function mainMenu() {
   const v = activeView();
   const doc = !!(v && v.data);
+  const canRead = readingAvailable(v) && v.tab.mode !== 'source';
+  const selection = canRead && readingSelection(v)?.cloneRange();
   const scope = platformCopyScope(v);
   const src = doc && v.tab.mode !== 'read';
   const auto = settings.editor.autoSave;
@@ -935,6 +955,11 @@ function mainMenu() {
     { label: '文件夹树', action: () => runCommand('fileTree') },
     { label: '最近文件', action: () => runCommand('recentFiles') },
     { label: '外观…', note: `${themeLabel()} · ${schemeLabel()}`, action: () => runCommand('appearance') },
+    { label: '演示模式', kbd: 'F5', disabled: !readingAvailable(v), action: () => runCommand('present') },
+    { label: '专注模式', kbd: 'F11', disabled: !readingAvailable(v), action: () => runCommand('focus') },
+    { label: '朗读全文', disabled: !canRead, action: () => speech.start(v) },
+    ...(selection ? [{ label: '朗读选中内容', action: () => speech.start(v, selection) }] : []),
+    ...(speech.active ? [{ label: '停止朗读', action: () => speech.stop() }] : []),
     { sep: true },
     { title: '批注' },
     { label: '新建批注', kbd: 'Ctrl+Alt+M', disabled: !doc, action: () => runCommand('newComment') },
@@ -1038,7 +1063,7 @@ function eolMenu() {
 /** 浏览器自带、会让页面跳走或丢状态的快捷键（含浏览器自带的查找 F3、Ctrl+G、帮助 F1） */
 function browserKey(e) {
   const ctrl = e.ctrlKey || e.metaKey;
-  return e.key === 'F1' || e.key === 'F5' || e.key === 'F3' || e.key === 'F7' || e.key === 'BrowserBack' || e.key === 'BrowserForward' ||
+  return e.key === 'F1' || e.key === 'F5' || e.key === 'F11' || e.key === 'F3' || e.key === 'F7' || e.key === 'BrowserBack' || e.key === 'BrowserForward' ||
     (ctrl && ['KeyR', 'KeyS', 'KeyU', 'KeyF', 'KeyG', 'KeyJ', 'KeyH', 'KeyL', 'KeyD', 'KeyB', 'KeyP'].includes(e.code)) ||
     (ctrl && e.shiftKey && e.code === 'KeyI') ||
     (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight'));
@@ -1057,6 +1082,14 @@ window.addEventListener('keydown', (e) => {
   }
   const v = activeView();
   const stop = () => { e.preventDefault(); e.stopPropagation(); closeMenu(); };
+  if (reading.key(e)) { stop(); return; }
+  if (reading.mode === 'present') return;
+  if (!ctrl && !e.altKey && !e.shiftKey && (e.key === 'F5' || e.key === 'F11')) {
+    stop();
+    if (!e.repeat) runCommand(e.key === 'F5' ? 'present' : 'focus');
+    return;
+  }
+  if (reading.mode === 'focus') return;
   // 批注的输入框（新建、回复）自己处理 Esc 和 Ctrl+Enter
   const inCmt = e.target.closest && e.target.closest('.cmt-composer, .cmt-editor');
   if (inCmt && (e.key === 'Escape' || (e.key === 'Enter' && ctrl))) return;
@@ -1173,6 +1206,7 @@ function editorMenu(v, e) {
 window.addEventListener('contextmenu', (e) => {
   if (e.target.closest('input, textarea')) return;
   e.preventDefault();
+  if (reading.mode) return;
   const v = activeView();
   if (v && v.editor && v.src.contains(e.target) && e.target.closest('.cm-editor')) { editorMenu(v, e); return; }
   const sel = String(window.getSelection() || '');
@@ -1181,6 +1215,7 @@ window.addEventListener('contextmenu', (e) => {
   const inDoc = v && v.data && !v.gated && v.content.contains(e.target);
   if (inDoc) {
     const scope = platformCopyScope(v);
+    if (readingAvailable(v) && scope.range) items.push({ label: '朗读选中内容', action: () => speech.start(v, scope.range) });
     items.push({ label: scope.range ? '复制选中内容为富文本' : '复制全文为富文本', action: () => runCommand('copyRich') });
     const point = { x: e.clientX, y: e.clientY };
     items.push({ label: '复制到平台…', action: () => platformMenu(v, scope, point) });
@@ -1318,6 +1353,7 @@ async function boot() {
     on('postil://mcp-request', async (p) => { await ready; handleMcpRequest(p, { mgr, activeView }); }),
   ]);
   init = await invoke('init_window');
+  speech.platform = init.platform;
   cmtUi.user = init.user || '';
   applyWatchModes(init.watchStatus);
   await refreshSettings();

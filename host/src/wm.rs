@@ -953,6 +953,9 @@ pub fn on_window_event<R: Runtime>(window: &tauri::Window<R>, event: &WindowEven
             core.touch();
         }
         WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+            if window.is_fullscreen().unwrap_or(false) {
+                return;
+            }
             let max = window.is_maximized().unwrap_or(false);
             let min = window.is_minimized().unwrap_or(false);
             if min {
@@ -1001,6 +1004,7 @@ pub fn on_window_event<R: Runtime>(window: &tauri::Window<R>, event: &WindowEven
             sync_watch(app);
         }
         WindowEvent::Destroyed => {
+            crate::reading::close(&label);
             app.state::<crate::ai_cli::Runs>().close(&label);
             let mut st = core.lock();
             if !st.quitting {

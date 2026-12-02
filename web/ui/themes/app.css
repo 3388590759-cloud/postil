@@ -71,6 +71,64 @@ body.tab-detaching, body.tab-detaching * { cursor: grabbing !important; }
 .doc[data-mode="split"] .pane-source { border-right: 1px solid var(--border); }
 .pane-read > .content { zoom: var(--zoom, 1); }
 
+/* 阅读辅助（F11） */
+.reading-progress {
+  position: fixed; inset: 0 0 auto; height: 3px; z-index: 4; pointer-events: none;
+  background: var(--accent); transform: scaleX(var(--reading-progress, 0)); transform-origin: left;
+}
+.toc-item.toc-visited::after { content: "✓"; color: var(--muted); font-size: 11px; margin-left: auto; }
+.reading-button, .reading-speech select {
+  font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 5px 9px;
+}
+.reading-button:hover:not(:disabled) { background: var(--hover); }
+.reading-button:disabled { opacity: .4; }
+.reading-button[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
+.reading-speech {
+  position: fixed; z-index: 15; right: 16px; bottom: calc(var(--status-h) + 12px);
+  display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px;
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--chrome-bg); font-size: 13px;
+}
+::highlight(postil-reading-sentence) { background-color: var(--find-cur-bg); color: #161616; }
+.reading-speaking-block { background-color: var(--find-bg); }
+body.reading-focus { grid-template-rows: minmax(0, 1fr); }
+.reading-focus :is(#tabbar, #statusbar, #sidebar, #findbar, #linktip, .rail, .rail-tab, .doc-banner, .cmt-ins, .cmt-tools, .cmt-blockbtn, .code-copy) {
+  display: none !important;
+}
+.reading-focus .doc.rail-on .pane-read > .content { margin-right: 0; }
+.reading-focus .content :is(.cmt-block, .cmt-cell, .cmt-el),
+.reading-slide :is(.cmt-block, .cmt-cell, .cmt-el) { outline: none; box-shadow: none; background-color: transparent; filter: none; }
+.reading-focus .content::highlight(postil-cmt),
+.reading-focus .content::highlight(postil-cmt-on),
+.reading-focus .content::highlight(postil-cmt-draft) { background-color: transparent; text-decoration: none; }
+.reading-focus .content::highlight(postil-cmt-done),
+.reading-focus .content::highlight(postil-cmt-del) { color: inherit; text-decoration: none; }
+.reading-focus .content:has(.reading-focus-current) > :not(.reading-focus-current, :has(.reading-focus-current)),
+.reading-focus .content :has(.reading-focus-current) > :not(.reading-focus-current, :has(.reading-focus-current)) { opacity: .4; }
+.reading-presentation {
+  position: fixed; inset: 0; z-index: 25; display: grid; grid-template-rows: minmax(0, 1fr) auto auto;
+  color: var(--fg); background: var(--bg);
+}
+.reading-slide { overflow: auto; padding: clamp(24px, 6vh, 72px) clamp(24px, 7vw, 108px); font-size: clamp(19px, 2vw, 30px); outline-offset: -3px; }
+.reading-slide > * { max-width: min(1180px, 100%); }
+.reading-slide h1 { font-size: 1.8em; }
+.reading-slide h2 { font-size: 1.5em; }
+.reading-slide h3 { font-size: 1.22em; }
+.reading-slide :is(.code-copy, .welcome-actions) { display: none; }
+.reading-slide .table-wrap { overflow-x: auto; }
+.reading-notes {
+  overflow: auto; max-height: 28vh; padding: 12px clamp(24px, 7vw, 108px);
+  border-top: 1px solid var(--border); background: var(--chrome-bg); white-space: pre-wrap; overflow-wrap: anywhere;
+  user-select: text;
+}
+.reading-slide-controls {
+  display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px;
+  border-top: 1px solid var(--border); background: var(--chrome-bg); font-size: 13px;
+}
+.reading-page-count { min-width: 5ch; color: var(--muted); font-variant-numeric: tabular-nums; text-align: center; }
+.reading-progress[hidden], .reading-speech[hidden], .reading-notes[hidden] { display: none; }
+@media print { .reading-progress, .reading-speech, .reading-presentation { display: none !important; } }
+
 /* 源码编辑器（F3，CodeMirror 6）：编辑器铺满源码一侧，自己滚动 */
 .pane-source { position: relative; display: flex; flex-direction: column; overflow: hidden; background: var(--code-bg); }
 .pane-source > .cm-editor { flex: 1 1 0; min-height: 0; }
