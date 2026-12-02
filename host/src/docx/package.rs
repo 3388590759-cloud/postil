@@ -160,18 +160,48 @@ fn part_path(source: &str, dest: &str) -> Result<String, String> {
     Ok(segs.join("/"))
 }
 
-// 从新主文档出发保留其实际依赖。页眉与样文可以共用同一图片，因此不能按旧媒体文件名删除。
-pub fn retain_document(parts: &mut Parts, main: &str) -> Result<(), String> {
-    use std::collections::HashSet;
-    let document = xml(parts, main)?;
-    let tree = parse(&document)?;
+fn relationship_ids(document: &str) -> Result<std::collections::HashSet<String>, String> {
+    let tree = parse(document)?;
     let strict_r = super::Format { strict: true }.uri(R);
-    let ids: HashSet<_> = tree
+    Ok(tree
         .descendants()
         .flat_map(|n| n.attributes())
-        .filter(|a| a.namespace() == Some(R) || a.namespace() == Some(strict_r.as_str()))
-        .map(|a| a.value())
-        .collect();
+        .filter(|a| {
+            a.namespace() == Some(R)
+                || a.namespace() == Some(strict_r.as_str())
+                || a.namespace() == Some("urn:schemas-microsoft-com:office:office")
+                    && a.name() == "relid"
+        })
+        .map(|a| a.value().to_owned())
+        .collect())
+}
+
+// 从新主文档出发保留其实际依赖。页眉与样文可以共用同一图片，因此不能按旧媒体文件名删除。
+pub fn retain_document(parts: &mut Parts, main: &str) -> Result<(), String> {
+    use std::collections::{HashMap, HashSet};
+    let mut explicit = HashMap::from([(main.to_owned(), relationship_ids(&xml(parts, main)?)?)]);
+    // Word 设置隐式引用脚注/尾注的分隔符。样文的普通注释及其独占媒体不属于新正文。
+    let main_rels = xml(parts, &rel_path(main))?;
+    for (kind, tag) in [("footnotes", "footnote"), ("endnotes", "endnote")] {
+        if let Some(path) = target(main, &main_rels, kind)? {
+            let old = xml(parts, &path)?;
+            let doc = parse(&old)?;
+            let root = doc.root_element();
+            let separators = children(root)
+                .filter(|&n| {
+                    super::word_tag(n, tag)
+                        && matches!(
+                            super::styles::attr(n, "type"),
+                            Some("separator" | "continuationSeparator" | "continuationNotice")
+                        )
+                })
+                .map(|n| &old[n.range()])
+                .collect::<String>();
+            let clean = inner(&old, root, &separators);
+            explicit.insert(path.clone(), relationship_ids(&clean)?);
+            parts.insert(path, clean.into_bytes());
+        }
+    }
     let mut keep = HashSet::from(["[Content_Types].xml".to_owned()]);
     let mut queue = vec![String::new()];
     while let Some(source) = queue.pop() {
@@ -204,13 +234,16 @@ pub fn retain_document(parts: &mut Parts, main: &str) -> Result<(), String> {
                     | "webSettings"
                     | "numbering"
                     | "fontTable"
+                    | "footnotes"
+                    | "endnotes"
                     | "theme"
                     | "themeOverride"
             );
             if source.is_empty() && kind != "officeDocument"
-                || source == main
-                    && !implicit
-                    && !rel.attribute("Id").is_some_and(|id| ids.contains(id))
+                || explicit.get(&source).is_some_and(|ids| {
+                    !(source == main && implicit)
+                        && !rel.attribute("Id").is_some_and(|id| ids.contains(id))
+                })
             {
                 changed = true;
                 continue;

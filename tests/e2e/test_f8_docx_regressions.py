@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import posixpath
 import subprocess
 import tempfile
 from io import BytesIO
@@ -86,9 +87,20 @@ def verify(path, root):
     p = paragraphs['Status critical!']
     assert p.style.name == 'Body Text'
     assert [r.text for r in p.runs if r.font.highlight_color is not None] == ['critical']
-    assert paragraphs['[图片缺失：outside]']
+    assert '[图片缺失：outside]' in paragraphs
     with ZipFile(path) as z:
         assert z.testzip() is None
+        names = set(z.namelist())
+        types = etree.fromstring(z.read('[Content_Types].xml'))
+        assert all(part.lstrip('/') in names for part in types.xpath('*/@PartName'))
+        for name in names:
+            if not name.endswith('.rels'):
+                continue
+            directory = posixpath.dirname(posixpath.dirname(name))
+            for rel in etree.fromstring(z.read(name)):
+                if rel.get('TargetMode') != 'External':
+                    target = posixpath.normpath(posixpath.join(directory, rel.get('Target'))).lstrip('/')
+                    assert target in names, (name,target)
         all_bytes = [z.read(n) for n in z.namelist()]
         assert not any(b'PRIVATE_REVIEW_SAMPLE' in v or b'TEMPLATE_AUTHOR' in v for v in all_bytes)
         assert (root / "old.png").read_bytes() not in all_bytes
@@ -119,7 +131,7 @@ def verify(path, root):
         for text, level in [('Outer','0'), ('First','1'), ('Second','1'), ('Next','0'), ('Restart','1')]:
             assert levels.get(text) == [level], (text,levels.get(text))
 
-def word_verify(path):
+def word_verify(path, exe, src, template, workspace, env):
     import win32com.client
     word = win32com.client.DispatchEx('Word.Application')
     word.Visible = False
@@ -165,6 +177,30 @@ def word_verify(path):
             assert (fmt.ListLevelNumber,fmt.ListString) == (2,'5.')
         finally:
             d.Close(False)
+        # 检查真正由 Word 保存的 Strict 模板。settings.xml 会隐式引用脚注与尾注的分隔符。
+        strict = path.with_name('Word-Strict.docx')
+        sample = word.Documents.Open(str(template), ReadOnly=True, AddToRecentFiles=False, Visible=False)
+        try:
+            sample.Footnotes.Add(Range=sample.Range(1,1),Text='PRIVATE_FOOTNOTE')
+            sample.Endnotes.Add(Range=sample.Range(2,2),Text='PRIVATE_ENDNOTE')
+            sample.SaveAs2(str(strict),24,AddToRecentFiles=False)
+        finally:
+            sample.Close(False)
+        strict_out = path.with_name('Word-Strict-out.docx')
+        cmd = subprocess.run([exe,'export',src,'--to','docx','--template',strict,'--output',strict_out],
+                             cwd=workspace,env=env,capture_output=True,timeout=90,creationflags=CREATE_NO_WINDOW)
+        assert cmd.returncode == 0, cmd.stderr
+        with ZipFile(strict_out) as z:
+            for kind in ('footnotes','endnotes'):
+                notes = etree.fromstring(z.read(f'word/{kind}.xml'))
+                assert 'separator' in notes.xpath('*/@*[local-name()="type"]')
+                assert not any('PRIVATE_' in text for text in notes.itertext())
+        d = word.Documents.Open(str(strict_out),ReadOnly=True,AddToRecentFiles=False,Visible=False,OpenAndRepair=False)
+        try:
+            assert d.Footnotes.Count == d.Endnotes.Count == d.Comments.Count == 0
+            assert d.Tables.Count == 1
+        finally:
+            d.Close(False)
     finally:
         word.Quit()
 
@@ -197,8 +233,8 @@ def run(exe, work, use_word):
     saved_doc = Document(images.with_suffix('.docx'))
     assert len(saved_doc.inline_shapes)==1 and saved_doc.paragraphs[-1].text=='[图片缺失：outside]'
     if use_word:
-        word_verify(out)
-        print('PASS Microsoft Word 单元格列号、书签落点、图片链接、混合列表层级和续号',flush=True)
+        word_verify(out,exe,src,template,workspace,env)
+        print('PASS Microsoft Word 合并格、书签、图片链接、原生续号及 Strict 模板脚注分隔符',flush=True)
     try:
         app.launch(str(workspace),str(src))
         page = next(iter(app.windows(1).values()))
