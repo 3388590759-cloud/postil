@@ -2,6 +2,7 @@ import { addChartHits } from './chart-elements.js';
 import { invoke } from './ipc.js';
 import { ask, choose } from './dialog.js';
 import { settings, setSettings } from './settings.js';
+import { stripSvgMetadata } from './export-svg.js';
 
 const SVG = 'http://www.w3.org/2000/svg';
 const names = { dot: 'Graphviz', markmap: '思维导图', echarts: 'ECharts', plantuml: 'PlantUML' };
@@ -90,6 +91,11 @@ function asFigure(text, kind, items) {
   const image = document.createElementNS(SVG, 'image');
   image.setAttribute('width', String(width));
   image.setAttribute('height', String(height));
+  // PlantUML 会把源码放在注释或处理指令里。隔离图像也用于单文件 HTML 导出。
+  if (kind === 'plantuml') {
+    stripSvgMetadata(root);
+    text = new XMLSerializer().serializeToString(root);
+  }
   image.setAttribute('href', 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(text));
   figure.append(image);
   addChartHits(figure, root, kind, items);

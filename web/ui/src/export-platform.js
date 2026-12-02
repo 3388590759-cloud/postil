@@ -1,5 +1,9 @@
 // 将阅读视图转换为外部编辑器可粘贴的标准块。只处理导出副本。
+import { appendPngFallback } from './export-svg.js';
+
 export const platformNames = { wechat: '微信公众号', feishu: '飞书', dingtalk: '钉钉', notion: 'Notion' };
+const tableCell = 'td,th';
+const tableRows = 'tr,thead,tbody,tfoot';
 
 export function preparePaste(box, live) {
   box.querySelectorAll('button,script,style,details.front-matter,.cmt-ins,.chart-hits,[hidden]').forEach(n => n.remove());
@@ -7,14 +11,46 @@ export function preparePaste(box, live) {
     const original = live(n);
     const css = original && getComputedStyle(original);
     if (!css) continue;
-    if (css.display === 'none' || css.opacity === '0' || css.contentVisibility === 'hidden') n.remove();
-    else if (css.visibility === 'hidden' || css.visibility === 'collapse') {
+    if (css.display === 'none') n.remove();
+    else if (css.opacity === '0' || css.contentVisibility === 'hidden') {
+      // 仍参与排版的单元格要留下占位，包括原有的跨行、跨列属性。
+      if (n.matches(tableCell)) n.replaceChildren();
+      else if (n.matches(tableRows)) n.querySelectorAll(tableCell).forEach(cell => cell.replaceChildren());
+      else n.remove();
+    } else if (css.visibility === 'hidden' || css.visibility === 'collapse') {
       // 子元素可以显式恢复 visible；隐藏容器自己的文本不会进入剪贴板。
-      n.replaceWith(...Array.from(n.children));
+      const children = Array.from(n.children);
+      if (n.matches(tableCell + ',' + tableRows)) n.replaceChildren(...children);
+      else n.replaceWith(...children);
     }
   }
   for (const input of box.querySelectorAll('input')) {
     input.replaceWith(input.type === 'checkbox' ? (input.checked ? '☑ ' : '☐ ') : '');
+  }
+}
+
+function integerAttribute(node, name) {
+  const value = node.getAttribute(name);
+  return value !== null && /^\s*[+-]?\d+\s*$/.test(value) ? node[name] : null;
+}
+
+export function preserveListStarts(box, live) {
+  for (const copy of box.querySelectorAll('ol')) {
+    const list = live(copy);
+    const first = Array.from(copy.children).find(n => n.matches('li'));
+    const selected = first && live(first);
+    if (!list || !selected) continue;
+    const items = Array.from(list.children).filter(n => n.matches('li') && getComputedStyle(n).display !== 'none');
+    const step = list.reversed ? -1 : 1;
+    let number = integerAttribute(list, 'start') ?? (list.reversed ? items.length : 1);
+    for (const item of items) {
+      number = integerAttribute(item, 'value') ?? number;
+      if (item === selected) {
+        copy.start = number;
+        break;
+      }
+      number += step;
+    }
   }
 }
 
@@ -72,12 +108,14 @@ export function finishPaste(box, profile) {
   }
   // 复制到外部时只带正文属性，过滤 WebView 资源地址、控件和原文件元数据。
   const tags = new Set('p section div span h1 h2 h3 h4 h5 h6 strong b em i u del s mark sub sup small kbd br hr a img ul ol li pre code table caption thead tbody tfoot tr th td blockquote dl dt dd'.split(' '));
+  if (profile === 'figure') { tags.add('colgroup'); tags.add('col'); }
   for (const n of [...box.querySelectorAll('*')].reverse()) {
     if (!tags.has(n.localName)) { n.replaceWith(...Array.from(n.childNodes)); continue; }
     for (const a of Array.from(n.attributes)) {
       if (a.name === 'style' || n.matches('a') && a.name === 'href' ||
           n.matches('img') && ['src','alt','width','height','data-postil-math'].includes(a.name) ||
           n.matches('td,th') && ['colspan','rowspan'].includes(a.name) ||
+          n.matches('colgroup,col') && a.name === 'span' ||
           n.matches('ol,li') && ['start','value','reversed','type'].includes(a.name) ||
           n.matches('pre > code') && a.name === 'class') continue;
       n.removeAttribute(a.name);
@@ -131,11 +169,7 @@ export async function tableFigure(table, rasterize, withFallback) {
   const serialize = () => new XMLSerializer().serializeToString(root);
   const figure = { xml: serialize(), w, h };
   if (withFallback) {
-    const raster = document.createElementNS(ns, 'image');
-    raster.setAttribute('width', w); raster.setAttribute('height', h);
-    raster.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', await rasterize(figure));
-    object.setAttribute('requiredExtensions', 'http://www.w3.org/1999/xhtml');
-    group.append(raster);
+    await appendPngFallback(group, object, figure, rasterize);
     figure.xml = serialize();
   }
   return figure;

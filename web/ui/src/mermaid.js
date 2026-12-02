@@ -397,6 +397,31 @@ export function renderMermaidBlocks(list, theme, scheme, retry = false) {
 
 export function mermaidIdle() { return chain; }
 
+/** 在同一队列生成可独立显示的标签，保留阅读器已经绘制的版本。 */
+export function renderMermaidVector(block, theme, scheme) {
+  const original = sourceOf(block);
+  const code = cache.get(theme + '|' + scheme + '|' + original)?.issue?.fixed || original;
+  const id = 'postil-mm-' + (++seq);
+  const job = chain.then(async () => {
+    const mm = await ensureMermaid();
+    const options = themeConfig(scheme);
+    options.gantt.axisFormat = await ganttAxis(mm, code);
+    options.htmlLabels = false;
+    options.secure = [...mm.mermaidAPI.getSiteConfig().secure, 'htmlLabels'];
+    configKey = '';
+    try {
+      mm.initialize(options);
+      const result = await mm.render(id, code);
+      return new DOMParser().parseFromString(result.svg, 'image/svg+xml').documentElement;
+    } finally {
+      document.getElementById(id)?.remove();
+      document.getElementById('d' + id)?.remove();
+    }
+  });
+  chain = job.then(() => {}, () => {});
+  return job;
+}
+
 /** 确保 Mermaid 已加载并完成严格安全初始化（供 MCP validate_document 纯内存解析用） */
 export async function ensureMermaid() {
   const mm = await load();

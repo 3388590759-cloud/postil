@@ -24,7 +24,8 @@ import { reviewMenu, openReview, templateDialog, storageMenu } from './handoff.j
 import { runAi, manageTemplates } from './ai_cli.js';
 import { useReveal } from './filetree.js';
 import {
-  copyRich, platformNames, exportFigure, buildExportHtml, exportHtml, exportLongImage, exportPdf, exportDocx, printDocument,
+  copyRich, platformNames, readingSelection, platformCopyScope,
+  exportFigure, buildExportHtml, exportHtml, exportLongImage, exportPdf, exportDocx, printDocument,
   useExportClipboard, usePrint, exportState,
 } from './export.js';
 import { shortcutsDialog, aiSetupDialog, aboutDialog, helpMenu } from './help.js';
@@ -816,19 +817,11 @@ const exportHooks = {
   activeView: () => activeView(),
 };
 
-function hasDocSelection(v) {
-  if (!v || !v.data || v.tab.mode === 'source') return false;
-  const sel = window.getSelection();
-  return !!(sel && !sel.isCollapsed && sel.rangeCount && v.content.contains(sel.getRangeAt(0).commonAncestorContainer));
-}
-
-function exportMenu(at = $('#export-btn'), opts = { align: 'right' }) {
-  const v = activeView();
+function exportMenu(at = $('#export-btn'), opts = { align: 'right' }, v = activeView(), scope = platformCopyScope(v)) {
   const doc = !!(v && v.data);
-  const sel = hasDocSelection(v);
   showMenu([
-    { label: sel ? '复制选中内容为富文本' : '复制为富文本', note: 'Word / WPS', disabled: !doc, action: () => runCommand('copyRich') },
-    { label: '复制到平台…', note: sel ? '选中内容' : '全文', disabled: !doc, action: () => platformMenu(v, at, opts) },
+    { label: scope?.range ? '复制选中内容为富文本' : '复制为富文本', note: 'Word / WPS', disabled: !doc, action: () => runCommand('copyRich') },
+    { label: '复制到平台…', note: scope?.range || scope?.source ? '选中内容' : '全文', disabled: !doc, action: () => platformMenu(v, scope, at, opts) },
     { label: '复制当前章节为长图', note: '可粘贴到微信', disabled: !doc, action: () => runCommand('copySectionImage') },
     { label: '复制全文为长图', kbd: 'Ctrl+Shift+I', disabled: !doc, action: () => runCommand('copyLongImage') },
     { sep: true },
@@ -841,9 +834,9 @@ function exportMenu(at = $('#export-btn'), opts = { align: 'right' }) {
   ], at, opts);
 }
 
-function platformMenu(v, at, opts) {
+function platformMenu(v, scope, at, opts) {
   showMenu(Object.entries(platformNames).map(([id, name]) => ({
-    label: name, action: () => copyRich(v, exportHooks, id),
+    label: name, action: () => copyRich(v, exportHooks, id, scope),
   })), at, opts);
 }
 
@@ -910,6 +903,7 @@ function setAutoSave(mode) {
 function mainMenu() {
   const v = activeView();
   const doc = !!(v && v.data);
+  const scope = platformCopyScope(v);
   const src = doc && v.tab.mode !== 'read';
   const auto = settings.editor.autoSave;
   const n = doc ? v.cmts.counts() : null;
@@ -925,7 +919,7 @@ function mainMenu() {
     { label: '另存为…', kbd: 'Ctrl+Shift+S', disabled: !doc, action: () => runCommand('saveAs') },
     { label: '重新加载', disabled: !doc, action: () => runCommand('reload') },
     { label: '文档体检…', disabled: !doc, action: () => runCommand('health') },
-    { label: '导出与打印…', disabled: !doc, action: () => exportMenu($('#menu-btn'), { align: 'right' }) },
+    { label: '导出与打印…', disabled: !doc, action: () => exportMenu($('#menu-btn'), { align: 'right' }, v, scope) },
     { label: '打印…', kbd: 'Ctrl+P', disabled: !doc, action: () => runCommand('print') },
     { sep: true },
     { label: '查找…', kbd: 'Ctrl+F', disabled: !doc, action: () => runCommand('find') },
@@ -1180,10 +1174,13 @@ window.addEventListener('contextmenu', (e) => {
   if (sel) items.push({ label: '复制', kbd: 'Ctrl+C', action: () => navigator.clipboard.writeText(sel) });
   const inDoc = v && v.data && !v.gated && v.content.contains(e.target);
   if (inDoc) {
-    items.push({ label: hasDocSelection(v) ? '复制选中内容为富文本' : '复制全文为富文本', action: () => runCommand('copyRich') });
+    const scope = platformCopyScope(v);
+    items.push({ label: scope.range ? '复制选中内容为富文本' : '复制全文为富文本', action: () => runCommand('copyRich') });
     const point = { x: e.clientX, y: e.clientY };
-    items.push({ label: '复制到平台…', action: () => platformMenu(v, point) });
-    const figure = e.target.closest('.mermaid-block,table') || e.target.closest('svg:not(.katex svg)');
+    items.push({ label: '复制到平台…', action: () => platformMenu(v, scope, point) });
+    let svg = e.target.closest('svg:not(.katex svg)');
+    for (let outer = svg?.parentElement?.closest('svg'); outer; outer = svg.parentElement?.closest('svg')) svg = outer;
+    const figure = e.target.closest('.mermaid-block') || svg || e.target.closest('table');
     if (figure) {
       const table = figure.matches('table');
       const subject = table ? '表格' : '图表';
@@ -1241,7 +1238,10 @@ function topBlockOf(v, target) {
 // ---------- 界面按钮 ----------
 // 鼠标按下时浏览器会清除正文选区；导出按钮及其两级菜单须能沿用原选区。
 document.addEventListener('mousedown', e => {
-  if (e.button === 0 && e.target.closest('#export-btn,#menu-btn,body > #menu') && hasDocSelection(activeView())) e.preventDefault();
+  if (e.button !== 0 || !e.target.closest('#export-btn,#menu-btn,body > #menu')) return;
+  const v = activeView();
+  const editor = v?.tab.mode === 'split' ? v.editor : null;
+  if (readingSelection(v) || (editor?.hasFocus() && editor.view.state.selection.ranges.some(range => !range.empty))) e.preventDefault();
 });
 $('#tab-new').addEventListener('click', () => runCommand('newTab'));
 $('#side-btn').addEventListener('click', () => runCommand('sidebar'));

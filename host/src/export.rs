@@ -468,6 +468,45 @@ pub async fn call_cdp<R: Runtime>(_window: &WebviewWindow<R>, method: &str, _par
     Err(format!("当前平台暂不支持 WebView2 CDP（{method}）"))
 }
 
+/// 仅取主框架已经加载的图像，并复用 WebView 中的资源内容。
+pub async fn loaded_image<R: Runtime>(window: &WebviewWindow<R>, url: &str) -> Result<String, String> {
+    const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+    let mut url = reqwest::Url::parse(url).map_err(|_| "图片地址无效")?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("图片地址无效".into());
+    }
+    url.set_fragment(None);
+    let url = url.as_str();
+    call_cdp(window, "Page.enable", json!({})).await?;
+    let tree = call_cdp(window, "Page.getResourceTree", json!({})).await?;
+    let frame = &tree["frameTree"];
+    let frame_id = frame["frame"]["id"].as_str().ok_or("当前页面不可用")?;
+    let resource = frame["resources"].as_array()
+        .and_then(|entries| entries.iter().find(|entry| entry["url"] == url && entry["type"] == "Image"))
+        .ok_or("页面中找不到已加载的图片")?;
+    let mime = resource["mimeType"].as_str()
+        .filter(|mime| mime.strip_prefix("image/").is_some_and(|subtype| {
+            !subtype.is_empty() && subtype.bytes().all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+        }))
+        .ok_or("资源类型不是图片")?;
+    if resource["contentSize"].as_u64().is_some_and(|size| size > MAX_IMAGE_BYTES) {
+        return Err("图片内容过大".into());
+    }
+    let response = call_cdp(window, "Page.getResourceContent", json!({ "frameId": frame_id, "url": url })).await?;
+    let content = response["content"].as_str().filter(|s| !s.is_empty()).ok_or("图片内容为空")?;
+    let data = if response["base64Encoded"] == true {
+        if content.len() as u64 > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
+            return Err("图片内容过大".into());
+        }
+        content.to_string()
+    } else if mime == "image/svg+xml" && content.len() as u64 <= MAX_IMAGE_BYTES {
+        base64::engine::general_purpose::STANDARD.encode(content)
+    } else {
+        return Err("图片内容无法读取".into());
+    };
+    Ok(format!("data:{mime};base64,{data}"))
+}
+
 /// 导出 PDF（A4、页眉标题、页脚页码、带文档书签；旧版 WebView2 不支持书签参数时自动回退）
 pub async fn print_to_pdf<R: Runtime>(window: &WebviewWindow<R>, path: &str) -> Result<PdfResult, String> {
     let font = "font-family:'Microsoft YaHei UI','Microsoft YaHei',sans-serif;font-size:8px;color:#8a94a0;";

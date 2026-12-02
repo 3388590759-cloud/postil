@@ -262,6 +262,7 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::export_write_html,
             commands::export_clipboard_rich,
             commands::export_figure,
+            commands::export_loaded_image,
             commands::export_pdf,
             commands::export_capture_begin,
             commands::export_capture_end,

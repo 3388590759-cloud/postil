@@ -1078,6 +1078,11 @@ pub async fn export_figure<R: Runtime>(
     }).await.map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+pub async fn export_loaded_image<R: Runtime>(window: WebviewWindow<R>, url: String) -> Result<String, String> {
+    crate::export::loaded_image(&window, &url).await
+}
+
 /// 导出 PDF（带书签，WebView2 CDP Page.printToPDF，F8-01）
 #[tauri::command]
 pub async fn export_pdf<R: Runtime>(window: WebviewWindow<R>, path: String) -> Result<crate::export::PdfResult, String> {

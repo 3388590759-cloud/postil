@@ -8,11 +8,12 @@
 import { invoke, log } from './ipc.js';
 import { esc, basename, nextFrame, toast, textWalker } from './util.js';
 import { appearance } from './appearance.js';
-import { renderMermaidBlocks, mermaidIdle } from './mermaid.js';
+import { renderMermaidBlocks, mermaidIdle, renderMermaidVector } from './mermaid.js';
 import { clearPaint as clearCommentPaint } from './rail.js';
 import { exportWikiLinks } from './wiki.js';
 import { wordBlocks, wordOptions } from './docx.js';
-import { platformNames, preparePaste, finishPaste, tableFigure, tableTsv } from './export-platform.js';
+import { platformNames, preparePaste, preserveListStarts, finishPaste, tableFigure, tableTsv } from './export-platform.js';
+import { standaloneChart, withDiagramFallback } from './export-svg.js';
 export { platformNames };
 
 const { htmlToImage } = window.PostilV;
@@ -164,12 +165,15 @@ function loadImage(url, cors = false) {
   });
 }
 
-/** Mermaid SVG → 2 倍分辨率白底 PNG data URL（走 data:image/svg+xml，避免 foreignObject 污染画布） */
-function diagramSvg(svg) {
+/** 生成独立的图表副本，保留 Markdown 内联 SVG 的实际视口和继承样式。 */
+function diagramSvg(svg, generated = !!svg.closest('.mermaid-block')) {
   const vb = svg.viewBox && svg.viewBox.baseVal;
   const r = svg.getBoundingClientRect();
-  const w = Math.max(1, (vb && vb.width) || r.width || 1);
-  const h = Math.max(1, (vb && vb.height) || r.height || 1);
+  const css = generated ? null : getComputedStyle(svg);
+  const width = css?.width.endsWith('px') ? parseFloat(css.width) : r.width;
+  const height = css?.height.endsWith('px') ? parseFloat(css.height) : r.height;
+  const w = Math.max(1, (generated ? vb?.width : width) || vb?.width || svg.width?.baseVal.value || r.width || 1);
+  const h = Math.max(1, (generated ? vb?.height : height) || vb?.height || svg.height?.baseVal.value || r.height || 1);
   const clone = svg.cloneNode(true);
   clone.querySelectorAll('.chart-hits,.cmt-ins').forEach(n => n.remove());
   for (const el of [clone, ...clone.querySelectorAll('*')]) {
@@ -178,7 +182,14 @@ function diagramSvg(svg) {
     }
     el.classList.remove('cmt-el', 'cmt-on', 'cmt-done', 'cmt-block');
   }
-  if (svg.closest('.mermaid-block')) clone.removeAttribute('style');
+  if (generated) clone.removeAttribute('style');
+  else {
+    for (const prop of ['width', 'height', 'max-width', 'max-height', 'min-width', 'min-height']) clone.style.removeProperty(prop);
+    for (const prop of ['color', 'fill', 'stroke', 'font-family', 'font-size', 'font-style', 'font-weight']) {
+      const value = css.getPropertyValue(prop);
+      if (value && !/\burl\(/i.test(value)) clone.style.setProperty(prop, value);
+    }
+  }
   clone.setAttribute('width', String(w));
   clone.setAttribute('height', String(h));
   clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
@@ -393,14 +404,22 @@ const STYLE_PROPS = [
   'margin-top', 'margin-bottom',
 ];
 const BORDER_SIDES = ['top', 'right', 'bottom', 'left'];
+const TABLE_SIZE_PROPS = [...STYLE_PROPS, 'box-sizing', 'width', 'min-width', 'max-width', 'height'];
+const TABLE_STYLE_PROPS = [...TABLE_SIZE_PROPS, 'table-layout', 'border-collapse', 'border-spacing'];
 const BLOCK_TAGS = new Set(['P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'LI', 'BLOCKQUOTE', 'PRE', 'TABLE', 'HR', 'DIV']);
 /** 选区落在这些行内格式或代码祖先内部时，cloneContents 不含它们，需要浅拷贝补包回外层 */
 const RICH_ANCESTORS = new Set(['STRONG', 'B', 'EM', 'I', 'A', 'CODE', 'DEL', 'S', 'U', 'MARK', 'SUP', 'SUB', 'KBD', 'PRE']);
+const PLATFORM_ANCESTORS = 'h1,h2,h3,h4,h5,h6,table,thead,tbody,tfoot,tr,td,th,blockquote,ul,ol,li';
 
-function inlineStyle(el, live) {
+function inlineStyle(el, live, preserveTable = false) {
   const cs = getComputedStyle(live);
   const parts = [];
-  for (const p of STYLE_PROPS) {
+  let properties = STYLE_PROPS;
+  if (preserveTable) {
+    if (el.matches('table')) properties = TABLE_STYLE_PROPS;
+    else if (el.matches('th,td,col,colgroup')) properties = TABLE_SIZE_PROPS;
+  }
+  for (const p of properties) {
     const v = cs.getPropertyValue(p);
     if (!v) continue;
     if (p === 'background-color' && (v === 'rgba(0, 0, 0, 0)' || v === 'transparent')) continue;
@@ -508,7 +527,7 @@ export async function exportDocx(v, options=null, hooks={}) {
   }
 }
 
-async function richFragment(v, range, profile, element = null) {
+async function richFragment(v, range, profile, { element = null, withFigureImages = false } = {}) {
   const content = v.content;
   if (range && (range.collapsed || !content.contains(range.commonAncestorContainer))) {
     throw new Error('选区已变化，请重新选择后复制');
@@ -532,7 +551,7 @@ async function richFragment(v, range, profile, element = null) {
       const wraps = [];
       for (let p = anc; p && p !== content && content.contains(p); p = p.parentElement) {
         if (RICH_ANCESTORS.has(p.tagName) || (p.tagName === 'SPAN' && p.closest('pre')) ||
-            (profile && p.matches('table,thead,tbody,tfoot,tr,td,th,blockquote,ul,ol,li'))) wraps.push(p);
+            (profile && p.matches(PLATFORM_ANCESTORS))) wraps.push(p);
       }
       if (wraps.length) {
         const frag = document.createDocumentFragment();
@@ -552,7 +571,10 @@ async function richFragment(v, range, profile, element = null) {
       const id = n && n.getAttribute && n.getAttribute('data-rid');
       return id != null ? live[Number(id)] : null;
     };
-    if (profile) preparePaste(box, L);
+    if (profile) {
+      preparePaste(box, L);
+      if (range && !element) preserveListStarts(box, L);
+    }
 
     // Mermaid 图表 → 2 倍白底 PNG
     for (const node of Array.from(box.querySelectorAll('.mermaid-block'))) {
@@ -624,12 +646,21 @@ async function richFragment(v, range, profile, element = null) {
     // 本地图片 → data URI（SVG 转 PNG 以兼容 Word / WPS）
     const imgCache = new Map();
     for (const img of Array.from(box.querySelectorAll('img'))) {
-      const src = img.getAttribute('src') || '';
-      const inlineSvg = profile && /^data:image\/svg\+xml/i.test(src);
-      if (!inlineSvg && !isLocalAssetUrl(src)) continue;
       const l = L(img);
+      const src = (withFigureImages && l?.currentSrc) || img.getAttribute('src') || '';
+      const inlineSvg = profile && /^data:image\/svg\+xml/i.test(src);
+      const local = isLocalAssetUrl(src);
+      const remote = withFigureImages && !local && /^https?:/i.test(src);
+      if (!inlineSvg && !local && !remote) continue;
       try {
-        let dataUrl = inlineSvg ? src : await urlToDataUrl(src, imgCache);
+        let dataUrl = src;
+        if (remote) {
+          if (!l?.complete || !l.naturalWidth) throw new Error('图片未加载');
+          if (!imgCache.has(src)) imgCache.set(src, await invoke('export_loaded_image', { url: src }));
+          dataUrl = imgCache.get(src);
+        } else if (local) {
+          dataUrl = await urlToDataUrl(src, imgCache);
+        }
         const r = l ? l.getBoundingClientRect() : null;
         const natW = (l && l.naturalWidth) || (r && r.width) || 0;
         const natH = (l && l.naturalHeight) || (r && r.height) || 0;
@@ -683,9 +714,10 @@ async function richFragment(v, range, profile, element = null) {
     for (const el of Array.from(box.querySelectorAll('[data-rid]'))) {
       if (el.closest('pre') && el.tagName !== 'PRE') continue;
       const l = L(el);
-      if (l && el.tagName !== 'PRE') inlineStyle(el, l);
+      if (l && el.tagName !== 'PRE') inlineStyle(el, l, profile === 'figure');
     }
     for (const t of box.querySelectorAll('table')) {
+      if (profile === 'figure') continue;
       t.style.borderCollapse = 'collapse';
       t.setAttribute('border', '1');
       t.setAttribute('cellpadding', '6');
@@ -735,39 +767,81 @@ async function richFragment(v, range, profile, element = null) {
   }
 }
 
-export async function copyRich(v, hooks = {}, profile = null) {
-  if (!checkExportable(v)) return null;
+export function readingSelection(v) {
+  if (!v?.data || v.tab.mode === 'source') return null;
   const sel = window.getSelection();
-  let range = null;
-  if (v.tab.mode !== 'source' && sel && !sel.isCollapsed && sel.rangeCount) {
-    const r = sel.getRangeAt(0);
-    if (v.content.contains(r.commonAncestorContainer)) range = r.cloneRange();
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
+  const range = sel.getRangeAt(0);
+  return v.content.contains(range.commonAncestorContainer) ? range : null;
+}
+
+export function platformCopyScope(v) {
+  if (!v?.data) return null;
+  const scope = { path: v.tab.path, mode: v.tab.mode };
+  const range = readingSelection(v);
+  if (range) {
+    const boundaries = [range.startContainer, range.startOffset, range.endContainer, range.endOffset];
+    return { ...scope, range: range.cloneRange(), boundaries, revision: v.renderSeq };
   }
+  const editor = v.tab.mode === 'split' && v.editor?.hasFocus() ? v.editor : null;
+  const source = editor?.view.state.selection.ranges.some(range => !range.empty) ? editor.selectedText() : '';
+  return source ? { ...scope, source, editor, version: editor.version } : scope;
+}
+
+function checkCopyScope(v, scope) {
+  if (!scope) return;
+  const changed = () => new Error('选区或文档已变化，请重新选择后复制');
+  if (v.disposed || scope.path !== v.tab.path || scope.mode !== v.tab.mode) throw changed();
+  if (scope.source && (scope.editor !== v.editor || scope.version !== v.editor.version)) throw changed();
+  const range = scope.range;
+  if (range) {
+    const [start, startOffset, end, endOffset] = scope.boundaries;
+    if (scope.revision !== v.renderSeq || range.collapsed || !v.content.contains(range.commonAncestorContainer) ||
+        range.startContainer !== start || range.startOffset !== startOffset ||
+        range.endContainer !== end || range.endOffset !== endOffset) throw changed();
+  }
+}
+
+export async function copyRich(v, hooks = {}, profile = null, scope = null) {
+  if (!checkExportable(v)) return null;
+  const range = scope ? scope.range : readingSelection(v)?.cloneRange();
+  const selection = !!(range || scope?.source);
   busy = true;
   let restore = null;
   try {
-    restore = await prepareForExport(v, hooks, range);
-    if (v.disposed) return null;
-    const { html, text } = await richFragment(v, range, profile);
+    checkCopyScope(v, scope);
+    let html, text;
+    if (scope?.source) {
+      const box = document.createElement('div');
+      box.style.whiteSpace = 'pre-wrap';
+      box.textContent = scope.source;
+      html = box.outerHTML;
+      text = scope.source;
+    } else {
+      restore = await prepareForExport(v, hooks, range);
+      checkCopyScope(v, scope);
+      if (v.disposed) return null;
+      ({ html, text } = await richFragment(v, range, profile));
+      checkCopyScope(v, scope);
+    }
     if (v.disposed) return null;
     if (clipHook) {
-      await clipHook({ kind: 'rich', profile, selection: !!range, html, text });
+      await clipHook({ kind: 'rich', profile, selection, html, text });
     } else {
       await invoke('export_clipboard_rich', { html, text });
     }
 
-    lastExport = { kind: 'rich', selection: !!range, htmlLen: html.length, textLen: text.length, at: Date.now() };
-    toast(profile ? `已复制${range ? '选中内容' : '全文'}，可粘贴到${platformNames[profile]}` :
-      range ? '已复制选中内容为富文本' : '已复制全文为富文本，可直接粘贴到 Word / WPS');
-    return { html, text, selection: !!range };
+    lastExport = { kind: 'rich', selection, htmlLen: html.length, textLen: text.length, at: Date.now() };
+    toast(profile ? `已复制${selection ? '选中内容' : '全文'}，可粘贴到${platformNames[profile]}` :
+      selection ? '已复制选中内容为富文本' : '已复制全文为富文本，可直接粘贴到 Word / WPS');
+    return { html, text, selection };
   } catch (e) {
     const msg = (e && e.message) || String(e);
     log('error', `复制富文本失败：${msg}`);
     toast(`复制为富文本失败：${msg}`, { error: true, ms: 4000 });
     return null;
   } finally {
-    if (restore) await restore();
-    busy = false;
+    try { await restore?.(); } finally { busy = false; }
   }
 }
 
@@ -794,14 +868,18 @@ export async function exportFigure(v, node, format, save, revision, hooks = {}) 
     current();
     let figure, data;
     if (table) {
-      const { wrapper } = await richFragment(v, range, 'figure', node);
+      const { wrapper } = await richFragment(v, range, 'figure', { element: node, withFigureImages: format !== 'tsv' });
       const copy = wrapper.querySelector('table');
       if (!copy) throw new Error('表格没有可导出的内容');
       for (const img of copy.querySelectorAll('img')) {
-        if (format === 'tsv' || !img.src.startsWith('data:image/')) img.replaceWith(img.alt || '[图片]');
+        if (format === 'tsv') img.replaceWith(img.alt || '[图片]');
+        else if (!img.src.startsWith('data:image/')) img.replaceWith(missingImageEl(img, true));
       }
+      const width = node.getBoundingClientRect().width;
+      copy.style.boxSizing = 'border-box';
+      copy.style.width = width + 'px';
       stage = wrapper;
-      stage.style.cssText += `;position:fixed;left:-100000px;top:0;pointer-events:none;width:${node.offsetWidth}px`;
+      stage.style.cssText += `;position:fixed;left:-100000px;top:0;pointer-events:none;width:${width}px`;
       document.body.append(stage);
       if (format === 'tsv') data = tableTsv(copy);
       else {
@@ -811,7 +889,17 @@ export async function exportFigure(v, node, format, save, revision, hooks = {}) 
     } else {
       const svg = node.matches('svg') ? node : node.querySelector(':scope > .mermaid-svg > svg');
       if (!svg) throw new Error('图表尚未成功绘制，请先检查图表源码或渲染设置');
-      figure = diagramSvg(svg);
+      if (format === 'svg' && node.dataset.chart && node.matches('.mermaid-block')) {
+        figure = standaloneChart(svg, node.dataset.chart);
+      } else {
+        figure = diagramSvg(svg);
+        if (format === 'svg' && node.matches('.mermaid-block') && svg.querySelector('foreignObject')) {
+          const ds = document.documentElement.dataset;
+          const vector = await renderMermaidVector(node, ds.theme || 'postil', ds.scheme || 'light').catch(() => null);
+          if (vector?.localName === 'svg' && !vector.querySelector('foreignObject')) figure = diagramSvg(vector, true);
+          else figure = await withDiagramFallback(figure, figurePng);
+        }
+      }
     }
     if (format === 'svg') data = figure.xml;
     if (format === 'png') data = (await figurePng(figure)).split(',')[1];
@@ -825,8 +913,7 @@ export async function exportFigure(v, node, format, save, revision, hooks = {}) 
     toast(`导出${label}失败：${e.message || e}`, { error: true, ms: 4500 });
   } finally {
     stage?.remove();
-    if (restore) await restore();
-    busy = false;
+    try { await restore?.(); } finally { busy = false; }
   }
 }
 
