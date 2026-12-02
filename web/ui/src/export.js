@@ -14,6 +14,8 @@ import { exportWikiLinks } from './wiki.js';
 import { wordBlocks, wordOptions } from './docx.js';
 import { platformNames, preparePaste, preserveListStarts, finishPaste, tableFigure, tableTsv } from './export-platform.js';
 import { standaloneChart, withDiagramFallback } from './export-svg.js';
+import { choose } from './dialog.js';
+import { coverMetadata, pdfFrontPages, imageSegments, imageMarks, layoutOptions, layoutSettings } from './export-layout.js';
 export { platformNames };
 
 const { htmlToImage } = window.PostilV;
@@ -1072,12 +1074,15 @@ export async function exportHtml(v, { path = null } = {}, hooks = {}) {
 // =========================================================================
 // 3. 复制为长图 / 导出长图 PNG（WebView2 CDP 分片高清截取 + Rust 拼接）
 // =========================================================================
-export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', path = null } = {}, hooks = {}) {
+export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', path = null, configure = false } = {}, hooks = {}) {
   if (!checkExportable(v)) return null;
   busy = true;
   let restore = null;
   let metricsSet = false;
+  let marks = null;
   try {
+    const prefs = configure ? await layoutOptions('image') : layoutSettings();
+    if (!prefs || v.disposed) return null;
     let target = path;
     if (dest === 'file' && !target) {
       target = await invoke('export_save_dialog', {
@@ -1146,8 +1151,32 @@ export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', pa
       height: Math.max(1, Math.ceil(y1 - y0)),
     };
 
+    const rects = imageSegments(rect, content.children, sy, prefs.imageSegmentHeight);
+    if (rects.length > 1 && dest === 'clipboard') {
+      await invoke('export_capture_end');
+      metricsSet = false;
+      await restore();
+      restore = null;
+      const id = await choose({
+        title: '长图需要分段', kind: 'image-segments',
+        message: `这份内容将分成 ${rects.length} 张 PNG。保存后可逐张分享。`,
+        buttons: [{ id: 'cancel', label: '取消' }, { id: 'save', label: '保存分段…', primary: true }],
+      });
+      if (id !== 'save' || v.disposed) return null;
+      busy = false;
+      return await exportLongImage(v, { scope, dest: 'file' }, hooks);
+    }
+    marks = imageMarks(rects, prefs);
+    if (marks) {
+      document.body.append(marks);
+      await nextFrame();
+    }
+    if (v.disposed) return null;
     const rustDest = dest === 'clipboard' && clipHook ? 'memory' : dest;
-    const res = await invoke('export_capture_finish', { rect, dest: rustDest, path: target });
+    const res = rects.length > 1
+      ? await invoke('export_capture_segments', { rects, path: target })
+      : await invoke('export_capture_finish', { rect, dest: rustDest, path: target, source: v.tab.path || '' });
+    marks?.remove();
 
     // 先恢复视口和页面，再出提示
     await invoke('export_capture_end').catch(() => {});
@@ -1155,6 +1184,11 @@ export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', pa
     await restore();
     restore = null;
 
+    if (res.parts) {
+      lastExport = { kind: 'png', scope, section: sec?.title ?? null, path: res.folder, parts: res.parts, at: Date.now() };
+      revealToast(`已导出 ${res.parts.length} 张长图：${basename(res.folder)}`, res.files[0]);
+      return { ...res, path: res.folder, scope, section: sec?.title ?? null };
+    }
     if (dest === 'clipboard' && clipHook) {
       await clipHook({ kind: 'image', scope, section: sec ? sec.title : null, ...res });
     }
@@ -1184,6 +1218,7 @@ export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', pa
     toast(`生成长图失败：${msg}`, { error: true, ms: 4500 });
     return null;
   } finally {
+    marks?.remove();
     if (metricsSet) await invoke('export_capture_end').catch(() => {});
     if (restore) await restore();
     busy = false;
@@ -1193,11 +1228,14 @@ export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', pa
 // =========================================================================
 // 4. 导出 PDF（带书签，WebView2 CDP Page.printToPDF）
 // =========================================================================
-export async function exportPdf(v, { path = null } = {}, hooks = {}) {
+export async function exportPdf(v, { path = null, configure = false } = {}, hooks = {}) {
   if (!checkExportable(v)) return null;
   busy = true;
   let restore = null;
+  let frontPages = [];
   try {
+    const prefs = configure ? await layoutOptions('pdf') : layoutSettings();
+    if (!prefs || v.disposed) return null;
     let target = path;
     if (!target) {
       target = await invoke('export_save_dialog', { kind: 'pdf', path: v.tab.path, suffix: '' });
@@ -1206,10 +1244,18 @@ export async function exportPdf(v, { path = null } = {}, hooks = {}) {
     toast('正在生成 PDF…', { ms: 10000 });
     restore = await prepareForExport(v, hooks);
     if (v.disposed) { toast('原文档已关闭，已取消导出 PDF'); return null; }
-    document.title = docTitle(v);
+    const meta = coverMetadata(v.content);
+    const title = meta.title || docTitle(v);
+    document.title = title;
+    frontPages = pdfFrontPages(v.content, prefs, title, meta, headingText);
+    v.content.before(...frontPages);
     await nextFrame();
     if (v.disposed) { toast('原文档已关闭，已取消导出 PDF'); return null; }
-    const res = await invoke('export_pdf', { path: target });
+    const res = await invoke('export_pdf', { path: target, source: v.tab.path || '', layout: {
+      title, header: prefs.pdfHeader, footer: prefs.pdfFooter,
+      logo: prefs.pdfLogo, logoPosition: prefs.pdfLogoPosition, attribution: prefs.attribution,
+    } });
+    frontPages.forEach((page) => page.remove());
     await restore();
     restore = null;
     lastExport = { kind: 'pdf', path: target, bytes: res.bytes, outline: res.outline, at: Date.now() };
@@ -1221,6 +1267,7 @@ export async function exportPdf(v, { path = null } = {}, hooks = {}) {
     toast(`导出 PDF 失败：${msg}`, { error: true, ms: 4500 });
     return null;
   } finally {
+    frontPages.forEach((page) => page.remove());
     if (restore) await restore();
     busy = false;
   }

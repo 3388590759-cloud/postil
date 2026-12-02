@@ -267,6 +267,7 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::export_capture_begin,
             commands::export_capture_end,
             commands::export_capture_finish,
+            commands::export_capture_segments,
             commands::log_js,
             commands::mcp_reply,
             validate::document_health,

@@ -28,6 +28,14 @@ F8-06 在阅读和分屏的右键菜单中绑定具体对象，保存对话框�
 
 Windows [平台与单图专项](../../tests/e2e/test_f8_platforms.py)覆盖四种剪贴板 HTML、七组菜单与文件验收、独立 SVG 解码、五种图表引擎（含本机 PlantUML）和原文保真。桌面用内存剪贴板隔离测试，原生文件保存和取消使用系统对话框。四个平台登录后的实际粘贴效果需在对应编辑器内复核。
 
+### V0.7.20 增量交付
+
+F8-07～F8-10 沿用 Windows WebView2 的 PDF、长图渲染入口。PDF 在正文前加入用户选定的独立封面及可点击目录。封面从当前阅读快照（含未保存草稿）读取 YAML 标题、作者和日期。打印页码使用 PDF 实际页序，目录锚点和原有书签指向正文。页眉页脚通过 WebView2 模板排版，将自定义文字转义后替换标题及页码占位符。Logo 在本机读入并缩成 PNG。水印在印刷页或分段 PNG 中重复显示，PDF 和长图共用水印与署名设置。
+
+长图在 960px 视口展开后，以两倍输出尺寸估算限高，默认 8000px。优先在标题前切分，标题间距超过限高时使用正文块边界，超高单块在限高处连续切分。Windows 剪贴板继续提供单张图，超限时可转为保存整组。分段按序截取并写入同级暂存目录，齐全后移入编号目录。重复导出保留先前结果。
+
+[版式与分段专项](../../tests/e2e/test_f8_layout.py)核对实际 PDF 页图、目录跳转、模板、Logo、水印、草稿保护以及 PNG 分段像素连续性。
+
 ## 2. 模块
 
 | 文件 | 职责 |
@@ -37,6 +45,7 @@ Windows [平台与单图专项](../../tests/e2e/test_f8_platforms.py)覆盖四�
 | `host/tauri.conf.json` | CSP `connect-src` 增加 `'self' asset: http://asset.localhost`，使导出时前端可读取打包样式、KaTeX 字体与已授权文档目录下的本地图片（不放行远程域名） |
 | `web/vendor-src/entry.mjs` | 引入 `html-to-image`（1.11.13，MIT，零运行时子依赖）用于富文本导出时将 KaTeX 公式转为高清 PNG；许可证由 `tools/fetch-vendor.mjs` 自动随包收集 |
 | `web/ui/src/export.js` | 五种导出的前端流程、统一 `prepareForExport` / 恢复状态机、当前章节识别、KaTeX 字体内联缓存、并发防重（含保存对话框期间）与测试钩子（`useExportClipboard`、`usePrint`、`exportState`） |
+| `web/ui/src/export-layout.js` | PDF 与长图导出设置、封面与目录、水印、长图分段规划 |
 | `web/ui/themes/print.css` | `@media print` 样式：展开应用外壳的视口裁切、隐藏界面元素与批注标记、保护表头批注底色、分页防截断与代码块自动换行；同时内联进单文件 HTML |
 | `web/ui/themes/app.css`、`base.css` | 顶栏 `#export-btn` 样式；`html.export-prepare` 与 `html.export-capture` 导出/截屏布局规则；`.menu` 最大高度与滚动保护 |
 | `web/ui/src/render.js` | 为行内与块级公式容器附加 `data-tex` 属性（保留 TeX 原文，避免被 DOMPurify 的 MathML 策略清理 `<annotation>` 后丢失公式源码） |
@@ -104,4 +113,4 @@ Windows [平台与单图专项](../../tests/e2e/test_f8_platforms.py)覆盖四�
   10. V0.4.6 HTML / PDF / 富文本 / 章节边界回归（缺失/移走/越权本地图片替换为缺图占位不泄露本机路径、`## TOC`/`## Main`/`## Content`/`## Lightbox`/`## Menu`/`## Toast` 在离线 HTML 与 PDF 中均不冲突不隐藏、富文本选区纯文本无重复公式/复制按钮/行号、源码模式零基行号当前章节边界、仅选中加粗/斜体/链接/嵌套行内标签保留祖先格式）
   11. 全程 0 前端错误
 - **需要手动验证**：富文本粘贴到真实桌面版 Word / WPS / 邮件、长图粘贴到真实微信桌面端、系统打印对话框与实体打印、原生保存文件对话框及“打开所在文件夹”按钮。
-- **已知限制**：仅实现 Windows WebView2 平台的原生剪贴板与 CDP PDF/长图；远程网络图片在单文件 HTML 和富文本中保持原 URL 不做离线抓取（遵守 CSP 不主动联网原则）；超长文档超过 1.6 亿像素时提示改用 PDF 或按章节截取。
+- **已知限制**：原生剪贴板与 CDP PDF/长图当前适用于 Windows WebView2。远程网络图片在单文件 HTML 和富文本中保持原 URL。单张长图的像素硬上限为 1.6 亿，分段导出逐张应用此上限。

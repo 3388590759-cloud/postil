@@ -44,6 +44,24 @@ pub struct PdfResult {
     pub outline: bool,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfLayout {
+    pub title: String,
+    pub header: String,
+    pub footer: String,
+    pub logo: String,
+    pub logo_position: String,
+    pub attribution: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CaptureBatch {
+    pub folder: PathBuf,
+    pub files: Vec<PathBuf>,
+    pub parts: Vec<CaptureResult>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CapturePlan {
     pub scale: f64,
@@ -116,6 +134,13 @@ pub fn default_export_target(doc_path: &str, suffix: &str, ext: &str) -> (Option
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Markdown".into());
     (dir, format!("{stem}{suffix}.{ext}"))
+}
+
+pub fn check_export_target(source: &str, target: &Path) -> Result<(), String> {
+    if same_file::is_same_file(source, target).unwrap_or(false) {
+        return Err("导出目标不能覆盖原文".into());
+    }
+    Ok(())
 }
 
 /// 解码任意合法 PNG 为 8 位 RGBA 像素（自动展开调色板/灰度/16 位）
@@ -389,7 +414,7 @@ pub fn output_figure<R: Runtime>(
         if format == "tsv" || !out.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(format)) {
             return Err(format!("文件名应以 .{format} 结尾"));
         }
-        if same_file::is_same_file(source, out).unwrap_or(false) { return Err("导出目标不能覆盖原文".into()); }
+        check_export_target(source, out)?;
         return crate::util::write_atomic(out, &bytes).map_err(|e| format!("图表写入失败：{e}"));
     }
     if format == "png" {
@@ -507,9 +532,58 @@ pub async fn loaded_image<R: Runtime>(window: &WebviewWindow<R>, url: &str) -> R
     Ok(format!("data:{mime};base64,{data}"))
 }
 
-/// 导出 PDF（A4、页眉标题、页脚页码、带文档书签；旧版 WebView2 不支持书签参数时自动回退）
-pub async fn print_to_pdf<R: Runtime>(window: &WebviewWindow<R>, path: &str) -> Result<PdfResult, String> {
-    let font = "font-family:'Microsoft YaHei UI','Microsoft YaHei',sans-serif;font-size:8px;color:#8a94a0;";
+pub fn valid_pdf_logo(src: &str) -> bool {
+    src.strip_prefix("data:image/png;base64,").is_some_and(|payload| {
+        !payload.is_empty() && payload.len() <= 100_000 && payload.len() % 4 == 0
+            && payload.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    })
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn pdf_margin_template(text: &str, layout: &PdfLayout, header: bool) -> String {
+    let mut formatted = String::new();
+    let mut rest = text;
+    // 按原模板扫描一次，标题中的大括号也按普通文字输出。
+    while let Some(open) = rest.find('{') {
+        formatted.push_str(&escape_html(&rest[..open]));
+        rest = &rest[open..];
+        let token = if rest.starts_with("{title}") {
+            formatted.push_str(&escape_html(&layout.title));
+            "{title}"
+        } else if rest.starts_with("{page}") {
+            formatted.push_str("<span class=\"pageNumber\"></span>");
+            "{page}"
+        } else if rest.starts_with("{pages}") {
+            formatted.push_str("<span class=\"totalPages\"></span>");
+            "{pages}"
+        } else {
+            formatted.push('{');
+            "{"
+        };
+        rest = &rest[token.len()..];
+    }
+    formatted.push_str(&escape_html(rest));
+    let logo = if valid_pdf_logo(&layout.logo) && layout.logo_position == if header { "header" } else { "footer" } {
+        format!("<img style=\"width:108px;height:22px;object-fit:contain;object-position:right\" src=\"{}\">", layout.logo)
+    } else {
+        String::new()
+    };
+    let attribution = if !header && layout.attribution { "Made with Postil" } else { "" };
+    let align = if header { "left" } else { "center" };
+    let left_width = if header { 0 } else { 108 };
+    format!(r#"<div style="width:100%;box-sizing:border-box;padding:0 14mm;display:flex;align-items:center;gap:10px;font:9px 'Microsoft YaHei UI','Microsoft YaHei',sans-serif;color:#526075">
+<div style="width:{left_width}px;flex-shrink:0;color:#64748b">{attribution}</div>
+<div style="min-width:0;flex:1;text-align:{align};white-space:pre;overflow:hidden;text-overflow:ellipsis">{formatted}</div>
+<div style="width:108px;flex-shrink:0;text-align:right">{logo}</div></div>"#)
+}
+
+/// 导出 PDF（A4、自定义页眉页脚、带文档书签；旧版 WebView2 不支持书签参数时自动回退）
+pub async fn print_to_pdf<R: Runtime>(window: &WebviewWindow<R>, path: &str, layout: &PdfLayout) -> Result<PdfResult, String> {
+    let header = pdf_margin_template(&layout.header, layout, true);
+    let footer = pdf_margin_template(&layout.footer, layout, false);
     let make_params = |outline: bool| {
         let mut p = json!({
             "printBackground": true,
@@ -520,8 +594,8 @@ pub async fn print_to_pdf<R: Runtime>(window: &WebviewWindow<R>, path: &str) -> 
             "marginLeft": 0.55,
             "marginRight": 0.55,
             "displayHeaderFooter": true,
-            "headerTemplate": format!("<div style=\"width:100%;padding:0 14mm;{font}\"><span class=\"title\"></span></div>"),
-            "footerTemplate": format!("<div style=\"width:100%;text-align:center;{font}\">第 <span class=\"pageNumber\"></span> / <span class=\"totalPages\"></span> 页</div>"),
+            "headerTemplate": header,
+            "footerTemplate": footer,
             "preferCSSPageSize": false,
             "transferMode": "ReturnAsBase64",
         });
@@ -576,13 +650,10 @@ pub async fn capture_end<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), St
         .map(|_| ())
 }
 
-/// 分片截取长图、拼接编码，并写出到文件 / 剪贴板 / 内存（测试）
-pub async fn capture_finish<R: Runtime>(
+async fn capture_png<R: Runtime>(
     window: &WebviewWindow<R>,
     rect: CaptureRect,
-    dest: &str,
-    path: Option<String>,
-) -> Result<CaptureResult, String> {
+) -> Result<(CaptureResult, Vec<u8>, Vec<u8>), String> {
     let plan = plan_capture(rect.width, rect.height)?;
     let mut tile_pngs = Vec::with_capacity(plan.tiles.len());
     for &(off, th) in &plan.tiles {
@@ -611,8 +682,6 @@ pub async fn capture_finish<R: Runtime>(
     }
     let tile_count = tile_pngs.len();
     let scale = plan.scale;
-    let dest_owned = dest.to_string();
-
     let (w, h, rgba, png_bytes) = tauri::async_runtime::spawn_blocking(move || -> Result<(u32, u32, Vec<u8>, Vec<u8>), String> {
         let (w, h, rgba) = stitch_tiles(&tile_pngs)?;
         let png = encode_png(w, h, &rgba)?;
@@ -621,9 +690,26 @@ pub async fn capture_finish<R: Runtime>(
     .await
     .map_err(|e| e.to_string())??;
 
-    let bytes = png_bytes.len();
-    let mut png_base64 = None;
-    match dest_owned.as_str() {
+    let info = CaptureResult {
+        width: w,
+        height: h,
+        bytes: png_bytes.len(),
+        tiles: tile_count,
+        scale,
+        png_base64: None,
+    };
+    Ok((info, rgba, png_bytes))
+}
+
+/// 分片截取长图、拼接编码，并写出到文件 / 剪贴板 / 内存（测试）
+pub async fn capture_finish<R: Runtime>(
+    window: &WebviewWindow<R>,
+    rect: CaptureRect,
+    dest: &str,
+    path: Option<String>,
+) -> Result<CaptureResult, String> {
+    let (mut info, rgba, png_bytes) = capture_png(window, rect).await?;
+    match dest {
         "file" => {
             let target = path.ok_or("缺少保存路径")?;
             let dst = PathBuf::from(&target);
@@ -635,22 +721,58 @@ pub async fn capture_finish<R: Runtime>(
             .map_err(|e| e.to_string())??;
         }
         "clipboard" => {
-            clipboard_write_image(window, w, h, &rgba, &png_bytes)?;
+            clipboard_write_image(window, info.width, info.height, &rgba, &png_bytes)?;
         }
         "memory" => {
-            png_base64 = Some(base64::engine::general_purpose::STANDARD.encode(&png_bytes));
+            info.png_base64 = Some(base64::engine::general_purpose::STANDARD.encode(&png_bytes));
         }
         other => return Err(format!("未知的长图输出目标：{other}")),
     }
 
-    Ok(CaptureResult {
-        width: w,
-        height: h,
-        bytes,
-        tiles: tile_count,
-        scale,
-        png_base64,
-    })
+    Ok(info)
+}
+
+/// 在同一目录暂存各 PNG，整批成功后发布，重试时保留之前的导出。
+pub async fn capture_segments<R: Runtime>(
+    window: &WebviewWindow<R>,
+    rects: Vec<CaptureRect>,
+    path: PathBuf,
+) -> Result<CaptureBatch, String> {
+    if rects.len() < 2 {
+        return Err("缺少长图分段".into());
+    }
+    let stem = path.file_stem().ok_or("缺少长图文件名")?.to_string_lossy();
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let stage = tempfile::Builder::new().prefix(".postil-image-").tempdir_in(parent)
+        .map_err(|e| format!("创建长图暂存目录失败：{e}"))?;
+    let digits = rects.len().to_string().len().max(3);
+    let mut parts = Vec::with_capacity(rects.len());
+    let mut names = Vec::with_capacity(rects.len());
+    for (i, rect) in rects.into_iter().enumerate() {
+        let (info, _, png) = capture_png(window, rect).await?;
+        let name = format!("{stem}-{:0digits$}.png", i + 1);
+        let file = stage.path().join(&name);
+        tauri::async_runtime::spawn_blocking(move || std::fs::write(file, png))
+            .await.map_err(|e| e.to_string())?
+            .map_err(|e| format!("写入长图第 {} 段失败：{e}", i + 1))?;
+        parts.push(info);
+        names.push(name);
+    }
+    for n in 1..=9999 {
+        let folder = if n == 1 { parent.join(format!("{stem}-分段")) }
+            else { parent.join(format!("{stem}-分段 ({n})")) };
+        if folder.symlink_metadata().is_ok() { continue; }
+        match std::fs::rename(stage.path(), &folder) {
+            Ok(()) => {
+                let _ = stage.keep();
+                let files = names.iter().map(|name| folder.join(name)).collect();
+                return Ok(CaptureBatch { folder, files, parts });
+            }
+            Err(_) if folder.symlink_metadata().is_ok() => continue,
+            Err(e) => return Err(format!("保存长图分段失败：{e}")),
+        }
+    }
+    Err("无法为长图分段找到可用的文件夹名称".into())
 }
 
 #[cfg(test)]

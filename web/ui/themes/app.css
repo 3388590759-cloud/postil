@@ -1163,3 +1163,32 @@ html.export-capture .content table:has(tr > :nth-child(14)) td { padding: .25em 
 .word-options div:not([hidden]) { display: flex; align-items: center; gap: 8px; }
 .word-options span { overflow-wrap: anywhere; }
 .word-options .dlg-btn { flex-shrink: 0; }
+
+.export-options { display: grid; gap: 10px; }
+.export-field { display: grid; gap: 4px; }
+.export-field .dlg-input { margin: 0; }
+.export-check { display: flex; align-items: center; gap: 6px; }
+.export-logo { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.export-logo select { color: var(--fg); background: var(--ui-bg); }
+.export-logo img { width: 108px; height: 22px; object-fit: contain; }
+#views > .doc > .pane-read > :is(.pdf-cover, .pdf-toc, .pdf-watermark) { display: none; }
+body > .export-image-marks { position: absolute; inset: 0; z-index: 10; pointer-events: none; }
+body > .export-image-marks > .export-image-mark-part { position: absolute; display: grid; place-items: center; overflow: hidden; }
+body > .export-image-marks .export-image-watermark {
+  max-width: 70%;
+  color: #46617c;
+  opacity: .18;
+  font-size: 52px;
+  font-weight: 650;
+  text-align: center;
+  overflow-wrap: anywhere;
+  transform: rotate(-28deg);
+}
+body > .export-image-marks .export-image-attribution {
+  position: absolute;
+  right: 6px;
+  bottom: 8px;
+  writing-mode: vertical-rl;
+  color: #64748b;
+  font: 10px/1.2 system-ui, sans-serif;
+}

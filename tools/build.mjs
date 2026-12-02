@@ -70,6 +70,7 @@ if (args.has('--check')) {
 const vendor = path.join(root, 'web', 'ui', 'vendor');
 const chartWorker = path.join(vendor, 'charts', 'worker.js');
 if (!['postil-vendor.js', 'mermaid.min.js', 'cm/editor.js', 'charts/worker.js', 'charts/ready', 'LICENSES/markdown-it-mark-4.0.0.txt'].every((f) => fs.existsSync(path.join(vendor, f))) ||
+    fs.statSync(path.join(vendor, 'postil-vendor.js')).mtimeMs < fs.statSync(path.join(root, 'web/vendor-src/entry.mjs')).mtimeMs ||
     fs.statSync(chartWorker).mtimeMs < fs.statSync(path.join(root, 'web/vendor-src/charts.mjs')).mtimeMs ||
     ['editor.mjs', 'editor-actions.mjs'].some(name => fs.statSync(path.join(vendor, 'cm/editor.js')).mtimeMs <
       fs.statSync(path.join(root, 'web/vendor-src', name)).mtimeMs) ||

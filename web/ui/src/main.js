@@ -886,8 +886,8 @@ function runCommand(name) {
     case 'copyLongImage': return exportLongImage(activeView(), { scope: 'all', dest: 'clipboard' }, exportHooks);
     case 'exportHtml': return exportHtml(activeView(), {}, exportHooks);
     case 'exportDocx': return exportDocx(activeView(), null, exportHooks);
-    case 'exportPdf': return exportPdf(activeView(), {}, exportHooks);
-    case 'exportPng': return exportLongImage(activeView(), { scope: 'all', dest: 'file' }, exportHooks);
+    case 'exportPdf': return exportPdf(activeView(), { configure: true }, exportHooks);
+    case 'exportPng': return exportLongImage(activeView(), { scope: 'all', dest: 'file', configure: true }, exportHooks);
     case 'print': return printDocument(activeView(), exportHooks);
     case 'appearance': return appearanceMenu();
     default: return null;

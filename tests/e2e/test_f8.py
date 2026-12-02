@@ -473,9 +473,10 @@ def t_long_image(app: Postil, main_doc: str, tall_doc: str):
     assert res_sec and res_sec["section"] == "3 公式与图表", res_sec
     assert res_sec["height"] < h * 0.55 and res_sec["height"] > 400, (res_sec["height"], h)
 
-    # 4. 超高文档（> 8000 输出像素）：验证多分片截图与拼接
+    # 4. 配置更高的每段上限后，验证单张超高 PNG 仍可多分片截图与拼接
     app.send(tall_doc)
     Postil.wait_loaded(page, "tall.md")
+    page.evaluate("() => window.__postil.setSettings({export:{imageSegmentHeight:16000}})")
     try:
         out_tall = WORK / "out" / "tall.png"
         res_tall = page.evaluate("(p) => window.__postil.exportLongImage({ scope: 'all', dest: 'file', path: p })", str(out_tall))
@@ -491,6 +492,7 @@ def t_long_image(app: Postil, main_doc: str, tall_doc: str):
         assert any(has_non_white(t_rows[y]) for y in band1), "多分片第一片不应空白"
         assert any(has_non_white(t_rows[y]) for y in band2), "多分片第二片不应空白"
     finally:
+        page.evaluate("() => window.__postil.setSettings({export:{imageSegmentHeight:8000}})")
         # 切回 f8.md 并关闭 tall.md
         page.evaluate("(p) => { const m = window.__postil.mgr; const t = m.byPath(p); if (t) m.close(t.id, { record: false }); }", tall_doc)
         Postil.wait_loaded(page, "f8.md")

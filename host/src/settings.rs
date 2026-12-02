@@ -36,7 +36,13 @@ pub fn defaults() -> Value {
             "snapshotCount": 50,
             "snapshotDays": 30
         },
-        "export": { "wordStyle": "simple", "wordTemplate": "", "wordMath": "image" },
+        "export": {
+            "wordStyle": "simple", "wordTemplate": "", "wordMath": "image",
+            "pdfCover": false, "pdfToc": false,
+            "pdfHeader": "{title}", "pdfFooter": "第 {page} / {pages} 页",
+            "pdfLogo": "", "pdfLogoPosition": "header",
+            "watermark": "", "imageSegmentHeight": 8000, "attribution": true
+        },
         "plantuml": { "mode": "off", "jar": "", "server": "", "approvedServer": "" },
         "appearance": {
             // 主题（F12-01、F12-05）：postil 默认主题 · report 正式报告；更新版本加的主题名原样保留，页面不认识时按默认主题显示
@@ -123,10 +129,27 @@ pub fn sanitize(v: &mut Value) {
     let mut out = def.clone();
     merge(&mut out, v);
     if !out["export"].is_object() { out["export"] = def["export"].clone(); }
-    let word = &mut out["export"];
-    if !matches!(word["wordStyle"].as_str(),Some("simple"|"formal"|"custom")) { word["wordStyle"]="simple".into(); }
-    if !matches!(word["wordMath"].as_str(),Some("image"|"office")) { word["wordMath"]="image".into(); }
-    if !word["wordTemplate"].is_string() { word["wordTemplate"]="".into(); }
+    let exp = &mut out["export"];
+    if !matches!(exp["wordStyle"].as_str(), Some("simple" | "formal" | "custom")) { exp["wordStyle"] = "simple".into(); }
+    if !matches!(exp["wordMath"].as_str(), Some("image" | "office")) { exp["wordMath"] = "image".into(); }
+    if !exp["wordTemplate"].is_string() { exp["wordTemplate"] = "".into(); }
+    for key in ["pdfCover", "pdfToc", "attribution"] {
+        if !exp[key].is_boolean() { exp[key] = def["export"][key].clone(); }
+    }
+    for (key, max) in [("pdfHeader", 100), ("pdfFooter", 100), ("watermark", 60)] {
+        if !exp[key].as_str().is_some_and(|s| s.chars().count() <= max && !s.chars().any(char::is_control)) {
+            exp[key] = def["export"][key].clone();
+        }
+    }
+    if !matches!(exp["pdfLogoPosition"].as_str(), Some("header" | "footer")) {
+        exp["pdfLogoPosition"] = "header".into();
+    }
+    if !exp["pdfLogo"].as_str().is_some_and(|s| s.is_empty() || crate::export::valid_pdf_logo(s)) {
+        exp["pdfLogo"] = "".into();
+    }
+    if !exp["imageSegmentHeight"].as_u64().is_some_and(|h| (600..=16000).contains(&h)) {
+        exp["imageSegmentHeight"] = def["export"]["imageSegmentHeight"].clone();
+    }
     if !out["plantuml"].is_object() {
         out["plantuml"] = def["plantuml"].clone();
     }

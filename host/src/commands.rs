@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use crate::watch::Watch;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
@@ -1085,9 +1085,26 @@ pub async fn export_loaded_image<R: Runtime>(window: WebviewWindow<R>, url: Stri
 
 /// 导出 PDF（带书签，WebView2 CDP Page.printToPDF，F8-01）
 #[tauri::command]
-pub async fn export_pdf<R: Runtime>(window: WebviewWindow<R>, path: String) -> Result<crate::export::PdfResult, String> {
-    let r = crate::export::print_to_pdf(&window, &path).await?;
+pub async fn export_pdf<R: Runtime>(
+    window: WebviewWindow<R>,
+    path: String,
+    source: String,
+    layout: crate::export::PdfLayout,
+) -> Result<crate::export::PdfResult, String> {
+    crate::export::check_export_target(&source, Path::new(&path))?;
+    let r = crate::export::print_to_pdf(&window, &path, &layout).await?;
     crate::log_info!("已导出 PDF {path}（{} 字节，书签={}）", r.bytes, r.outline);
+    Ok(r)
+}
+
+#[tauri::command]
+pub async fn export_capture_segments<R: Runtime>(
+    window: WebviewWindow<R>,
+    rects: Vec<crate::export::CaptureRect>,
+    path: String,
+) -> Result<crate::export::CaptureBatch, String> {
+    let r = crate::export::capture_segments(&window, rects, PathBuf::from(path)).await?;
+    crate::log_info!("已导出 {} 张分段长图到 {}", r.parts.len(), r.folder.display());
     Ok(r)
 }
 
@@ -1110,7 +1127,11 @@ pub async fn export_capture_finish<R: Runtime>(
     rect: crate::export::CaptureRect,
     dest: String,
     path: Option<String>,
+    source: String,
 ) -> Result<crate::export::CaptureResult, String> {
+    if let Some(target) = path.as_deref().filter(|_| dest == "file") {
+        crate::export::check_export_target(&source, Path::new(target))?;
+    }
     let p_log = path.clone();
     let r = crate::export::capture_finish(&window, rect, &dest, path).await?;
     if dest == "file" {

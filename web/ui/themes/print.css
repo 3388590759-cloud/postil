@@ -82,4 +82,41 @@
   .content thead th.cmt-cell { background-color: var(--th-bg) !important; background-image: none !important; box-shadow: none !important; }
   .content tbody tr:nth-child(even) td.cmt-cell { background-color: var(--table-stripe) !important; }
   .content g.cmt-el { filter: none !important; }
+  #views > .doc.export-target > .pane-read > .pdf-cover {
+    display: grid;
+    align-items: center;
+    box-sizing: border-box;
+    min-height: 236mm;
+    padding: 12mm;
+    break-inside: avoid;
+    break-after: page;
+    color: #172336;
+  }
+  #views > .doc > .pane-read > .pdf-cover .pdf-cover-text { border-top: 2px solid #334c69; padding-top: 11mm; overflow-wrap: anywhere; }
+  #views > .doc > .pane-read > .pdf-cover .pdf-cover-title { font-size: 28pt; font-weight: 700; line-height: 1.3; }
+  #views > .doc > .pane-read > .pdf-cover :is(.pdf-cover-author, .pdf-cover-date) { margin-top: 5mm; color: #45546a; font-size: 12pt; }
+  #views > .doc.export-target > .pane-read > .pdf-toc { display: block; padding-top: 5mm; break-after: page; }
+  #views > .doc > .pane-read > .pdf-toc .pdf-toc-title { font-size: 19pt; font-weight: 700; margin-bottom: 7mm; break-after: avoid; }
+  #views > .doc > .pane-read > .pdf-toc .pdf-toc-row { padding-block: 2mm; border-bottom: 1px solid #d9e0e8; break-inside: avoid; }
+  #views > .doc > .pane-read > .pdf-toc a { color: #233f60; text-decoration: none; overflow-wrap: anywhere; }
+  #views > .doc > .pane-read > .pdf-toc .pdf-toc-empty { color: #45546a; }
+  #views > .doc.export-target > .pane-read > .pdf-watermark {
+    display: grid;
+    place-items: center;
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  #views > .doc > .pane-read > .pdf-watermark span {
+    max-width: 72%;
+    color: #46617c;
+    opacity: .18;
+    font-size: 36pt;
+    font-weight: 650;
+    text-align: center;
+    overflow-wrap: anywhere;
+    transform: rotate(-28deg);
+  }
 }

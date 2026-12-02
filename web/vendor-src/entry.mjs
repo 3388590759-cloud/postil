@@ -16,6 +16,7 @@ import DOMPurify from 'dompurify';
 import morphdom from 'morphdom';
 import hljs from 'highlight.js/lib/common';
 import * as htmlToImage from 'html-to-image';
+import { load as loadYaml, JSON_SCHEMA as yamlSchema } from 'js-yaml';
 
 const katexPlugin = katexPluginMod.default || katexPluginMod;
 
@@ -33,4 +34,5 @@ window.PostilV = {
   morphdom,
   hljs,
   htmlToImage,
+  loadYaml, yamlSchema,
 };
