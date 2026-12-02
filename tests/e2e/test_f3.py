@@ -1660,11 +1660,12 @@ def t_readonly(app: Postil):
     save_key(page)
     wait_clean(page)
     assert (docs() / "saveas-kind2.md").read_text(encoding="utf-8") == '{"key": [1, 2]} \n'
-    # .md → .json：预览成 JSON 代码块，编辑器按 JSON 高亮
+    # .md → .json：预览成数据树，编辑器按 JSON 高亮
     save_as(docs() / "saveas-kind.json")
     a = Postil.active(page)
     assert a["kind"] == "code" and not page.evaluate("() => window.__postil.editor().readOnly"), a
-    wait_for(lambda: page.evaluate("() => !!document.querySelector('.doc.active .content .code-block')"), what="预览成代码块")
+    wait_for(lambda: page.locator(".doc.active .f10-tree-key").all_text_contents() == ["$", "key"],
+             what="预览成 JSON 数据树")
     wait_for(lambda: page.evaluate("() => [...document.querySelectorAll('.doc.active .cm-line span')].some((x) => x.textContent === '\"key\"')"), what="JSON 高亮")
     close_doc(page, str(docs() / "saveas-kind.json"))
 
