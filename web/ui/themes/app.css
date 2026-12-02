@@ -1173,7 +1173,13 @@ html.export-capture .content table:has(tr > :nth-child(14)) td { padding: .25em 
 .export-logo img { width: 108px; height: 22px; object-fit: contain; }
 #views > .doc > .pane-read > :is(.pdf-cover, .pdf-toc, .pdf-watermark) { display: none; }
 body > .export-image-marks { position: absolute; inset: 0; z-index: 10; pointer-events: none; }
-body > .export-image-marks > .export-image-mark-part { position: absolute; display: grid; place-items: center; overflow: hidden; }
+body > .export-image-marks > .export-image-mark-part {
+  position: absolute;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  overflow: hidden;
+}
 body > .export-image-marks .export-image-watermark {
   max-width: 70%;
   color: #46617c;
@@ -1184,6 +1190,7 @@ body > .export-image-marks .export-image-watermark {
   overflow-wrap: anywhere;
   transform: rotate(-28deg);
 }
+body > .export-image-marks .export-image-watermark.compact { font-size: 28px; transform: none; }
 body > .export-image-marks .export-image-attribution {
   position: absolute;
   right: 6px;

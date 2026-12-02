@@ -1,6 +1,7 @@
 """Windows 便携版 F8-07～F8-10 验收，需 playwright、PyMuPDF 与 Pillow。"""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pymupdf
@@ -220,6 +221,149 @@ def image_layout(app, page, work):
     print("PASS 限高校验、超高单块回退、逐张水印和署名、超限复制可另存整组", flush=True)
 
 
+def changed_image_batch(app, page, work):
+    def chapters(color, label):
+        return "# 审查复验\n\n" + "\n\n".join(
+            f'## 记录 {i}\n\n{label} {i}\n\n<div style="height:1600px;background:{color}"></div>'
+            for i in range(1, 8)
+        )
+
+    configure(page, {"imageSegmentHeight": 3800, "watermark": "", "attribution": False})
+    variants = [chapters("#233fb6", "更新后完整正文"),
+                '# 更新后短版\n\n<div style="height:800px;background:#233fb6"></div>']
+    for index, replacement in enumerate(variants):
+        doc = work / f"截取时外部更新-{index}.md"
+        doc.write_text(chapters("#d01834", "旧正文"), encoding="utf-8")
+        open_doc(app, page, doc)
+        preserved = work / f"{doc.stem}-分段"
+        preserved.mkdir()
+        prior = preserved / "prior.png"
+        Image.new("RGB", (8, 8), "red").save(prior)
+        prior_bytes = prior.read_bytes()
+
+        def update_after_first_part():
+            wait_for(lambda: list(work.glob(f".postil-image-*/{doc.stem}-001.png")),
+                     timeout=25, what="首段写入暂存目录")
+            doc.write_text(replacement, encoding="utf-8")
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            edited = pool.submit(update_after_first_part)
+            page.locator("#export-btn").click()
+            page.get_by_text("导出长图 PNG…", exact=True).click()
+            page.get_by_role("button", name="选择保存位置…").click()
+            confirm_native_save(app, "导出长图")
+            edited.result()
+        page.get_by_text("导出期间文档发生变化，请重新导出长图", exact=False).wait_for(timeout=25000)
+        wait_for(lambda: not page.evaluate("__postil.exportState().busy"), what="导出状态恢复")
+        assert list(work.glob(f"{doc.stem}-分段*")) == [preserved]
+        assert prior.read_bytes() == prior_bytes
+        assert not list(work.glob(".postil-image-*"))
+        assert not page.locator("[data-image-export-batch], .export-image-marks").count()
+
+    fresh = work / "更新后的短版.png"
+    assert export_png(page, fresh)["height"] < 3800
+    with Image.open(fresh) as image:
+        assert image.convert("RGB").getpixel((700, 700)) == (35, 63, 182)
+    print("PASS 导出中原文同尺寸更新或缩短均取消整批，清理暂存、保留旧文件，重试使用新版", flush=True)
+
+
+def pdf_toc_with_background_tab(app, page, work):
+    left = work / "后台同名标题.md"
+    right = work / "导出同名标题.md"
+    left.write_text("# 后台文档\n\n## Shared Target\n\nLEFT_DOCUMENT_BODY", encoding="utf-8")
+    right.write_text("# 当前文档\n\n## Shared Target\n\nRIGHT_DOCUMENT_BODY\n\n"
+                     "[普通正文链接](#next-topic)\n\n" + "\n\n".join(f"正文段落 {i}" for i in range(48))
+                     + "\n\n## Next Topic\n\nLAST_TOPIC", encoding="utf-8")
+    for doc in (left, right):
+        open_doc(app, page, doc)
+    configure(page, {"pdfToc": True, "pdfCover": False, "pdfHeader": "", "pdfFooter": "", "pdfLogo": "",
+                     "watermark": "", "attribution": False})
+    path = right.with_suffix(".pdf")
+    assert page.evaluate("path => __postil.exportPdf(path)", str(path))
+    with pymupdf.open(path) as pdf:
+        links = pdf[0].get_links()
+        assert len(links) == 2 and all(link.get("page", -1) >= 1 for link in links), links
+        assert links[0]["page"] < links[1]["page"]
+        assert "RIGHT_DOCUMENT_BODY" in pdf[links[0]["page"]].get_text()
+        assert "LAST_TOPIC" in pdf[links[1]["page"]].get_text()
+        assert any(link.get("page") == links[1]["page"] for link in pdf[links[0]["page"]].get_links())
+        assert [item[1] for item in pdf.get_toc()] == ["当前文档", "Shared Target", "Next Topic"]
+    assert page.locator(".content [id='shared-target']").count() == 2
+    assert not page.locator(".pdf-toc-anchor").count()
+    print("PASS 后台标签同名标题不影响导出目录，普通正文链接和书签仍有效", flush=True)
+
+
+def long_pdf_margins_and_logo_keys(app, page, work):
+    footer = "内部质量验收报告，仅限本项目质量负责人和客户验收人员查阅，未经书面同意请勿复制或另行分发，本报告归档编号质量检验第七号　页码 {page} / {pages}"
+    logo = work / "键盘操作用Logo.png"
+    Image.new("RGB", (100, 30), (209, 34, 78)).save(logo)
+    doc = work / "页脚长文字.md"
+    doc.write_text("---\ntitle: " + "很长的报告标题" * 25 + "\n---\n\n# 正文\n\n"
+                   + "\n\n".join(f"正文段落 {i}" for i in range(55)), encoding="utf-8")
+    open_doc(app, page, doc)
+    configure(page, {"pdfToc": False, "pdfHeader": "{title} {title} 页首 {page}/{pages}",
+                     "pdfFooter": footer, "attribution": False})
+
+    def check_pdf(path, decorated):
+        with pymupdf.open(path) as pdf:
+            assert len(pdf) > 1
+            for index, sheet in enumerate(pdf, 1):
+                compact = "".join(sheet.get_text().split())
+                expected = footer.replace("{page}", str(index)).replace("{pages}", str(len(pdf)))
+                assert "".join(expected.split()) in compact, compact
+                assert f"页首{index}/{len(pdf)}" in compact, compact
+                assert ("MadewithPostil" in compact) == decorated
+                assert bool(sheet.get_image_info()) == decorated
+
+    begin(page, "run", "exportPdf")
+    dlg = page.get_by_role("dialog", name="PDF 导出设置")
+    file = dlg.get_by_label("选择 Logo")
+    preview = dlg.get_by_alt_text("Logo 预览")
+    clear = dlg.get_by_role("button", name="移除 Logo")
+    for key in ("Space", "Enter"):
+        file.set_input_files(logo)
+        preview.wait_for(state="visible")
+        clear.press(key)
+        preview.wait_for(state="hidden")
+        assert dlg.is_visible() and dlg.get_by_label("页脚和页码格式").input_value() == footer
+    save(page, app, "导出 PDF")
+    assert app.read_json("settings.json")["export"]["pdfLogo"] == ""
+    check_pdf(doc.with_suffix(".pdf"), False)
+    print("PASS 两个按键均移除 Logo 且保留设置窗口与页脚", flush=True)
+
+    decorated = work / "长页脚带装饰.md"
+    decorated.write_bytes(doc.read_bytes())
+    open_doc(app, page, decorated)
+    begin(page, "run", "exportPdf")
+    dlg.get_by_label("选择 Logo").set_input_files(logo)
+    dlg.get_by_label("Logo 位置").select_option("footer")
+    dlg.get_by_label("显示 Made with Postil").check()
+    save(page, app, "导出 PDF")
+    check_pdf(decorated.with_suffix(".pdf"), True)
+    print("PASS 长中文页脚在有无装饰时完整输出，长标题模板保留各页页码", flush=True)
+
+
+def short_segment_watermark(app, page, work):
+    doc = work / "水印最短尾段.md"
+    doc.write_text('<div style="height:386px;background:#ededed"></div>\n', encoding="utf-8")
+    open_doc(app, page, doc)
+    configure(page, {"imageSegmentHeight": 16000, "watermark": "", "attribution": False})
+    full = export_png(page, work / "尾段完整图.png")
+    limit = full["height"] - 2
+    configure(page, {"imageSegmentHeight": limit})
+    plain = export_png(page, work / "尾段无水印.png")
+    assert plain["parts"][-1]["height"] == 128
+    for index, phrase in enumerate(("内部资料禁止外传", "审查资料" * 15)):
+        configure(page, {"watermark": phrase})
+        marked = export_png(page, work / f"尾段水印-{index}.png")
+        assert [part["height"] for part in marked["parts"]] == [part["height"] for part in plain["parts"]]
+        with Image.open(marked["files"][-1]) as current, Image.open(plain["files"][-1]) as reference:
+            painted = ImageChops.difference(current.convert("RGB"), reference.convert("RGB")).getbbox()
+            assert painted and painted[1] > 0 and painted[3] < current.height, painted
+    assert not page.locator(".export-image-marks").count()
+    print("PASS 128 输出像素短尾段的水印在上下边缘以内，正常与 60 字符模板均通过", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", type=Path, default=ROOT / "host/target/release/postil.exe")
@@ -233,6 +377,10 @@ def main():
         page = next(iter(app.windows(1, timeout=20).values()))
         pdf_layout(app, page, work)
         image_layout(app, page, work)
+        changed_image_batch(app, page, work)
+        pdf_toc_with_background_tab(app, page, work)
+        long_pdf_margins_and_logo_keys(app, page, work)
+        short_segment_watermark(app, page, work)
     finally:
         app.kill()
 

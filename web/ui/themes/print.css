@@ -100,6 +100,7 @@
   #views > .doc > .pane-read > .pdf-toc .pdf-toc-row { padding-block: 2mm; border-bottom: 1px solid #d9e0e8; break-inside: avoid; }
   #views > .doc > .pane-read > .pdf-toc a { color: #233f60; text-decoration: none; overflow-wrap: anywhere; }
   #views > .doc > .pane-read > .pdf-toc .pdf-toc-empty { color: #45546a; }
+  .content .pdf-toc-anchor { display: inline-block; width: 0; height: 1px; }
   #views > .doc.export-target > .pane-read > .pdf-watermark {
     display: grid;
     place-items: center;

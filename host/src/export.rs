@@ -546,18 +546,29 @@ fn escape_html(s: &str) -> String {
 fn pdf_margin_template(text: &str, layout: &PdfLayout, header: bool) -> String {
     let mut formatted = String::new();
     let mut rest = text;
+    // 长标题只在页边模板内省略，给模板原文和页码保留空间。
+    let slots = text.matches("{title}").count();
+    let literal_len = text.chars().count() - slots * "{title}".len();
+    let title_limit = 100_usize.saturating_sub(literal_len) / slots.max(1);
+    let title = layout.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut title_chars = title.chars();
+    let mut title = title_chars.by_ref().take(title_limit).collect::<String>();
+    if title_limit > 0 && title_chars.next().is_some() {
+        title.pop();
+        title.push('…');
+    }
     // 按原模板扫描一次，标题中的大括号也按普通文字输出。
     while let Some(open) = rest.find('{') {
         formatted.push_str(&escape_html(&rest[..open]));
         rest = &rest[open..];
         let token = if rest.starts_with("{title}") {
-            formatted.push_str(&escape_html(&layout.title));
+            formatted.push_str(&escape_html(&title));
             "{title}"
         } else if rest.starts_with("{page}") {
-            formatted.push_str("<span class=\"pageNumber\"></span>");
+            formatted.push_str("<span class=\"pageNumber\" style=\"white-space:nowrap\"></span>");
             "{page}"
         } else if rest.starts_with("{pages}") {
-            formatted.push_str("<span class=\"totalPages\"></span>");
+            formatted.push_str("<span class=\"totalPages\" style=\"white-space:nowrap\"></span>");
             "{pages}"
         } else {
             formatted.push('{');
@@ -573,11 +584,15 @@ fn pdf_margin_template(text: &str, layout: &PdfLayout, header: bool) -> String {
     };
     let attribution = if !header && layout.attribution { "Made with Postil" } else { "" };
     let align = if header { "left" } else { "center" };
-    let left_width = if header { 0 } else { 108 };
-    format!(r#"<div style="width:100%;box-sizing:border-box;padding:0 14mm;display:flex;align-items:center;gap:10px;font:9px 'Microsoft YaHei UI','Microsoft YaHei',sans-serif;color:#526075">
-<div style="width:{left_width}px;flex-shrink:0;color:#64748b">{attribution}</div>
-<div style="min-width:0;flex:1;text-align:{align};white-space:pre;overflow:hidden;text-overflow:ellipsis">{formatted}</div>
-<div style="width:108px;flex-shrink:0;text-align:right">{logo}</div></div>"#)
+    let balanced = !header && (!logo.is_empty() || !attribution.is_empty());
+    let left = if balanced {
+        format!(r#"<div style="width:108px;flex-shrink:0;color:#64748b">{attribution}</div>"#)
+    } else { String::new() };
+    let right = if balanced || !logo.is_empty() {
+        format!(r#"<div style="width:108px;flex-shrink:0;text-align:right">{logo}</div>"#)
+    } else { String::new() };
+    format!(r#"<div style="width:100%;box-sizing:border-box;padding:0 14mm;display:flex;align-items:center;gap:10px;font:9px/1.2 'Microsoft YaHei UI','Microsoft YaHei',sans-serif;color:#526075">
+{left}<div style="min-width:0;flex:1;text-align:{align};white-space:pre-wrap;overflow-wrap:anywhere">{formatted}</div>{right}</div>"#)
 }
 
 /// 导出 PDF（A4、自定义页眉页脚、带文档书签；旧版 WebView2 不支持书签参数时自动回退）
@@ -737,6 +752,7 @@ pub async fn capture_segments<R: Runtime>(
     window: &WebviewWindow<R>,
     rects: Vec<CaptureRect>,
     path: PathBuf,
+    batch_id: &str,
 ) -> Result<CaptureBatch, String> {
     if rects.len() < 2 {
         return Err("缺少长图分段".into());
@@ -748,7 +764,21 @@ pub async fn capture_segments<R: Runtime>(
     let digits = rects.len().to_string().len().max(3);
     let mut parts = Vec::with_capacity(rects.len());
     let mut names = Vec::with_capacity(rects.len());
+    // 前端在目标正文变更时撤销标识。再次校验后才发布暂存目录。
+    let guard = format!(
+        "document.querySelector('body > #main > #views > .doc.export-target')?.dataset.imageExportBatch === {}",
+        json!(batch_id)
+    );
+    let ensure_current = || async {
+        let response = call_cdp(window, "Runtime.evaluate", json!({ "expression": &guard, "returnByValue": true })).await?;
+        if response["result"]["value"] == true {
+            Ok(())
+        } else {
+            Err("导出期间文档发生变化，请重新导出长图".to_string())
+        }
+    };
     for (i, rect) in rects.into_iter().enumerate() {
+        ensure_current().await?;
         let (info, _, png) = capture_png(window, rect).await?;
         let name = format!("{stem}-{:0digits$}.png", i + 1);
         let file = stage.path().join(&name);
@@ -758,6 +788,7 @@ pub async fn capture_segments<R: Runtime>(
         parts.push(info);
         names.push(name);
     }
+    ensure_current().await?;
     for n in 1..=9999 {
         let folder = if n == 1 { parent.join(format!("{stem}-分段")) }
             else { parent.join(format!("{stem}-分段 ({n})")) };

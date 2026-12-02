@@ -1080,6 +1080,7 @@ export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', pa
   let restore = null;
   let metricsSet = false;
   let marks = null;
+  let batchObserver = null;
   try {
     const prefs = configure ? await layoutOptions('image') : layoutSettings();
     if (!prefs || v.disposed) return null;
@@ -1166,15 +1167,19 @@ export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', pa
       busy = false;
       return await exportLongImage(v, { scope, dest: 'file' }, hooks);
     }
-    marks = imageMarks(rects, prefs);
-    if (marks) {
-      document.body.append(marks);
-      await nextFrame();
+    let batchId;
+    if (rects.length > 1) {
+      batchId = crypto.randomUUID();
+      v.el.dataset.imageExportBatch = batchId;
+      batchObserver = new MutationObserver(() => { delete v.el.dataset.imageExportBatch; });
+      batchObserver.observe(content, { subtree: true, childList: true, attributes: true, characterData: true });
     }
+    marks = imageMarks(rects, prefs);
+    if (marks) await nextFrame();
     if (v.disposed) return null;
     const rustDest = dest === 'clipboard' && clipHook ? 'memory' : dest;
     const res = rects.length > 1
-      ? await invoke('export_capture_segments', { rects, path: target })
+      ? await invoke('export_capture_segments', { rects, path: target, batchId })
       : await invoke('export_capture_finish', { rect, dest: rustDest, path: target, source: v.tab.path || '' });
     marks?.remove();
 
@@ -1218,6 +1223,10 @@ export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', pa
     toast(`生成长图失败：${msg}`, { error: true, ms: 4500 });
     return null;
   } finally {
+    if (batchObserver) {
+      batchObserver.disconnect();
+      delete v.el.dataset.imageExportBatch;
+    }
     marks?.remove();
     if (metricsSet) await invoke('export_capture_end').catch(() => {});
     if (restore) await restore();
@@ -1232,7 +1241,7 @@ export async function exportPdf(v, { path = null, configure = false } = {}, hook
   if (!checkExportable(v)) return null;
   busy = true;
   let restore = null;
-  let frontPages = [];
+  const printNodes = [];
   try {
     const prefs = configure ? await layoutOptions('pdf') : layoutSettings();
     if (!prefs || v.disposed) return null;
@@ -1247,15 +1256,14 @@ export async function exportPdf(v, { path = null, configure = false } = {}, hook
     const meta = coverMetadata(v.content);
     const title = meta.title || docTitle(v);
     document.title = title;
-    frontPages = pdfFrontPages(v.content, prefs, title, meta, headingText);
-    v.content.before(...frontPages);
+    pdfFrontPages(v.content, prefs, title, meta, headingText, printNodes);
     await nextFrame();
     if (v.disposed) { toast('原文档已关闭，已取消导出 PDF'); return null; }
     const res = await invoke('export_pdf', { path: target, source: v.tab.path || '', layout: {
       title, header: prefs.pdfHeader, footer: prefs.pdfFooter,
       logo: prefs.pdfLogo, logoPosition: prefs.pdfLogoPosition, attribution: prefs.attribution,
     } });
-    frontPages.forEach((page) => page.remove());
+    printNodes.forEach((node) => node.remove());
     await restore();
     restore = null;
     lastExport = { kind: 'pdf', path: target, bytes: res.bytes, outline: res.outline, at: Date.now() };
@@ -1267,7 +1275,7 @@ export async function exportPdf(v, { path = null, configure = false } = {}, hook
     toast(`导出 PDF 失败：${msg}`, { error: true, ms: 4500 });
     return null;
   } finally {
-    frontPages.forEach((page) => page.remove());
+    printNodes.forEach((node) => node.remove());
     if (restore) await restore();
     busy = false;
   }

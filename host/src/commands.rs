@@ -1102,8 +1102,9 @@ pub async fn export_capture_segments<R: Runtime>(
     window: WebviewWindow<R>,
     rects: Vec<crate::export::CaptureRect>,
     path: String,
+    batch_id: String,
 ) -> Result<crate::export::CaptureBatch, String> {
-    let r = crate::export::capture_segments(&window, rects, PathBuf::from(path)).await?;
+    let r = crate::export::capture_segments(&window, rects, PathBuf::from(path), &batch_id).await?;
     crate::log_info!("已导出 {} 张分段长图到 {}", r.parts.len(), r.folder.display());
     Ok(r)
 }

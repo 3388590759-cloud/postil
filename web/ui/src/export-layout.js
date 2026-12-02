@@ -157,7 +157,7 @@ export function coverMetadata(content) {
   }
 }
 
-export function pdfFrontPages(content, prefs, title, meta, headingText) {
+export function pdfFrontPages(content, prefs, title, meta, headingText, printNodes) {
   const pages = [];
   if (prefs.pdfCover) {
     const cover = el('section', 'pdf-cover');
@@ -176,9 +176,13 @@ export function pdfFrontPages(content, prefs, title, meta, headingText) {
     toc.append(el('div', 'pdf-toc-title', { text: '目录' }));
     const minLevel = headings.reduce((min, h) => Math.min(min, Number(h.tagName[1])), 6);
     for (const h of headings) {
+      const label = headingText(h) || '（无标题文字）';
+      const anchor = el('span', 'pdf-toc-anchor', { id: 'pdf-toc-' + crypto.randomUUID(), 'aria-hidden': 'true' });
+      printNodes.push(anchor);
+      h.prepend(anchor);
       const row = el('div', 'pdf-toc-row');
       row.style.paddingInlineStart = `${(Number(h.tagName[1]) - minLevel) * 5}mm`;
-      row.append(el('a', '', { href: '#' + encodeURIComponent(h.id), text: headingText(h) || '（无标题文字）' }));
+      row.append(el('a', '', { href: '#' + anchor.id, text: label }));
       toc.append(row);
     }
     if (!headings.length) toc.append(el('div', 'pdf-toc-empty', { text: '文档没有可列出的标题。' }));
@@ -189,7 +193,8 @@ export function pdfFrontPages(content, prefs, title, meta, headingText) {
     mark.append(el('span', '', { text: prefs.watermark }));
     pages.push(mark);
   }
-  return pages;
+  printNodes.push(...pages);
+  content.before(...pages);
 }
 
 export function imageSegments(rect, children, scrollY, maxPixels) {
@@ -238,6 +243,17 @@ export function imageMarks(rects, prefs) {
     if (prefs.watermark) part.append(el('span', 'export-image-watermark', { text: prefs.watermark }));
     if (prefs.attribution) part.append(el('span', 'export-image-attribution', { text: 'Made with Postil' }));
     layer.append(part);
+  }
+  document.body.append(layer);
+  if (!prefs.watermark) return layer;
+  for (const part of layer.children) {
+    const mark = part.firstElementChild;
+    const availableHeight = Math.max(1, part.clientHeight - 12);
+    const bounds = mark.getBoundingClientRect();
+    if (bounds.height <= availableHeight && bounds.width <= part.clientWidth - 12) continue;
+    mark.classList.add('compact');
+    const height = mark.getBoundingClientRect().height;
+    if (height > availableHeight) mark.style.scale = String(availableHeight / height);
   }
   return layer;
 }

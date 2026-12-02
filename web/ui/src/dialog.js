@@ -106,6 +106,10 @@ function show(opts, resolve) {
     const f = document.activeElement;
     const inField = !!(f && box.contains(f) && f.matches('input, textarea, select'));
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(cancel); return; }
+    if ((e.key === 'Enter' || e.key === ' ') && bodyWrap?.contains(f) && f.matches('button')) {
+      e.stopPropagation();
+      return;
+    }
     // 多行文本框：Enter 换行，Ctrl+Enter 才选主按钮；body 内自定义表单控件自己处理 Enter
     if (e.key === 'Enter' && multi && f === input && !(e.ctrlKey || e.metaKey)) { e.stopPropagation(); return; }
     if (e.key === 'Enter' && inField && f !== input) { e.stopPropagation(); return; }
