@@ -30,6 +30,7 @@ mod plantuml;
 mod review;
 mod reading;
 mod settings;
+mod custom_css;
 mod store;
 mod tree;
 mod util;
@@ -235,6 +236,8 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             plantuml::render_plantuml,
             commands::set_settings,
             commands::reload_settings,
+            custom_css::read_custom_css,
+            custom_css::pick_custom_css,
             commands::open_welcome,
             commands::open_settings_file,
             commands::open_data_dir,
@@ -288,6 +291,7 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
         .on_window_event(wm::on_window_event)
         .setup(move |app| {
             let handle = app.handle().clone();
+            custom_css::start(handle.clone());
             let recent_app = handle.clone();
             core.start_saver(move || wm::broadcast(&recent_app, "postil://recent-changed", (), None));
             let h2 = handle.clone();

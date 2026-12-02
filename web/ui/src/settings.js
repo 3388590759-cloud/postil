@@ -9,7 +9,10 @@ export const settings = {
   comments: { storage: 'sidecar', author: '', promptTemplate: '' },
   follow: { autoReload: true, newFile: 'notify', jumpToFirst: false, snapshotCount: 50, snapshotDays: 30 },
   // 外观（F12，appearance.js）
-  appearance: { theme: 'postil', scheme: 'system', contentWidth: 860, freezeFirstColumn: false },
+  appearance: {
+    theme: 'postil', scheme: 'system', contentWidth: 860, freezeFirstColumn: false,
+    customCss: '', bodyFont: '', headingFont: '', codeFont: '',
+  },
   // AI 与 MCP（F5-03、F5-04）
   ai: { agentNames: {}, promptMcpHint: 'auto' },
 };

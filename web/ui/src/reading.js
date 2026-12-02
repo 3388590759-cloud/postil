@@ -404,7 +404,11 @@ export class ReadingView {
     this.prev.disabled = this.index === 0;
     this.next.disabled = this.index === this.slides.length - 1;
     this.watchSections(this.slide, keys);
-    renderMermaidBlocks(this.slide.querySelectorAll('.mermaid-block:not([data-rendered])'), appearance.theme, appearance.scheme);
+    this.refreshAppearance();
+  }
+
+  refreshAppearance() {
+    if (this.slide) renderMermaidBlocks(this.slide.querySelectorAll('.mermaid-block'), appearance.theme, appearance.scheme);
   }
 
   toggleNotes() {

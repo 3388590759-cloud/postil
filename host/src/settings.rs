@@ -45,14 +45,16 @@ pub fn defaults() -> Value {
         },
         "plantuml": { "mode": "off", "jar": "", "server": "", "approvedServer": "" },
         "appearance": {
-            // 主题（F12-01、F12-05）：postil 默认主题 · report 正式报告；更新版本加的主题名原样保留，页面不认识时按默认主题显示
+            // 主题（F12-01、F12-05）：postil / github / reading / report；保留未来版本的主题名
             "theme": "postil",
             // 明暗（F12-06）：system 跟随系统 · light 亮色 · dark 暗色
             "scheme": "system",
             // 正文最大宽度（F12-02，CSS 像素）
             "contentWidth": 860,
             // 宽表格横向滚动时冻结首列（F12-03）
-            "freezeFirstColumn": false
+            "freezeFirstColumn": false,
+            "customCss": "",
+            "bodyFont": "", "headingFont": "", "codeFont": ""
         },
         "ai": {
             // AI 工具作者显示名重命名（F4.1、F5-03）：键为工具标识（如 claude-code、codex、cursor），空字符串表示沿用默认名
@@ -66,6 +68,13 @@ pub fn defaults() -> Value {
 /// 正文最大宽度的范围（CSS 像素）
 pub const WIDTH_MIN: u64 = 560;
 pub const WIDTH_MAX: u64 = 1600;
+const FONT_FIELDS: [&str; 3] = ["bodyFont", "headingFont", "codeFont"];
+const FONT_NAME_MAX: usize = 120;
+
+fn font_name(value: &Value) -> Option<&str> {
+    let name = value.as_str()?.trim();
+    (name.chars().count() <= FONT_NAME_MAX && !name.chars().any(char::is_control)).then_some(name)
+}
 
 /// 主题名：小写字母开头，字母、数字和连字符，最长 32 个字（防止把任意字符串写进页面的 data-theme）
 fn theme_name_ok(s: &str) -> bool {
@@ -83,6 +92,16 @@ pub const TEMPLATE_MAX: usize = 20_000;
 
 /// 修改设置前检查：超长的提示词模板直接拒绝（不写盘），不能像读文件时那样静默改回默认值
 pub fn check_patch(patch: &Value) -> Result<(), String> {
+    if let Some(css) = patch.pointer("/appearance/customCss") {
+        if !css.as_str().is_some_and(|s| s.trim().is_empty() || crate::custom_css::valid_path(s.trim())) {
+            return Err("请选择 .css 文件或清空路径".into());
+        }
+    }
+    for key in FONT_FIELDS {
+        if patch["appearance"].get(key).is_some_and(|value| font_name(value).is_none()) {
+            return Err(format!("字体名称最多 {FONT_NAME_MAX} 个字符，且不能包含控制字符"));
+        }
+    }
     if let Some(dir) = patch.pointer("/editor/imageDirectory") {
         crate::editor_image::directory(dir.as_str().unwrap_or_default())?;
     }
@@ -229,6 +248,12 @@ pub fn sanitize(v: &mut Value) {
     ap.insert("contentWidth".into(), json!(width));
     if !ap.get("freezeFirstColumn").is_some_and(Value::is_boolean) {
         ap.insert("freezeFirstColumn".into(), def["appearance"]["freezeFirstColumn"].clone());
+    }
+    let css = ap["customCss"].as_str().unwrap_or_default().trim();
+    let css = if crate::custom_css::valid_path(css) { css } else { "" };
+    ap.insert("customCss".into(), json!(css));
+    for key in FONT_FIELDS {
+        ap.insert(key.into(), json!(font_name(&ap[key]).unwrap_or_default()));
     }
     if !out["ai"].is_object() {
         out["ai"] = def["ai"].clone();
@@ -442,12 +467,16 @@ mod tests {
         // 没写过外观：默认 Postil 主题、跟随系统、860px、不冻结首列
         let mut v = Value::Null;
         sanitize(&mut v);
-        assert_eq!(v["appearance"], json!({ "theme": "postil", "scheme": "system", "contentWidth": 860, "freezeFirstColumn": false }));
+        let base = json!({ "theme": "postil", "scheme": "system", "contentWidth": 860, "freezeFirstColumn": false,
+            "customCss": "", "bodyFont": "", "headingFont": "", "codeFont": "" });
+        assert_eq!(v["appearance"], base);
         assert_eq!(scheme(&v), "system");
         // 合法值原样保留；更新版本的主题名（合法的名字）保留，交给页面按默认主题显示
         let mut v = json!({ "appearance": { "theme": "report", "scheme": "dark", "contentWidth": 1000, "freezeFirstColumn": true } });
         sanitize(&mut v);
-        assert_eq!(v["appearance"], json!({ "theme": "report", "scheme": "dark", "contentWidth": 1000, "freezeFirstColumn": true }));
+        let mut expected = base.clone();
+        merge(&mut expected, &json!({ "theme": "report", "scheme": "dark", "contentWidth": 1000, "freezeFirstColumn": true }));
+        assert_eq!(v["appearance"], expected);
         assert_eq!(scheme(&v), "dark");
         let mut v = json!({ "appearance": { "theme": "github-2" } });
         sanitize(&mut v);
@@ -480,7 +509,23 @@ mod tests {
         sanitize(&mut v);
         merge(&mut v, &json!({ "appearance": { "scheme": "light" } }));
         sanitize(&mut v);
-        assert_eq!(v["appearance"], json!({ "theme": "report", "scheme": "light", "contentWidth": 720, "freezeFirstColumn": false }));
+        let mut expected = base;
+        merge(&mut expected, &json!({ "theme": "report", "scheme": "light", "contentWidth": 720 }));
+        assert_eq!(v["appearance"], expected);
+    }
+
+    #[test]
+    fn appearance_css_and_fonts_validate() {
+        let mut v = json!({ "appearance": { "customCss": "  我的主题.CSS  ", "bodyFont": " Source Serif 4 ",
+            "headingFont": "bad\nfont", "codeFont": 123 } });
+        sanitize(&mut v);
+        assert_eq!(v["appearance"]["customCss"], "我的主题.CSS");
+        assert_eq!(v["appearance"]["bodyFont"], "Source Serif 4");
+        assert_eq!(v["appearance"]["headingFont"], "");
+        assert_eq!(v["appearance"]["codeFont"], "");
+        assert!(check_patch(&json!({ "appearance": { "customCss": "图片.png" } })).is_err());
+        assert!(check_patch(&json!({ "appearance": { "headingFont": "字".repeat(121) } })).is_err());
+        assert!(check_patch(&json!({ "appearance": { "customCss": "", "codeFont": "JetBrains Mono" } })).is_ok());
     }
 
     #[test]

@@ -61,6 +61,11 @@ function thirdPartyNotices() {
   for (const f of fs.readdirSync(lic).sort()) {
     parts.push(`---- npm：${f.replace(/\.txt$/, '')} ----`, '', fs.readFileSync(path.join(lic, f), 'utf8').trim(), '');
   }
+  const fonts = path.join(root, 'web', 'ui', 'fonts');
+  for (const name of fs.readdirSync(fonts).filter(f => f.endsWith('-OFL.txt')).sort()) {
+    parts.push(`---- 字体：${name.replace(/-OFL\.txt$/, '')}（SIL OFL 1.1） ----`, '',
+      fs.readFileSync(path.join(fonts, name), 'utf8').trim(), '');
+  }
   // Rust：编译进 exe 的依赖（不含仅构建期使用的 build-dependencies）
   const meta = JSON.parse(execFileSync('cargo', ['metadata', '--format-version', '1', '--filter-platform', 'x86_64-pc-windows-msvc'],
     { cwd: path.join(root, 'host'), encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 }));

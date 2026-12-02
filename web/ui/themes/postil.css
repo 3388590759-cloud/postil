@@ -3,7 +3,7 @@
    亮色、暗色两套；代码高亮（--hl-*）、Mermaid 图（--mm-*）的配色跟着一起切换（F12-06）。
    变量的含义见 docs/方案/Postil-F12-主题与外观设计.md §4
    ========================================================================== */
-html[data-theme="postil"] {
+:root:where([data-theme="postil"]) {
   --bg: #ffffff; --fg: #262a31; --muted: #6b7280; --border: #e3e6eb;
   --heading: #15181d; --strong: #15181d; --accent: #3e63dd; --accent-soft: #eef2fd; --accent-strong: #2c4cb8; --link: #3557d0;
   --code-bg: #f6f7f9; --code-fg: #262a31; --ic-bg: #f0f2f5; --ic-fg: #2b3039; --ic-border: #e3e6eb;
@@ -18,7 +18,7 @@ html[data-theme="postil"] {
   --c-danger: #cf3540; --c-danger-bg: #fdeff0; --c-success: #2c8a3c; --c-success-bg: #edf6ee;
   --scroll-shadow: rgba(21, 28, 45, .14);
   /* 代码高亮 */
-  --hl-keyword: #8b3fc9; --hl-string: #1f7a3a; --hl-comment: #8a919c; --hl-number: #b04f07;
+  --hl-keyword: #8b3fc9; --hl-string: #1f7a3a; --hl-comment: #646d7b; --hl-number: #b04f07;
   --hl-title: #2f5bd3; --hl-type: #0d7486; --hl-attr: #a8325a; --hl-meta: #946200; --hl-deletion: #c2303a;
   /* Mermaid 图 */
   --mm-dark: 0;
@@ -29,7 +29,7 @@ html[data-theme="postil"] {
   --mm-note-bg: #fff7df; --mm-note-border: #ddb03f; --mm-note-text: #3b2d06;
   --mm-pie1: #5b7be8; --mm-pie2: #36a389; --mm-pie3: #e09a3a; --mm-pie4: #9b6fe0; --mm-pie5: #d9596a; --mm-pie6: #4fa8c9; --mm-pie7: #8b97a8; --mm-pie8: #c6a03c;
 }
-html[data-theme="postil"][data-scheme="dark"] {
+:root:where([data-theme="postil"][data-scheme="dark"]) {
   --bg: #1c1e22; --fg: #d5d8de; --muted: #8b919c; --border: #33373e;
   --heading: #eceef1; --strong: #f1f3f5; --accent: #7c9cff; --accent-soft: #252c40; --accent-strong: #a6b9ff; --link: #8ba7ff;
   --code-bg: #17191c; --code-fg: #d5d8de; --ic-bg: #2a2d33; --ic-fg: #e2e5ea; --ic-border: #383c43;

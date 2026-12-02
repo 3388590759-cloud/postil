@@ -1,0 +1,63 @@
+/* 长文阅读：温和的纸色和较大的衬线正文，标题仍沿用共用尺度。 */
+:root:where([data-theme="reading"]) {
+  --theme-font-body: var(--font-serif);
+  --fs-body: 16px; --fs-h1: 21px; --fs-h2: 19px; --fs-h3: 17px;
+  --fs-h4: 15px; --fs-h5: 15px; --fs-h6: 15px;
+  --gap: 14px; --gap-block: 18px;
+  --bg: #fbf8ef; --fg: #382f26; --muted: #6e6152; --border: #e3d9c8;
+  --heading: #30261d; --strong: #30261d; --accent: #356b58; --accent-soft: #eaf0e6; --accent-strong: #275442; --link: #305f4f;
+  --code-bg: #f2ece0; --code-fg: #382f26; --ic-bg: #eee7d8; --ic-fg: #563a2c; --ic-border: #e3d7c2;
+  --th-bg: #ede7d9; --th-fg: #382f26; --table-border: #e0d6c4; --table-stripe: #f7f2e8; --row-hover: #f1ecdf;
+  --quote-bg: #f5efe2; --quote-border: #b29d7f; --quote-fg: #5f4e3c; --diagram-bg: #fdfaf4;
+  --mark-bg: #f5e2a4; --selection: #d8e7d4; --hover: rgba(86, 60, 37, .08);
+  --toc-bg: #f4eee3; --ui-bg: rgba(251, 248, 239, .94); --ui-solid: #fbf8ef; --ui-border: #e1d7c6;
+  --shadow: 0 6px 24px rgba(67, 47, 27, .14);
+  --find-bg: #f8df90; --find-cur-bg: #f5a352; --flash-bg: rgba(53, 107, 88, .16); --lb-bg: rgba(247, 241, 229, .97);
+  --c-note: #32648d; --c-note-bg: #edf1f4; --c-tip: #356b58; --c-tip-bg: #eaf0e6;
+  --c-important: #6d5187; --c-important-bg: #f0eaf3; --c-warn: #8a530c; --c-warn-bg: #fbf0da;
+  --c-danger: #972f3d; --c-danger-bg: #f9eaeb; --c-success: #42683c; --c-success-bg: #ecf0e5;
+  --hl-keyword: #795080; --hl-string: #2f6745; --hl-comment: #735f49; --hl-number: #924e24;
+  --hl-title: #335f8d; --hl-type: #1c6d71; --hl-attr: #8c3e63; --hl-meta: #79520d; --hl-deletion: #a12f3e;
+  --mm-dark: 0;
+  --mm-bg: #fdfaf4; --mm-text: #382f26; --mm-title: #30261d; --mm-line: #75634d;
+  --mm-primary: #e7eee1; --mm-primary-border: #5e866c; --mm-primary-text: #26483a;
+  --mm-secondary: #f4e6d4; --mm-tertiary: #fdfaf4;
+  --mm-cluster-bg: #f7f0e5; --mm-cluster-border: #c7b396; --mm-label-bg: #fdfaf4;
+  --mm-note-bg: #f7e9c8; --mm-note-border: #b89348; --mm-note-text: #534021;
+  --mm-pie1: #4d8065; --mm-pie2: #4c7ba0; --mm-pie3: #bc8044; --mm-pie4: #856994;
+  --mm-pie5: #af5f6a; --mm-pie6: #598682; --mm-pie7: #8a7562; --mm-pie8: #9c8c45;
+}
+:root:where([data-theme="reading"][data-scheme="dark"]) {
+  --bg: #24211d; --fg: #e3dbce; --muted: #b6a999; --border: #494037;
+  --heading: #f5e9d8; --strong: #f5e9d8; --accent: #93c9ab; --accent-soft: #27392f; --accent-strong: #b2ddc4; --link: #a6d1b8;
+  --code-bg: #1e1b18; --code-fg: #e3dbce; --ic-bg: #352f28; --ic-fg: #e5c3a4; --ic-border: #4b4034;
+  --th-bg: #332d26; --th-fg: #f5e9d8; --table-border: #4c4236; --table-stripe: #2a2621; --row-hover: #342e27;
+  --quote-bg: #2c2620; --quote-border: #6b5846; --quote-fg: #cdbba5; --diagram-bg: #28231e;
+  --mark-bg: #5b481e; --selection: #394b3a; --hover: rgba(245, 233, 216, .09);
+  --toc-bg: #1e1b18; --ui-bg: rgba(47, 41, 35, .94); --ui-solid: #2f2923; --ui-border: #4c4236;
+  --shadow: 0 8px 28px rgba(0, 0, 0, .48);
+  --find-bg: #76551e; --find-cur-bg: #f5a352; --flash-bg: rgba(147, 201, 171, .19); --lb-bg: rgba(30, 27, 24, .97);
+  --c-note: #9cbde6; --c-note-bg: #242e3a; --c-tip: #93c9ab; --c-tip-bg: #26372d;
+  --c-important: #ccb0e4; --c-important-bg: #36293c; --c-warn: #eec08c; --c-warn-bg: #3a2e21;
+  --c-danger: #efa1a7; --c-danger-bg: #3b272b; --c-success: #a8cc91; --c-success-bg: #2d3726;
+  --hl-keyword: #d3b0e1; --hl-string: #a8cc91; --hl-comment: #ad9a86; --hl-number: #eaba83;
+  --hl-title: #9dbde6; --hl-type: #8fcacc; --hl-attr: #e3a5ba; --hl-meta: #ecc788; --hl-deletion: #efa1a7;
+  --mm-dark: 1;
+  --mm-bg: #28231e; --mm-text: #e3dbce; --mm-title: #f5e9d8; --mm-line: #b5a289;
+  --mm-primary: #304338; --mm-primary-border: #93c9ab; --mm-primary-text: #edf3e8;
+  --mm-secondary: #49372a; --mm-tertiary: #2c2620;
+  --mm-cluster-bg: #231f1b; --mm-cluster-border: #625344; --mm-label-bg: #28231e;
+  --mm-note-bg: #473620; --mm-note-border: #bb9352; --mm-note-text: #f4dfb5;
+  --mm-pie1: #93c9ab; --mm-pie2: #9cbde6; --mm-pie3: #eec08c; --mm-pie4: #ccb0e4;
+  --mm-pie5: #efa1a7; --mm-pie6: #8fcacc; --mm-pie7: #bea890; --mm-pie8: #d5bf7a;
+}
+
+html[data-theme="reading"] .content h1 {
+  padding-bottom: .45em;
+  border-bottom: 1px solid var(--border);
+}
+html[data-theme="reading"] .content :is(p, li) { text-wrap: pretty; }
+html[data-theme="reading"] .content blockquote:not(.callout) {
+  padding: .55em .9em;
+  border-radius: 0 4px 4px 0;
+}

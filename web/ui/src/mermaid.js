@@ -4,6 +4,7 @@
 import { esc } from './util.js';
 import { stateTransitions } from './chart-elements.js';
 import { renderChart } from './charts.js';
+import { diagramThemeKey } from './appearance.js';
 
 let loading = null;
 let configKey = '';
@@ -238,7 +239,7 @@ function errorHtml(e, syntax) {
 
 function pageKey() {
   const { theme, scheme } = document.documentElement.dataset;
-  return (theme || 'postil') + '|' + (scheme || 'light');
+  return diagramThemeKey(theme || 'postil', scheme || 'light');
 }
 
 async function ganttAxis(mm, code) {
@@ -344,7 +345,7 @@ async function renderOne(block, key, scheme) {
 
 /** 返回本次实际替换过内容的块，供正在查找或查看大图的视图更新引用。 */
 export function renderMermaidBlocks(list, theme, scheme, retry = false) {
-  const key = theme + '|' + scheme;
+  const key = diagramThemeKey(theme, scheme);
   const changed = [];
   const pending = [];
   if (pageKey() === key) {
@@ -400,7 +401,7 @@ export function mermaidIdle() { return chain; }
 /** 在同一队列生成可独立显示的标签，保留阅读器已经绘制的版本。 */
 export function renderMermaidVector(block, theme, scheme) {
   const original = sourceOf(block);
-  const code = cache.get(theme + '|' + scheme + '|' + original)?.issue?.fixed || original;
+  const code = cache.get(diagramThemeKey(theme, scheme) + '|' + original)?.issue?.fixed || original;
   const id = 'postil-mm-' + (++seq);
   const job = chain.then(async () => {
     const mm = await ensureMermaid();

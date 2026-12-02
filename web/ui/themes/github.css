@@ -1,0 +1,52 @@
+/* GitHub 风：冷灰底色、蓝色链接、细分隔线和清晰的代码与表格。 */
+:root:where([data-theme="github"]) {
+  --bg: #ffffff; --fg: #232b35; --muted: #586575; --border: #d8e0e8;
+  --heading: #192431; --strong: #192431; --accent: #185bb5; --accent-soft: #ecf4ff; --accent-strong: #124d99; --link: #155ab1;
+  --code-bg: #f4f7fa; --code-fg: #232b35; --ic-bg: #edf1f6; --ic-fg: #283b53; --ic-border: #dee5ed;
+  --th-bg: #eef3f8; --th-fg: #192431; --table-border: #d8e0e8; --table-stripe: #f6f8fb; --row-hover: #edf4fc;
+  --quote-bg: transparent; --quote-border: #b9c7d6; --quote-fg: #536173; --diagram-bg: #ffffff;
+  --mark-bg: #faeba9; --selection: #cce2ff; --hover: rgba(25, 52, 89, .07);
+  --toc-bg: #f5f7fa; --ui-bg: rgba(255, 255, 255, .92); --ui-solid: #ffffff; --ui-border: #d8e0e8;
+  --shadow: 0 6px 24px rgba(25, 52, 89, .13);
+  --find-bg: #ffe58a; --find-cur-bg: #ff9d3d; --flash-bg: rgba(24, 91, 181, .16); --lb-bg: rgba(245, 247, 250, .97);
+  --c-note: #185bb5; --c-note-bg: #eef5ff; --c-tip: #1a704d; --c-tip-bg: #edf7f0;
+  --c-important: #674ab2; --c-important-bg: #f4f0fb; --c-warn: #895905; --c-warn-bg: #fcf5e5;
+  --c-danger: #ab283e; --c-danger-bg: #fceff2; --c-success: #287238; --c-success-bg: #edf7ed;
+  --mm-dark: 0;
+  --mm-bg: #ffffff; --mm-text: #232b35; --mm-title: #192431; --mm-line: #586b81;
+  --mm-primary: #e7f1fe; --mm-primary-border: #3c76c0; --mm-primary-text: #1c3658;
+  --mm-secondary: #edf5ee; --mm-tertiary: #f4f7fa;
+  --mm-cluster-bg: #f5f7fa; --mm-cluster-border: #aabacc; --mm-label-bg: #ffffff;
+  --mm-note-bg: #fcf5e5; --mm-note-border: #b98b3b; --mm-note-text: #4b3510;
+  --mm-pie1: #3271c8; --mm-pie2: #33866a; --mm-pie3: #b87d25; --mm-pie4: #7959bf;
+  --mm-pie5: #bd4c5e; --mm-pie6: #2a84a4; --mm-pie7: #637991; --mm-pie8: #a18b32;
+}
+:root:where([data-theme="github"][data-scheme="dark"]) {
+  --bg: #141920; --fg: #d7dfe8; --muted: #a3afbe; --border: #34404e;
+  --heading: #edf3f9; --strong: #edf3f9; --accent: #79aff6; --accent-soft: #202e43; --accent-strong: #a4cbfb; --link: #85b9fc;
+  --code-bg: #181f29; --code-fg: #d7dfe8; --ic-bg: #253243; --ic-fg: #becef0; --ic-border: #36465a;
+  --th-bg: #222d3b; --th-fg: #edf3f9; --table-border: #354455; --table-stripe: #1a222c; --row-hover: #233044;
+  --quote-bg: transparent; --quote-border: #46576c; --quote-fg: #aabbce; --diagram-bg: #171e28;
+  --mark-bg: #5d4d1b; --selection: #2e476b; --hover: rgba(192, 217, 253, .1);
+  --toc-bg: #10161d; --ui-bg: rgba(28, 37, 48, .94); --ui-solid: #1c2530; --ui-border: #36465a;
+  --shadow: 0 8px 28px rgba(0, 0, 0, .5);
+  --find-bg: #795d16; --find-cur-bg: #ffad60; --flash-bg: rgba(121, 175, 246, .2); --lb-bg: rgba(16, 22, 29, .97);
+  --c-note: #85b9fc; --c-note-bg: #1b2b43; --c-tip: #65c6a0; --c-tip-bg: #182e29;
+  --c-important: #bcabf4; --c-important-bg: #2a2540; --c-warn: #eab370; --c-warn-bg: #33291d;
+  --c-danger: #fc96a4; --c-danger-bg: #38202a; --c-success: #82cf8e; --c-success-bg: #1c3025;
+  --mm-dark: 1;
+  --mm-bg: #171e28; --mm-text: #d7dfe8; --mm-title: #edf3f9; --mm-line: #9aadc4;
+  --mm-primary: #253954; --mm-primary-border: #79aff6; --mm-primary-text: #edf3f9;
+  --mm-secondary: #203a35; --mm-tertiary: #1d2632;
+  --mm-cluster-bg: #151b24; --mm-cluster-border: #4a5f77; --mm-label-bg: #171e28;
+  --mm-note-bg: #392c1c; --mm-note-border: #c7954d; --mm-note-text: #f7dfbb;
+  --mm-pie1: #79aff6; --mm-pie2: #65c6a0; --mm-pie3: #eab370; --mm-pie4: #bcabf4;
+  --mm-pie5: #fc96a4; --mm-pie6: #74c8e1; --mm-pie7: #acb9ca; --mm-pie8: #d6ba66;
+}
+
+html[data-theme="github"] .content :is(h1, h2) {
+  padding-bottom: .34em;
+  border-bottom: 1px solid var(--border);
+}
+html[data-theme="github"] .content blockquote:not(.callout) { padding-block: .2em; border-radius: 0; }
+html[data-theme="github"] .code-head { background: var(--th-bg); }

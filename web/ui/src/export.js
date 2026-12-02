@@ -7,7 +7,7 @@
 // 所有导出默认不包含批注标记、批注栏、查找高亮、光标块及界面元素（PRD F8-11）
 import { invoke, log } from './ipc.js';
 import { el, esc, basename, nextFrame, toast, textWalker } from './util.js';
-import { appearance } from './appearance.js';
+import { applyAppearance, enableCustomCss, fontOverridesCss } from './appearance.js';
 import { renderMermaidBlocks, mermaidIdle, renderMermaidVector } from './mermaid.js';
 import { clearPaint as clearCommentPaint } from './rail.js';
 import { exportWikiLinks } from './wiki.js';
@@ -135,6 +135,28 @@ async function fetchText(url) {
   const r = await fetch(url);
   if (!r.ok) throw new Error(`读取资源失败：${url}（HTTP ${r.status}）`);
   return r.text();
+}
+
+const exportedFontData = new Map();
+
+/** 单文件 HTML 自带当前字体栈引用的内置字体。系统字体仍由接收端自行回落。 */
+async function inlineReadingFonts() {
+  const root = getComputedStyle(document.documentElement);
+  const families = ['--font-body', '--font-heading', '--font-mono']
+    .flatMap(prop => root.getPropertyValue(prop).split(','))
+    .map(name => name.trim().replace(/^["']|["']$/g, '').toLowerCase());
+  const css = await fetchText('themes/fonts.css');
+  const faces = css.match(/@font-face\s*\{[^}]+\}/g) || [];
+  const selected = faces.filter(face => {
+    const name = /font-family:\s*([^;]+);/.exec(face)[1].replace(/^["']|["']$/g, '');
+    return families.includes(name.toLowerCase());
+  });
+  const inlined = await Promise.all(selected.map(async face => {
+    const src = /url\(\.\.\/(fonts\/[\w.-]+\.woff2)\)/.exec(face);
+    const data = await urlToDataUrl(src[1], exportedFontData, 'font/woff2');
+    return face.replace(src[0], `url(${data})`);
+  }));
+  return inlined.join('\n');
 }
 
 /** 属于本机资源（离线 HTML 和 Word 剪贴板无法访问 asset.localhost / blob:） */
@@ -275,7 +297,7 @@ function missingImageEl(img, inline = false) {
 }
 
 // ---------- 通用：导出前准备（浅色、全篇图表、清除高亮与界面浮层） ----------
-async function prepareForExport(v, hooks = {}, range = null) {
+async function prepareForExport(v, hooks = {}, range = null, useCustomCss = true) {
   const docEl = document.documentElement;
   const theme = docEl.dataset.theme || 'postil';
   const origTitle = document.title;
@@ -325,6 +347,8 @@ async function prepareForExport(v, hooks = {}, range = null) {
   v.marks.detach(true);
   v.el.classList.add('export-target');
   docEl.classList.add('export-prepare');
+  if (!useCustomCss) enableCustomCss(false);
+  docEl.dataset.theme = theme;
   docEl.dataset.scheme = 'light';
 
   let restored = false;
@@ -338,8 +362,8 @@ async function prepareForExport(v, hooks = {}, range = null) {
     docEl.classList.remove('export-capture', 'export-prepare');
     if (hooks.restoreTitle) hooks.restoreTitle();
     else document.title = origTitle;
-    docEl.dataset.theme = appearance.theme;
-    docEl.dataset.scheme = appearance.scheme;
+    if (!useCustomCss) enableCustomCss(true);
+    applyAppearance();
     if (!v.disposed) {
       if (v.visible()) {
         v.read.scrollTop = origReadTop;
@@ -1009,14 +1033,16 @@ function safeStyleText(css) {
 }
 
 export async function buildExportHtml(v, hooks = {}, output = null) {
-  const restore = await prepareForExport(v, hooks);
+  const restore = await prepareForExport(v, hooks, null, false);
   try {
     if (v.disposed) return null;
     const theme = document.documentElement.dataset.theme;
-    const [base, themeCss, printCss] = await Promise.all([
+    const fontOverrides = fontOverridesCss();
+    const [base, themeCss, printCss, readingFonts] = await Promise.all([
       fetchText('themes/base.css'),
       fetchText(`themes/${theme}.css`),
       fetchText('themes/print.css'),
+      inlineReadingFonts(),
     ]);
     if (v.disposed) return null;
     const clone = v.content.cloneNode(true);
@@ -1050,7 +1076,7 @@ export async function buildExportHtml(v, hooks = {}, output = null) {
       `<html lang="zh-CN" data-theme="${esc(theme)}" data-scheme="light">\n<head>\n<meta charset="utf-8">\n` +
       '<meta name="viewport" content="width=device-width, initial-scale=1">\n' +
       `<meta name="generator" content="Postil">\n<title>${esc(title)}</title>\n` +
-      `<style>\n${safeStyleText(katexCss)}\n${safeStyleText(base)}\n${safeStyleText(themeCss)}\n${safeStyleText(EXPORT_HTML_EXTRA_CSS)}\n${safeStyleText(printCss)}\n</style>\n</head>\n` +
+      `<style>\n${[katexCss, readingFonts, base, themeCss, fontOverrides, EXPORT_HTML_EXTRA_CSS, printCss].map(safeStyleText).join('\n')}\n</style>\n</head>\n` +
       `<body class="exported${toc ? ' has-toc' : ''}">\n` +
       (toc ? `<nav class="postil-toc" aria-label="目录"><div class="toc-head">目录</div><div class="toc-body">\n${toc}\n</div></nav>\n` : '') +
       `<main class="postil-main"><article class="content">\n${clone.innerHTML}\n</article></main>\n` +

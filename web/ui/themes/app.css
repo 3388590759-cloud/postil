@@ -409,6 +409,9 @@ body.side-resizing, body.side-resizing * { cursor: col-resize !important; user-s
   background: var(--bg); color: var(--fg); font: 13px var(--font-mono);
 }
 .dlg-input:focus { border-color: var(--accent); }
+.appearance-fonts { display: grid; gap: 10px; }
+.appearance-font-field { display: grid; gap: 4px; }
+.appearance-font-field .dlg-input { margin: 0; }
 .dlg.wide { width: min(760px, calc(100vw - 32px)); }
 .dlg.wide .dlg-detail { white-space: pre-wrap; font-size: 12px; }
 .dlg-body {

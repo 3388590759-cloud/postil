@@ -1,13 +1,14 @@
-"""F12 主题与外观（0.5 范围 ◐ 默认主题）端到端测试：
+"""F12 主题与外观端到端测试：
 1. F12-01 / F12-02 默认主题 Postil 与版式尺度：正文 14px / 行高 1.625，H1–H6 20/18/16/14px、字重 550/450，代码 13px，正文最大宽度 860px 且可设置
 2. F12-03 表格：宽度不超过正文；放不下时在容器里横向滚动、两侧滚动阴影随滚动位置切换；短内容不折行；冻结首列；分屏、窄窗口时重新判断
 3. F12-04 图表：Mermaid 按自然尺寸显示、绝不放大，比正文宽时等比缩小；高图和缩得太小的图提示点击看大图；图里文字 14px
 4. F12-06 明暗：跟随系统 / 亮色 / 暗色，Mermaid、代码高亮、源码编辑器一起切换；标题栏和 WebView 跟着切换；所有窗口同步；重启后保持
 5. 外观菜单（主题、明暗、正文宽度、冻结首列）；导出与打印不带滚动阴影和提示
-6. F12-09 视觉回归：样例文档集（tests/samples/visual）× 主题（postil、report）× 亮暗，逐屏截图拼成整篇，与基线比较
+6. F12-05 / F12-07 / F12-08 四套主题、CSS 文件热重载、内置及自定义字体
+7. F12-09 视觉回归：5 篇样例 × 四套主题 × 亮暗，逐屏截图拼成整篇，与基线比较
 
 基线默认放在 %LOCALAPPDATA%\\PostilTests\\visual-baseline（工程外；字体渲染随机器不同，基线按机器生成）。
-首套 20 张基线由 V0.4.10 的脚本和便携包生成；候选包使用同机已有基线比较，核对 compared=20、created=0。
+视觉改动检查后用 --update-baseline 更新同机基线。发布包使用该基线复验，核对 compared=40、created=0。
 
 用法：
   python -X utf8 tests/e2e/test_f12.py [--exe host/target/release/postil.exe] [--work <临时目录>]
@@ -34,6 +35,7 @@ from driver import ROOT, SAMPLES, Postil, wait_for  # noqa: E402
 
 VISUAL = SAMPLES / "visual"
 DOCS = sorted(VISUAL.glob("*.md"))
+THEMES = ("postil", "github", "reading", "report")
 RESULTS: list[tuple[str, bool, str]] = []
 METRICS: dict = {}
 WORK = Path(tempfile.gettempdir())
@@ -107,6 +109,7 @@ def open_doc(page, name: str):
 
 
 def draw_all(page):
+    page.evaluate("() => window.__postil.mgr.active().view.wikiReady")
     page.evaluate("() => window.__postil.drawAllDiagrams()")
     page.evaluate("() => document.fonts.ready.then(() => true)")
     time.sleep(0.35)
@@ -150,14 +153,14 @@ def t_scale(app: Postil):
       return { p: st(':scope > p'), h1: st('h1'), h2: st('h2'), h3: st('h3'), h4: st('h4'), h5: st('h5'), h6: st('h6'), code: st('p code'), li: st('li') };
     }""")
     assert m["p"]["fs"] == "14px" and m["p"]["lh"] == "22.75px", m["p"]
-    assert m["p"]["ff"].startswith('"Microsoft YaHei UI"'), m["p"]["ff"]
+    assert m["p"]["ff"].startswith('Inter, "Microsoft YaHei UI"'), m["p"]["ff"]
     assert [m[h]["fs"] for h in ("h1", "h2", "h3", "h4", "h5", "h6")] == ["20px", "18px", "16px", "14px", "14px", "14px"], m
     assert [m[h]["fw"] for h in ("h1", "h2", "h3", "h4", "h5", "h6")] == ["550", "550", "550", "550", "450", "450"], m
     assert abs(float(m["code"]["fs"][:-2]) - 13) < 0.1, m["code"]
     assert m["p"]["w"] == 860, m["p"]
     open_doc(page, "03-代码与公式.md")
     pre = page.evaluate("() => { const e = window.__postil.mgr.active().view.content.querySelector('.code-body pre'); const s = getComputedStyle(e); return [s.fontSize, s.fontFamily]; }")
-    assert pre[0] == "13px" and pre[1].startswith('"Cascadia Mono"'), pre
+    assert pre[0] == "13px" and pre[1].startswith('"JetBrains Mono"'), pre
     # 编辑器的代码字号一致
     page.evaluate("() => window.__postil.setMode('source')")
     wait_for(lambda: page.evaluate("() => !!document.querySelector('.doc.active .cm-content')"), what="编辑器")
@@ -176,7 +179,9 @@ def t_width(app: Postil):
     page.evaluate("() => window.__postil.run('appearance')")
     items = page.evaluate("() => [...document.querySelectorAll('#menu .menu-item')].map((x) => ({ t: x.querySelector('.menu-text').textContent, on: x.classList.contains('checked') }))")
     names = [i["t"] for i in items]
-    assert names == ["Postil", "正式报告", "跟随系统", "亮色", "暗色", "较窄（720px）", "标准（860px）", "较宽（1040px）", "自定义…", "冻结表格首列"], names
+    assert names == ["Postil", "GitHub 风", "长文阅读", "正式报告", "跟随系统", "亮色", "暗色",
+                     "较窄（720px）", "标准（860px）", "较宽（1040px）", "自定义…", "冻结表格首列",
+                     "字体…", "自定义 CSS…"], names
     assert [i["t"] for i in items if i["on"]] == ["Postil", "跟随系统", "标准（860px）"], items
     page.click("#menu .menu-item:has-text('较宽（1040px）')")
     wait_for(lambda: abs(width() - 1040) < 0.5, what="正文 1040px")
@@ -214,7 +219,7 @@ def t_tables(app: Postil):
       lo: getComputedStyle(w, '::before').opacity, ro: getComputedStyle(w, '::after').opacity, sl: w.scrollLeft, max: w.scrollWidth - w.clientWidth }}; }}""")  # noqa: E731
     s0 = wait_for(lambda: (lambda s: s if s["ro"] == "1" else None)(sh()), what="右侧阴影")
     assert not s0["l"] and s0["r"] and s0["lo"] == "0", s0
-    page.evaluate(f"() => {{ ({sel})().scrollLeft = 120; }}")
+    page.evaluate(f"() => {{ const w = ({sel})(); w.scrollLeft = (w.scrollWidth - w.clientWidth) / 2; }}")
     s1 = wait_for(lambda: (lambda s: s if s["l"] and s["lo"] == "1" else None)(sh()), what="两侧阴影")
     assert s1["r"], s1
     page.evaluate(f"() => {{ const w = ({sel})(); w.scrollLeft = w.scrollWidth; }}")
@@ -304,7 +309,7 @@ def t_diagrams(app: Postil):
     draw_all(page)
     info = page.evaluate("""() => {
       const v = window.__postil.mgr.active().view;
-      return [...v.content.querySelectorAll('.mermaid-block')].map((b) => {
+      return [...v.content.querySelectorAll('.mermaid-block:not([data-chart])')].map((b) => {
         const svg = b.querySelector('.mermaid-svg svg');
         if (!svg) return { err: !!b.querySelector('.mermaid-error') };
         const r = svg.getBoundingClientRect(), cs = getComputedStyle(b);
@@ -421,27 +426,154 @@ def t_system(app: Postil):
     return "跟随 / 不跟随"
 
 
-@case("F12-05（0.5 部分）主题切换：外观菜单选“正式报告”，按共用尺度显示（H1 可 +1px），图表按新主题重画；切回 Postil")
+@case("F12-05 四套主题：菜单可切换，亮暗图表配色与字号正确，表格和图宽受版心约束")
 def t_theme(app: Postil):
     page = main_page(app)
+    set_viewport(page, 900)
+    colors = set()
+    names = {"postil": "Postil", "github": "GitHub 风", "reading": "长文阅读", "report": "正式报告"}
+    try:
+        for theme in THEMES:
+            page.evaluate("() => window.__postil.run('appearance')")
+            page.locator("#menu").get_by_text(names[theme], exact=True).click()
+            wait_for(lambda: appearance(page)["theme"] == theme, what=names[theme])
+            open_doc(page, "01-排版.md")
+            fs = page.evaluate("""() => {
+                const c = __postil.mgr.active().view.content;
+                return ['h1', 'h2', ':scope > p'].map(s => getComputedStyle(c.querySelector(s)).fontSize);
+            }""")
+            assert fs == {
+                "postil": ["20px", "18px", "14px"], "github": ["20px", "18px", "14px"],
+                "reading": ["21px", "19px", "16px"], "report": ["21px", "18px", "14px"],
+            }[theme], (theme, fs)
+            open_doc(page, "02-表格.md")
+            page.evaluate("() => document.fonts.ready.then(() => true)")
+            lay = layout_ok(page)
+            assert not lay["out"] and all(t["scroll"] == t["need"] for t in lay["tables"]), (theme, lay)
+            open_doc(page, "04-图表.md")
+            for scheme in ("light", "dark"):
+                set_ap(page, scheme=scheme)
+                key = theme + "|" + scheme
+                fill = wait_for(lambda: page.evaluate("""key => {
+                    const b = __postil.mgr.active().view.content.querySelector('.mermaid-block');
+                    const node = b.querySelector('.node rect');
+                    return node && b.dataset.rendered === key ? getComputedStyle(node).fill : '';
+                }""", key), what=f"{key} 图表重画")
+                assert fill not in colors, (key, fill)
+                colors.add(fill)
+    finally:
+        set_ap(page, scheme="system", theme="postil")
+    return f"{len(colors)} 套图表配色"
+
+
+@case("F12-07 自定义 CSS：设置校验、两窗口同步、覆盖写入、原子替换、删除重建、停用与离线导出")
+def t_custom_css(app: Postil):
+    page = main_page(app)
+    set_ap(page, scheme="light", theme="postil")
     open_doc(page, "04-图表.md")
-    draw_all(page)
-    page.evaluate("() => window.__postil.run('appearance')")
-    page.click("#menu .menu-item:has-text('正式报告')")
-    wait_for(lambda: appearance(page)["theme"] == "report", what="正式报告")
-    assert page.evaluate("() => document.documentElement.dataset.theme") == "report"
-    fs = page.evaluate("() => { const c = window.__postil.mgr.active().view.content; return [getComputedStyle(c.querySelector('h1')).fontSize, getComputedStyle(c.querySelector('h2')).fontSize, getComputedStyle(c.querySelector(':scope > p')).fontSize]; }")
-    assert fs == ["21px", "18px", "14px"], fs
-    wait_for(lambda: page.evaluate("() => window.__postil.mgr.active().view.content.querySelector('.mermaid-block').dataset.rendered").startswith("report|"), what="按报告主题重画")
-    open_doc(page, "02-表格.md")
-    th = page.evaluate("() => getComputedStyle(window.__postil.mgr.active().view.content.querySelector('thead th')).backgroundColor")
-    assert th in ("rgb(31, 58, 95)", "rgb(38, 68, 106)"), th
-    lay = layout_ok(page)
-    assert not lay["out"] and all(t["scroll"] == t["need"] for t in lay["tables"]), lay
-    page.evaluate("() => window.__postil.run('appearance')")
-    page.click("#menu .menu-item:has-text('Postil')")
-    wait_for(lambda: appearance(page)["theme"] == "postil", what="切回 Postil")
-    return f"报告主题标题 {fs[0]}/{fs[1]}"
+    css = app.data_dir / "我的外观.CSS"
+    css.write_text(":root { --fs-body: 17px; --fg: #164264; --mm-primary: #f5ce69; }", encoding="utf-8-sig")
+
+    def open_dialog():
+        page.evaluate("() => __postil.run('appearance')")
+        page.locator("#menu").get_by_text("自定义 CSS…", exact=True).click()
+        return page.locator(".dlg-custom-css")
+
+    def expect_property(prop, value, *pages):
+        for p in pages:
+            p.wait_for_function("([key,want]) => getComputedStyle(document.documentElement).getPropertyValue(key).trim() === want",
+                                arg=[prop, value], timeout=8000)
+
+    dialog = open_dialog()
+    dialog.locator("input").fill("not-a-stylesheet.txt")
+    dialog.locator('[data-id="ok"]').click()
+    dialog.get_by_text("请选择 .css 文件或清空路径").wait_for()
+    dialog.locator("input").fill(css.name)
+    dialog.locator('[data-id="ok"]').click()
+    dialog.wait_for(state="detached")
+    page.evaluate("() => __postil.run('newWindow')")
+    other = next(p for p in app.windows(2).values() if p != page)
+    try:
+        expect_property("--fs-body", "17px", page, other)
+        assert app.read_json("settings.json")["appearance"]["customCss"] == css.name
+        css.write_text(":root { --fs-body: 15px; --fg: #164264; --mm-primary: #f5ce69; }", encoding="utf-8-sig")
+        expect_property("--fs-body", "15px", page, other)
+        temp = css.with_suffix(".tmp")
+        temp.write_text(":root { --fs-body: 18px; --mm-primary: #69cef5; --custom-proof: kept-local; }", encoding="utf-8")
+        temp.replace(css)
+        expect_property("--fs-body", "18px", page, other)
+        chart = page.locator(".doc.active .mermaid-block").first
+        wait_for(lambda: chart.locator(".node rect").first.evaluate("el => getComputedStyle(el).fill") == "rgb(105, 206, 245)",
+                 what="自定义 Mermaid 配色热重载")
+        html = page.evaluate("() => __postil.buildExportHtml()")
+        assert "kept-local" not in html and 'data-rendered="postil|light"' in html
+        expect_property("--fs-body", "18px", page, other)
+
+        css.write_bytes(b"\xff\xff")
+        expect_property("--fs-body", "14px", page, other)
+        dlg = open_dialog()
+        dlg.get_by_text("自定义 CSS 必须使用 UTF-8 编码").wait_for()
+        dlg.locator('[data-id="cancel"]').click()
+        css.unlink()
+        css.write_text(":root { --fs-body: 16px; }", encoding="utf-8")
+        expect_property("--fs-body", "16px", page, other)
+        css.unlink()
+        expect_property("--fs-body", "14px", page, other)
+        css.write_text(":root { --fs-body: 19px; }", encoding="utf-8")
+        expect_property("--fs-body", "19px", page, other)
+        open_dialog().locator('[data-id="clear"]').click()
+        expect_property("--fs-body", "14px", page, other)
+        assert app.read_json("settings.json")["appearance"]["customCss"] == ""
+    finally:
+        page.evaluate("() => __postil.setSettings({appearance:{customCss:'',scheme:'system'}})")
+        other.evaluate("() => __postil.run('closeTab')")
+        app.windows(1)
+
+
+@case("F12-08 内置字体离线载入，字体设置分别作用于正文、标题、代码和源码编辑器")
+def t_fonts(app: Postil):
+    page = main_page(app)
+    set_ap(page, theme="reading")
+    open_doc(page, "01-排版.md")
+    content = page.locator(".doc.active .content")
+    try:
+        content.locator(":scope > p").first.evaluate("() => document.fonts.ready")
+        cdp = cdp_of(page)
+        cdp.send("DOM.enable")
+        cdp.send("CSS.enable")
+        root = cdp.send("DOM.getDocument")["root"]["nodeId"]
+        node = cdp.send("DOM.querySelector", {"nodeId": root, "selector": ".doc.active .content > p:nth-of-type(2)"})["nodeId"]
+        fonts = cdp.send("CSS.getPlatformFontsForNode", {"nodeId": node})["fonts"]
+        assert any(f["isCustomFont"] and "Source Serif 4" in f["familyName"] for f in fonts), fonts
+        assert any(not f["isCustomFont"] and f["glyphCount"] for f in fonts), fonts
+
+        page.evaluate("() => __postil.run('appearance')")
+        page.locator("#menu").get_by_text("字体…", exact=True).click()
+        dlg = page.locator(".dlg-appearance-fonts")
+        dlg.get_by_label("正文字体").fill("Inter")
+        dlg.get_by_label("标题字体").fill("Georgia")
+        dlg.get_by_label("代码字体").fill("Consolas")
+        dlg.locator('[data-id="ok"]').click()
+        first_family = """el => getComputedStyle(el).fontFamily.split(',')[0].replaceAll('"', '').trim()"""
+        page.wait_for_function(f"""() => ({first_family})(document.querySelector('.doc.active .content')) === 'Inter'""")
+        assert content.locator("h1").evaluate(first_family) == "Georgia"
+        assert content.locator("p code").first.evaluate(first_family) == "Consolas"
+        page.evaluate("() => __postil.setMode('split')")
+        editor = page.locator(".doc.active .cm-scroller")
+        editor.wait_for()
+        assert editor.evaluate(first_family) == "Consolas"
+        page.evaluate("() => __postil.setMode('read')")
+
+        html = page.evaluate("() => __postil.buildExportHtml()")
+        assert 'data-theme="reading"' in html and 'data:font/woff2;base64,' in html
+        assert '--user-font-heading: "Georgia"' in html and 'url(../fonts/' not in html
+        prefs = app.read_json("settings.json")["appearance"]
+        assert (prefs["bodyFont"], prefs["headingFont"], prefs["codeFont"]) == ("Inter", "Georgia", "Consolas")
+    finally:
+        page.evaluate("""() => {
+            __postil.setMode('read');
+            return __postil.setSettings({appearance:{bodyFont:'',headingFont:'',codeFont:'',theme:'postil'}});
+        }""")
 
 
 @case("导出与打印：单文件 HTML 用当前主题和浅色、不带滚动阴影和看大图提示；暗色下导出后恢复暗色；打印时隐藏提示和阴影")
@@ -478,10 +610,13 @@ def t_export(app: Postil):
     return "HTML / 打印"
 
 
-@case("外观设置重启后保持：暗色、正式报告、宽度 1000 在启动时就生效")
+@case("外观设置重启后保持：暗色、正式报告、宽度 1000、自定义 CSS 和字体")
 def t_restart(app: Postil, docs: list[str]):
     page = main_page(app)
     set_ap(page, scheme="dark", theme="report", contentWidth=1000)
+    css = app.data_dir / "restart-theme.css"
+    css.write_text(":root { --fs-body: 18px; }", encoding="utf-8")
+    page.evaluate("css => __postil.setSettings({appearance:{customCss:css,codeFont:'Consolas'}})", str(css))
     time.sleep(0.6)
     app.kill()
     app.launch(*docs)
@@ -491,6 +626,12 @@ def t_restart(app: Postil, docs: list[str]):
     st = page.evaluate("() => [document.documentElement.dataset.theme, document.documentElement.dataset.scheme, getComputedStyle(document.documentElement).getPropertyValue('--user-content-max').trim()]")
     assert st == ["report", "dark", "1000px"], st
     assert win_themes(app, page) == {"Dark"}, app.debug_state(page)["windows"]
+    page.wait_for_function("""() => {
+      const css = getComputedStyle(document.documentElement);
+      return css.getPropertyValue('--fs-body').trim() === '18px' &&
+             css.getPropertyValue('--font-mono').includes('Consolas');
+    }""")
+    page.evaluate("() => __postil.setSettings({appearance:{customCss:'',codeFont:''}})")
     set_ap(page, scheme="system", theme="postil", contentWidth=860)
     return "重启后保持"
 
@@ -539,7 +680,7 @@ def diff_images(a: Image.Image, b: Image.Image) -> tuple[float, Image.Image | No
 
 
 def t_visual(app: Postil, baseline: Path, update: bool):
-    @case(f"F12-09 视觉回归：{len(DOCS)} 篇样例 × 2 主题 × 亮暗，逐屏截图拼成整篇与基线比较（像素差 > {PIXEL_TOL} 的比例 ≤ {DIFF_RATIO:.1%}）")
+    @case(f"F12-09 视觉回归：{len(DOCS)} 篇样例 × {len(THEMES)} 套主题 × 亮暗，逐屏截图拼成整篇与基线比较（像素差 > {PIXEL_TOL} 的比例 ≤ {DIFF_RATIO:.1%}）")
     def run():
         page = main_page(app)
         set_viewport(page, VIEW_W, VIEW_H)
@@ -549,7 +690,7 @@ def t_visual(app: Postil, baseline: Path, update: bool):
         baseline.mkdir(parents=True, exist_ok=True)
         created, compared, changed = [], [], []
         stable = None
-        for theme in ("postil", "report"):
+        for theme in THEMES:
             for scheme in ("light", "dark"):
                 set_ap(page, theme=theme, scheme=scheme)
                 for d in DOCS:
@@ -785,7 +926,8 @@ def main():
         page = main_page(app)
         Postil.wait_loaded(page)
         page.evaluate("() => window.__postil.toggleSidebar(false)")
-        for t in (t_scale, t_width, t_tables, t_freeze, t_relayout, t_diagrams, t_scheme, t_system, t_theme, t_export,
+        for t in (t_scale, t_width, t_tables, t_freeze, t_relayout, t_diagrams, t_scheme, t_system, t_theme,
+                  t_custom_css, t_fonts, t_export,
                   t_review_tables, t_review_diagrams, t_review_settings_pixels, t_settings_overlap):
             t(app)
             if not app.alive():

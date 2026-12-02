@@ -1,9 +1,10 @@
 // Postil 窗口入口：启动、快捷键、状态栏、菜单、来自 Rust 的事件
 import { invoke, on, report, label } from './ipc.js';
-import { $, basename, toast, fmtInt, pathKey } from './util.js';
+import { $, basename, el, toast, fmtInt, pathKey } from './util.js';
 import { TabManager } from './tabs.js';
 import {
   appearance, onAppearance, forceScheme, THEMES, SCHEMES, WIDTH_PRESETS, WIDTH_MIN, WIDTH_MAX, WIDTH_DEFAULT, themeLabel, schemeLabel,
+  customCssError, refreshCustomCss,
 } from './appearance.js';
 import { showMenu, closeMenu } from './menu.js';
 import { Sidebar } from './sidebar.js';
@@ -92,14 +93,18 @@ const sidebar = new Sidebar($('#sidebar'), {
   },
 });
 
-// ---------- 外观（F12）：主题、明暗、正文宽度、冻结表格首列（appearance.js 落到页面上） ----------
+// ---------- 外观（F12） ----------
 onAppearance((c) => {
+  if (document.documentElement.classList.contains('export-prepare')) return;
+  if (c.diagrams) reading.refreshAppearance();
   for (const t of mgr.tabs) {
     if (!t.view || !t.view.data) continue;
     // 主题或明暗变了：Mermaid 图按新配色重画（视口附近的马上画，其余进入视口时再画）
     if (c.diagrams) t.view.rerenderDiagrams();
-    // 正文宽度、冻结首列变了：重新判断宽表格（后台标签再显示时会自己判断）
-    if (c.layout && t.view.visible()) t.view.markLayout();
+    if (c.layout && t.view.visible()) {
+      t.view.map.invalidate();
+      t.view.markLayout();
+    }
   }
 });
 
@@ -122,7 +127,65 @@ async function widthDialog() {
   if (r.id === 'ok') setAppearance({ contentWidth: Number(r.value.trim()) }, `正文宽度：${Number(r.value.trim())}px`);
 }
 
-/** 外观菜单：主题、明暗、正文宽度、冻结表格首列（设置所有窗口同步） */
+async function fontDialog() {
+  const body = el('div', 'appearance-fonts');
+  const choices = el('datalist', '', { id: 'appearance-font-choices' });
+  for (const family of ['Inter', 'Source Serif 4', 'JetBrains Mono']) {
+    choices.append(el('option', '', { value: family }));
+  }
+  body.append(choices);
+  const fields = [['bodyFont', '正文字体'], ['headingFont', '标题字体'], ['codeFont', '代码字体']].map(([key, text]) => {
+    const label = el('label', 'appearance-font-field', { text });
+    const input = el('input', 'dlg-input', {
+      type: 'text', list: choices.id, placeholder: '跟随主题', autocomplete: 'off', spellcheck: 'false', maxlength: '120',
+    });
+    const initial = settings.appearance[key];
+    input.value = initial;
+    label.append(input);
+    body.append(label);
+    return { key, input, initial };
+  });
+  const action = await choose({
+    kind: 'appearance-fonts', title: '字体',
+    message: '可使用内置字体或输入本机字体名称。留空时跟随主题。', body,
+    buttons: [{ id: 'cancel', label: '取消' }, { id: 'ok', label: '保存', primary: true }],
+  });
+  if (action !== 'ok') return;
+  const patch = {};
+  for (const { key, input, initial } of fields) {
+    const value = input.value.trim();
+    if (value !== initial) patch[key] = value;
+  }
+  if (Object.keys(patch).length) await setAppearance(patch, '字体设置已保存');
+}
+
+async function customCssDialog() {
+  const path = settings.appearance.customCss;
+  const result = await ask({
+    kind: 'custom-css', title: '自定义 CSS',
+    message: '指定一个 UTF-8 CSS 文件。保存该文件后，样式会自动刷新。相对路径以 Postil 数据目录为起点。',
+    detail: customCssError(),
+    input: {
+      value: path, placeholder: '文件路径，例如 theme.css',
+      validate: async value => {
+        try { await setSettings({ appearance: { customCss: value.trim() } }); return ''; }
+        catch (e) { return String(e); }
+      },
+    },
+    buttons: [
+      { id: 'clear', label: '停用', disabled: !path }, { id: 'browse', label: '选择文件…' },
+      { id: 'cancel', label: '取消' }, { id: 'ok', label: '保存', primary: true },
+    ],
+  });
+  if (result.id === 'clear') await setAppearance({ customCss: '' }, '已停用自定义 CSS');
+  if (result.id === 'browse') {
+    try {
+      const picked = await invoke('pick_custom_css');
+      if (picked) await setAppearance({ customCss: picked });
+    } catch (e) { toast(String(e), { error: true }); }
+  }
+}
+
 function appearanceMenu(at = $('#menu-btn'), opts = { align: 'right' }) {
   const a = appearance;
   const preset = WIDTH_PRESETS.some((w) => w.width === a.width);
@@ -142,6 +205,9 @@ function appearanceMenu(at = $('#menu-btn'), opts = { align: 'right' }) {
     { label: '自定义…', note: preset ? '' : `${a.width}px`, checked: !preset, action: () => widthDialog() },
     { sep: true },
     { label: '冻结表格首列', note: '宽表格横向滚动时', checked: a.freeze, action: () => setAppearance({ freezeFirstColumn: !a.freeze }) },
+    { sep: true },
+    { label: '字体…', action: fontDialog },
+    { label: '自定义 CSS…', note: customCssError() ? '读取失败' : (settings.appearance.customCss ? '已设置' : '关闭'), action: customCssDialog },
   ], at, opts);
 }
 
@@ -1337,6 +1403,7 @@ async function boot() {
       mgr.confirmCloseWindow();
     }),
     on('postil://settings', refreshSettings),
+    on('postil://custom-css', refreshCustomCss),
     on('postil://doc-saved', async (p) => { await ready; docSaved(p); }),
     on('postil://new-files', async (paths) => { await ready; newFiles(paths); }),
     on('postil://recent-changed', async () => {
