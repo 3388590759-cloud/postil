@@ -619,7 +619,7 @@ def t_restart(app: Postil, docs: list[str]):
     page.evaluate("css => __postil.setSettings({appearance:{customCss:css,codeFont:'Consolas'}})", str(css))
     time.sleep(0.6)
     app.kill()
-    app.launch(*docs)
+    app.launch(str(VISUAL.parent), *docs)
     page = main_page(app)
     set_viewport(page, 1300)
     Postil.wait_loaded(page)
@@ -697,6 +697,11 @@ def t_visual(app: Postil, baseline: Path, update: bool):
                     open_doc(page, d.name)
                     page.evaluate("() => window.__postil.setMode('read')")
                     draw_all(page)
+                    if d.name == "05-图片与其他.md":
+                        page.wait_for_function("""() => {
+                          const images = [...__postil.mgr.active().view.content.querySelectorAll('img')];
+                          return images.length === 2 && images.every(img => img.complete && img.naturalWidth > 0);
+                        }""")
                     time.sleep(0.3)
                     im = capture_doc(page)
                     name = f"{d.stem}-{theme}-{scheme}.png"
@@ -922,7 +927,7 @@ def main():
     docs = [str(d) for d in DOCS]
     print(f"exe：{app.exe}\n数据目录：{data}\n基线：{args.baseline}")
     try:
-        app.launch(*docs)
+        app.launch(str(VISUAL.parent), *docs)
         page = main_page(app)
         Postil.wait_loaded(page)
         page.evaluate("() => window.__postil.toggleSidebar(false)")
