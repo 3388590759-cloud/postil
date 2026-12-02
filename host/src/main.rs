@@ -261,6 +261,7 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::export_save_dialog,
             commands::export_write_html,
             commands::export_clipboard_rich,
+            commands::export_figure,
             commands::export_pdf,
             commands::export_capture_begin,
             commands::export_capture_end,

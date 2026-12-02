@@ -24,7 +24,7 @@ import { reviewMenu, openReview, templateDialog, storageMenu } from './handoff.j
 import { runAi, manageTemplates } from './ai_cli.js';
 import { useReveal } from './filetree.js';
 import {
-  copyRich, buildExportHtml, exportHtml, exportLongImage, exportPdf, exportDocx, printDocument,
+  copyRich, platformNames, exportFigure, buildExportHtml, exportHtml, exportLongImage, exportPdf, exportDocx, printDocument,
   useExportClipboard, usePrint, exportState,
 } from './export.js';
 import { shortcutsDialog, aiSetupDialog, aboutDialog, helpMenu } from './help.js';
@@ -828,6 +828,7 @@ function exportMenu(at = $('#export-btn'), opts = { align: 'right' }) {
   const sel = hasDocSelection(v);
   showMenu([
     { label: sel ? '复制选中内容为富文本' : '复制为富文本', note: 'Word / WPS', disabled: !doc, action: () => runCommand('copyRich') },
+    { label: '复制到平台…', note: sel ? '选中内容' : '全文', disabled: !doc, action: () => platformMenu(v, at, opts) },
     { label: '复制当前章节为长图', note: '可粘贴到微信', disabled: !doc, action: () => runCommand('copySectionImage') },
     { label: '复制全文为长图', kbd: 'Ctrl+Shift+I', disabled: !doc, action: () => runCommand('copyLongImage') },
     { sep: true },
@@ -838,6 +839,12 @@ function exportMenu(at = $('#export-btn'), opts = { align: 'right' }) {
     { sep: true },
     { label: '打印…', kbd: 'Ctrl+P', disabled: !doc, action: () => runCommand('print') },
   ], at, opts);
+}
+
+function platformMenu(v, at, opts) {
+  showMenu(Object.entries(platformNames).map(([id, name]) => ({
+    label: name, action: () => copyRich(v, exportHooks, id),
+  })), at, opts);
 }
 
 function runCommand(name) {
@@ -1174,6 +1181,20 @@ window.addEventListener('contextmenu', (e) => {
   const inDoc = v && v.data && !v.gated && v.content.contains(e.target);
   if (inDoc) {
     items.push({ label: hasDocSelection(v) ? '复制选中内容为富文本' : '复制全文为富文本', action: () => runCommand('copyRich') });
+    const point = { x: e.clientX, y: e.clientY };
+    items.push({ label: '复制到平台…', action: () => platformMenu(v, point) });
+    const figure = e.target.closest('.mermaid-block,table') || e.target.closest('svg:not(.katex svg)');
+    if (figure) {
+      const table = figure.matches('table');
+      const subject = table ? '表格' : '图表';
+      const revision = v.renderSeq;
+      const output = (format, save = false) => exportFigure(v, figure, format, save, revision, exportHooks);
+      for (const format of ['png', 'svg']) {
+        items.push({ label: `复制${subject}为 ${format.toUpperCase()}`, action: () => output(format) },
+          { label: `${subject}另存为 ${format.toUpperCase()}…`, action: () => output(format, true) });
+      }
+      if (table) items.push({ label: '复制表格为 TSV', action: () => output('tsv') });
+    }
   }
   const blk = inDoc && e.target.closest('[data-line]');
   if (blk) {
@@ -1218,6 +1239,10 @@ function topBlockOf(v, target) {
 }
 
 // ---------- 界面按钮 ----------
+// 鼠标按下时浏览器会清除正文选区；导出按钮及其两级菜单须能沿用原选区。
+document.addEventListener('mousedown', e => {
+  if (e.button === 0 && e.target.closest('#export-btn,#menu-btn,body > #menu') && hasDocSelection(activeView())) e.preventDefault();
+});
 $('#tab-new').addEventListener('click', () => runCommand('newTab'));
 $('#side-btn').addEventListener('click', () => runCommand('sidebar'));
 $('#menu-btn').addEventListener('click', mainMenu);

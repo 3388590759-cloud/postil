@@ -290,16 +290,12 @@ mod win_clip {
         }
     }
 
-    pub fn write_rich(hwnd: isize, html: &str, text: &str) -> Result<(), String> {
+    fn write_text(hwnd: isize, text: &str, extra: Option<(&str, Vec<u8>)>) -> Result<(), String> {
         let crlf = normalize_crlf(text);
         let u16s: Vec<u16> = crlf.encode_utf16().chain(std::iter::once(0)).collect();
         let u16_bytes = unsafe { std::slice::from_raw_parts(u16s.as_ptr() as *const u8, u16s.len() * 2) };
-        let mut cf = build_cf_html(html).into_bytes();
-        cf.push(0);
-        let fmt_html = unsafe { RegisterClipboardFormatW(wide("HTML Format").as_ptr()) };
-        if fmt_html == 0 {
-            return Err("注册 HTML Format 剪贴板格式失败".into());
-        }
+        let format = extra.as_ref().map(|(name, _)| unsafe { RegisterClipboardFormatW(wide(name).as_ptr()) });
+        if format == Some(0) { return Err("注册剪贴板格式失败".into()); }
         let owner = hwnd as HWND;
         if !open_retry(owner) {
             return Err("剪贴板正被其他程序占用，请重试".into());
@@ -309,11 +305,21 @@ mod win_clip {
                 return Err("清空剪贴板失败".into());
             }
             put_global(CF_UNICODETEXT as u32, u16_bytes)?;
-            put_global(fmt_html, &cf)?;
+            if let (Some(fmt), Some((_, data))) = (format, extra) { put_global(fmt, &data)?; }
             Ok(())
         })();
         unsafe { CloseClipboard() };
         res
+    }
+
+    pub fn write_rich(hwnd: isize, html: &str, text: &str) -> Result<(), String> {
+        let mut cf = build_cf_html(html).into_bytes();
+        cf.push(0);
+        write_text(hwnd, text, Some(("HTML Format", cf)))
+    }
+
+    pub fn write_figure_text(hwnd: isize, text: &str, svg: bool) -> Result<(), String> {
+        write_text(hwnd, text, svg.then(|| ("image/svg+xml", text.as_bytes().to_vec())))
     }
 
     pub fn write_image(hwnd: isize, w: u32, h: u32, rgba: &[u8], png: &[u8]) -> Result<(), String> {
@@ -368,6 +374,32 @@ pub fn clipboard_write_image<R: Runtime>(
         let _ = (window, w, h, rgba, png);
         Err("当前平台暂未实现原生图片剪贴板".into())
     }
+}
+
+/// 单张图表和表格共用复制/保存入口。PNG 剪贴板沿用长图的 DIB 和 PNG 双格式。
+pub fn output_figure<R: Runtime>(
+    window: &WebviewWindow<R>, source: &str, path: Option<&Path>, format: &str, data: &str,
+) -> Result<(), String> {
+    let bytes = match format {
+        "png" => base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| "PNG 数据无效")?,
+        "svg" | "tsv" => data.as_bytes().to_vec(),
+        _ => return Err("未知图表格式".into()),
+    };
+    if let Some(out) = path {
+        if format == "tsv" || !out.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(format)) {
+            return Err(format!("文件名应以 .{format} 结尾"));
+        }
+        if same_file::is_same_file(source, out).unwrap_or(false) { return Err("导出目标不能覆盖原文".into()); }
+        return crate::util::write_atomic(out, &bytes).map_err(|e| format!("图表写入失败：{e}"));
+    }
+    if format == "png" {
+        let (w, h, rgba) = decode_rgba(&bytes)?;
+        return clipboard_write_image(window, w, h, &rgba, &bytes);
+    }
+    #[cfg(windows)]
+    { win_clip::write_figure_text(crate::platform::hwnd_of(window).unwrap_or(0), data, format == "svg") }
+    #[cfg(not(windows))]
+    { Err("当前平台暂未实现原生图表剪贴板".into()) }
 }
 
 // =========================================================================

@@ -1035,6 +1035,8 @@ pub async fn export_save_dialog<R: Runtime>(
         "docx" => ("导出 Word", "Word 文档", &["docx"], "docx"),
         "pdf" => ("导出 PDF", "PDF 文档", &["pdf"], "pdf"),
         "png" => ("导出长图", "PNG 图片", &["png"], "png"),
+        "figure-png" => ("另存为 PNG", "PNG 图片", &["png"], "png"),
+        "figure-svg" => ("另存为 SVG", "SVG 矢量图", &["svg"], "svg"),
         _ => return None,
     };
     let (dir, name) = crate::export::default_export_target(&path, suffix.as_deref().unwrap_or(""), ext);
@@ -1065,6 +1067,15 @@ pub async fn export_write_html(path: String, html: String) -> Result<usize, Stri
 #[tauri::command]
 pub fn export_clipboard_rich<R: Runtime>(window: WebviewWindow<R>, html: String, text: String) -> Result<(), String> {
     crate::export::clipboard_write_rich(&window, &html, &text)
+}
+
+#[tauri::command]
+pub async fn export_figure<R: Runtime>(
+    window: WebviewWindow<R>, source: String, path: Option<String>, format: String, data: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::export::output_figure(&window, &source, path.as_deref().map(Path::new), &format, &data)
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// 导出 PDF（带书签，WebView2 CDP Page.printToPDF，F8-01）

@@ -102,7 +102,7 @@ def structure(path, math):
             assert im.width > 6 and im.height > 6 and len(im.getcolors(im.width * im.height)) > 1, item
         return xml
 
-def confirm_native_save(app):
+def confirm_native_save(app, title="导出 Word", cancel=False):
     """仅向本次 Postil 的文件对话框发送窗口消息，无需切换桌面或模拟全局输入。"""
     import win32con
     import win32gui
@@ -113,13 +113,13 @@ def confirm_native_save(app):
         def collect(hwnd, _):
             if (win32process.GetWindowThreadProcessId(hwnd)[1] == app.proc.pid
                     and win32gui.GetClassName(hwnd) == "#32770"
-                    and win32gui.GetWindowText(hwnd) == "导出 Word"):
+                    and win32gui.GetWindowText(hwnd) == title):
                 hits.append(hwnd)
             return True
         win32gui.EnumWindows(collect, None)
         return hits[0] if hits else None
 
-    hwnd = wait_for(dialog, timeout=12, what="导出 Word 文件对话框")
+    hwnd = wait_for(dialog, timeout=12, what=title + " 文件对话框")
     def filename_field():
         edits = []
         def collect_edit(child, _):
@@ -131,7 +131,8 @@ def confirm_native_save(app):
         win32gui.EnumChildWindows(hwnd, collect_edit, None)
         return edits[0] if len(edits) == 1 else None
     wait_for(filename_field, timeout=12, what="文件名输入框")
-    win32gui.PostMessage(win32gui.GetDlgItem(hwnd, win32con.IDOK), win32con.BM_CLICK, 0, 0)
+    button = win32con.IDCANCEL if cancel else win32con.IDOK
+    win32gui.PostMessage(win32gui.GetDlgItem(hwnd, button), win32con.BM_CLICK, 0, 0)
 
 def run(exe, work):
     work.mkdir(parents=True, exist_ok=True)
