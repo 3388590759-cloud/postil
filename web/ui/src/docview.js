@@ -279,7 +279,7 @@ export class DocView {
       this.error = String(e);
     }
     if (this.disposed) return;
-    this.updateTextControls(first);
+    this.updateTextControls();
     if (this.data) {
       this.baseHash = this.data.hash;
       this.baseText = this.data.text;
@@ -498,7 +498,7 @@ export class DocView {
     // 编辑基准已和磁盘一致：冲突时暂停的自动保存恢复
     this.autoPaused = false;
     if (doc.paged) {
-      this.updateTextControls(false);
+      this.updateTextControls();
       this.editor?.reset('');
       this.render();
       if (this.editor) this.textControls.reload();
@@ -1014,17 +1014,18 @@ export class DocView {
 
   isReadonly() { return !!(this.data?.readonly || this.textControls?.readonly); }
 
-  updateTextControls(first = false) {
+  updateTextControls() {
     const type = this.data && textFormat(this.data.path);
     if (type !== this.textControls?.type) {
       this.textControls?.dispose();
       this.textControls = type ? new TextControls(this, type) : null;
     }
-    if (this.data?.paged || (first && type && this.tab.mode === 'read')) {
+    if (this.data?.paged && this.tab.mode !== 'source') {
       this.tab.mode = 'source';
       this.applyMode();
       this.hooks.changed(this, true);
     }
+    if (this.data && !this.data.paged) this.tab.logPage = null;
     this.textControls?.reset();
   }
 

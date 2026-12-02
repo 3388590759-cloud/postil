@@ -404,8 +404,9 @@ def t_long_log(app: Postil):
     _, page = page_with_path(app, "other.md")
     log = work_doc("long.log", "".join(f"2026-11-21 10:{i // 60:02d}:{i % 60:02d} INFO 第 {i + 1} 行日志 worker={i % 7}\n" for i in range(1000)))
     app.send(log)
-    Postil.wait_loaded(page, "long.log")
-    page.evaluate("() => { document.querySelector('.doc.active .pane-read').scrollTop = 10000; }")
+    assert Postil.wait_loaded(page, "long.log")["mode"] == "source"
+    editor = page.locator(".doc.active .cm-scroller")
+    editor.evaluate("el => { el.scrollTop = 10000; }")
     time.sleep(1.2)  # 滚动上报（250 + 300ms）和写盘
     before = Postil.active(page)["line"]
     assert before > 100, before
@@ -416,7 +417,7 @@ def t_long_log(app: Postil):
     app.send(log)
     a = Postil.wait_loaded(page, "long.log")
     a = wait_for(lambda: (lambda x: x if abs(x["line"] - before) < 1.5 else None)(Postil.active(page)), what="恢复中段位置")
-    top = page.evaluate("() => document.querySelector('.doc.active .pane-read').scrollTop")
+    top = editor.evaluate("el => el.scrollTop")
     assert abs(top - 10000) < 60, top
     page.evaluate("() => { const m = window.__postil.mgr; m.close(m.active().id, { record: false }); }")
     return f"第 {before:.1f} 行（记录 {saved}），重新打开后 scrollTop {top}"

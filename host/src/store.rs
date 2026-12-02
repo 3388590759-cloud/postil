@@ -144,14 +144,16 @@ impl State {
                 line: t.line,
                 zoom: t.zoom,
                 encoding: t.encoding.clone(),
+                log_page: t.log_page,
                 at: 0,
             });
             if let Some(o) = prev.iter().find(|o| !o.id.is_empty() && o.id == t.id && o.path == t.path) {
                 if o.mode != t.mode {
                     e.mode = t.mode.clone();
                 }
-                if o.line != t.line {
+                if o.line != t.line || o.log_page != t.log_page {
                     e.line = t.line;
+                    e.log_page = t.log_page;
                 }
                 if o.zoom != t.zoom {
                     e.zoom = t.zoom;

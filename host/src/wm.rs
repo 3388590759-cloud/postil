@@ -123,13 +123,16 @@ pub fn toast<R: Runtime>(app: &AppHandle<R>, label: &str, msg: &str, error: bool
 pub fn make_tab(core: &Core, path: &str, jump: Option<u32>) -> TabState {
     let st = core.lock();
     let fs = st.file_state(path);
+    let source = Path::new(path).extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("log"));
     let mut t = TabState {
         id: String::new(),
         path: Some(path.to_string()),
-        mode: fs.map(|f| f.mode.clone()).unwrap_or_else(|| "read".into()),
+        mode: fs.map(|f| f.mode.clone()).unwrap_or_else(|| if source { "source" } else { "read" }.into()),
         line: fs.map(|f| f.line).unwrap_or(0.0),
         zoom: fs.map(|f| f.zoom).unwrap_or(1.0),
         encoding: fs.and_then(|f| f.encoding.clone()),
+        log_page: fs.and_then(|f| f.log_page),
         jump,
         seen: None,
         extra: Default::default(),

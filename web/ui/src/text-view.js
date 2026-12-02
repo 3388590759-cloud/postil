@@ -10,7 +10,7 @@ export class TextControls {
   constructor(view, type) {
     this.view = view;
     this.type = type;
-    this.page = 0;
+    this.page = view.tab.logPage === -1 ? null : view.tab.logPage ?? 0;
     this.follow = false;
     this.locked = false;
     this.generation = 0;
@@ -123,6 +123,7 @@ export class TextControls {
       if (this.page != null) this.page = page.index;
       const changed = !this.result || this.result.start !== page.start || this.result.text !== page.text;
       if (changed) v.editor.reset(page.text, { preserveScroll: !navigate, keepSelection: !navigate });
+      if (!this.result && !navigate && !atEnd) v.editor.scrollToLine(v.targetLine);
       if (atEnd && (navigate || changed || this.status.dataset.error)) this.scrollEnd();
       this.result = page;
       d.size = page.size;
@@ -136,6 +137,11 @@ export class TextControls {
       const block = this.page == null ? '文件末尾' : '第 ' + fmtInt(page.index + 1) + ' / ' + fmtInt(page.pages) + ' 块';
       const size = (page.size / 1024 / 1024).toFixed(1) + ' MB';
       this.status.textContent = block + ' · ' + size;
+      const logPage = this.page ?? -1;
+      if (v.tab.logPage !== logPage) {
+        v.tab.logPage = logPage;
+        v.hooks.changed(v, true);
+      }
       this.sync();
       return changed;
     }).catch(error => {

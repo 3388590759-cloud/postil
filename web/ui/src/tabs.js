@@ -7,7 +7,7 @@ import { StartPage } from './startpage.js';
 import { showMenu } from './menu.js';
 import { confirmClose } from './save.js';
 
-const KNOWN = new Set(['id', 'path', 'mode', 'line', 'zoom', 'encoding', 'jump', 'seen', 'mcpHeading', 'mcpCommentId']);
+const KNOWN = new Set(['id', 'path', 'mode', 'line', 'zoom', 'encoding', 'logPage', 'jump', 'seen', 'mcpHeading', 'mcpCommentId']);
 let seq = 0;
 const newId = () => 't' + Date.now().toString(36) + (++seq).toString(36);
 const key = (p) => String(p || '').replace(/\//g, '\\').toLowerCase();
@@ -69,6 +69,7 @@ export class TabManager {
     const line = t.view && t.id === this.activeId && t.view.data ? t.view.currentLine() : t.line;
     const out = { ...t.extra, id: t.id, path: t.path, mode: t.mode, line: Math.round(line * 100) / 100, zoom: t.zoom };
     if (t.encoding) out.encoding = t.encoding;
+    if (t.logPage != null) out.logPage = t.logPage;
     if (t.seen) out.seen = t.seen;
     return out;
   }
@@ -106,6 +107,7 @@ export class TabManager {
       line: Number(state.line) || 0,
       zoom: Number(state.zoom) || 1,
       encoding: state.encoding || null,
+      logPage: Number.isSafeInteger(state.logPage) ? Math.max(-1, state.logPage) : null,
       jump: state.jump ?? null,
       seen: state.seen || (state.path ? Date.now() : 0),
       // 打开后要定位的锚点（跨文档链接 a.md#节），以及 MCP open_document 的标题 / 批注定位（仅在内存里，不上报）

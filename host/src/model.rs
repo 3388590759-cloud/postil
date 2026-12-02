@@ -32,6 +32,9 @@ pub struct TabState {
     /// 用户手动指定的编码（重新解码）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoding: Option<String>,
+    /// 分块日志的块号（从 0 开始），-1 表示文件末尾。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_page: Option<i64>,
     /// 打开时要跳转的行（从 1 开始，命令行 `文件:行号`），用过即清
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jump: Option<u32>,
@@ -192,6 +195,8 @@ pub struct FileState {
     pub zoom: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_page: Option<i64>,
     /// 最近一次打开或激活的时间（毫秒）
     #[serde(default)]
     pub at: u64,
