@@ -98,6 +98,8 @@ body.tab-detaching, body.tab-detaching * { cursor: grabbing !important; }
 .format-view-btn:not(:disabled):hover, .format-view-btn[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
 .format-view-btn:focus-visible, .format-view-bar :is(input, select):focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
 .format-view-bar select { max-width: 12em; }
+.format-view-check { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; cursor: pointer; }
+.format-view-check input { min-height: 0; accent-color: var(--accent); }
 .format-view-bar .f10-log-jump { width: 76px; }
 .format-view-search { width: min(220px, 100%); user-select: text; }
 .format-view-info { color: var(--muted); margin-left: auto; }

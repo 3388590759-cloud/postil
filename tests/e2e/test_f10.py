@@ -222,10 +222,11 @@ def run(exe, work):
         with log.open("ab") as stream:
             stream.write("新写入的末行\r\n".encode())
         wait_for(lambda: "新写入的末行" in editor()["text"] and editor()["cursor"]["line"] + 1 == editor()["lines"])
+        assert not page.evaluate("() => __postil.save({as:true})")
         log.replace(files / "轮转前.log")
         log.write_bytes(b"rotated\r\n")
-        wait_for(lambda: editor()["text"] == "rotated\n")
-        assert not page.evaluate("() => __postil.save({as:true})")
+        wait_for(lambda: editor()["text"] == "rotated\n" and not status_note.inner_text())
+        assert editor()["readOnly"], "小文件恢复正常编辑前仍应继续跟随"
         for encoding in ("utf-8", "utf-16", "gb18030"):
             byte_width = 2 if encoding == "utf-16" else 1
             bom = 2 if encoding == "utf-16" else 0

@@ -45,10 +45,10 @@ function delimiterOf(text, preferred) {
   for (const delimiter of new Set([preferred, ',', '\t', ';', '|'])) {
     try {
       const rows = parse(text, delimiter, 24).filter(row => row.length > 1 || row[0] !== '');
-      const counts = new Map();
-      for (const row of rows) counts.set(row.length, (counts.get(row.length) || 0) + 1);
-      const matching = Math.max(0, ...[...counts].filter(([cols]) => cols > 1).map(([, count]) => count));
-      const score = rows.length ? matching * (matching / rows.length) : 0;
+      const width = rows[0]?.length;
+      if (!(width > 1)) continue;
+      const matching = rows.filter(row => row.length === width).length;
+      const score = matching * (matching / rows.length);
       if (score > best) { best = score; result = delimiter; }
     } catch { /* A quoted field rules out this candidate. */ }
   }
@@ -56,7 +56,37 @@ function delimiterOf(text, preferred) {
 }
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
-const number = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
+const number = /^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i;
+
+function numericCell(text) {
+  const match = number.exec(text);
+  return match && (match[2] || match[3]) && Number.isFinite(+text);
+}
+
+function exactDecimal(text) {
+  const [, sign, whole, fraction = '', exponent = '0'] = number.exec(text);
+  const raw = whole + fraction;
+  const leading = raw.match(/^0*/)[0].length;
+  if (leading === raw.length) return { sign: 0 };
+  return {
+    sign: sign === '-' ? -1 : 1,
+    position: BigInt(exponent) + BigInt(whole.length - leading),
+    digits: raw.slice(leading).replace(/0+$/, ''),
+  };
+}
+
+function compareNumbers(x, y) {
+  const difference = +x - +y;
+  if (difference || x === y) return difference;
+  // Conversion to Number preserves order until distinct values round together.
+  const a = exactDecimal(x), b = exactDecimal(y);
+  if (a.sign !== b.sign) return a.sign - b.sign;
+  if (!a.sign) return 0;
+  if (a.position !== b.position) return a.sign * (a.position < b.position ? -1 : 1);
+  if (a.digits === b.digits) return 0;
+  return a.sign * (a.digits < b.digits ? -1 : 1);
+}
+
 let rows = [], order = [], revision = 0;
 self.onmessage = ({ data }) => {
   const { type, seq } = data;
@@ -64,9 +94,9 @@ self.onmessage = ({ data }) => {
     if (type === 'parse') {
       revision = data.revision;
       order = [];
-      const delimiter = delimiterOf(data.text, data.preferred);
+      const delimiter = data.delimiter || delimiterOf(data.text, data.preferred);
       rows = parse(data.text, delimiter);
-      const headers = rows.shift() || [];
+      const headers = data.header ? rows.shift() || [] : [];
       let columns = headers.length;
       for (const row of rows) columns = Math.max(columns, row.length);
       self.postMessage({ type, revision, delimiter, headers, columns, total: rows.length });
@@ -83,12 +113,15 @@ self.onmessage = ({ data }) => {
       }
       if (sort >= 0) {
         const key = i => rows[i][sort] ?? '';
-        const numeric = order.every(i => !key(i).trim() || (number.test(key(i).trim()) && Number.isFinite(+key(i))));
+        const numeric = order.every(i => {
+          const cell = key(i).trim();
+          return !cell || numericCell(cell);
+        });
         const sign = descending ? -1 : 1;
         order.sort((a, b) => {
           const x = key(a), y = key(b);
           if (!x.trim() || !y.trim()) return Number(!x.trim()) - Number(!y.trim());
-          return sign * (numeric ? +x - +y : collator.compare(x, y));
+          return sign * (numeric ? compareNumbers(x.trim(), y.trim()) : collator.compare(x, y));
         });
       }
       self.postMessage({ type, revision, seq, count: order.length });

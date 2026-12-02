@@ -1,4 +1,5 @@
 import { invoke } from './ipc.js';
+import { settings } from './settings.js';
 import { el, extname, fmtInt, toast } from './util.js';
 
 export function textFormat(path) {
@@ -68,6 +69,7 @@ export class TextControls {
     this.generation++;
     this.pending = null;
     this.result = null;
+    if (!this.view.data?.paged) this.page = 0;
     this.sync();
     if (this.status) this.status.textContent = this.view.data?.paged ? '正在读取日志…' : '';
   }
@@ -107,19 +109,34 @@ export class TextControls {
     return this.readPage(atEnd, true);
   }
 
-  reload() {
+  reload({ automatic = false } = {}) {
     if (this.follow) this.page = null;
-    return this.readPage(this.follow, false);
+    return this.readPage(this.follow, false, automatic);
   }
 
-  readPage(atEnd, navigate) {
+  readPage(atEnd, navigate, automatic = false) {
     const v = this.view, d = v.data;
     if (!d?.paged || !v.editor) return Promise.resolve(false);
-    if (this.pending && !navigate) return this.pending;
+    if (this.pending && !navigate && (automatic || !this.pendingAutomatic)) return this.pending;
     const generation = ++this.generation;
-    const current = () => !v.disposed && v.data === d && generation === this.generation;
-    const p = invoke('read_log_page', { path: d.path, encoding: v.tab.encoding || null, page: this.page }).then(page => {
+    const current = () => {
+      if (v.disposed || v.data !== d || generation !== this.generation) return false;
+      if (!automatic || settings.follow?.autoReload !== false) return true;
+      v.checkExternal({ reason: 'watch' });
+      return false;
+    };
+    const encoding = v.tab.encoding || null;
+    const p = invoke('read_log_page', { path: d.path, encoding, page: this.page }).then(async page => {
       if (!current()) return false;
+      if (!page.paged) {
+        const doc = await invoke('read_doc', { path: d.path, encoding });
+        if (!current()) return false;
+        // The file may have grown back across the threshold during the read.
+        // applyExternalDoc then starts a fresh page read.
+        v.applyExternalDoc(doc);
+        if (atEnd && !doc.paged) this.scrollEnd();
+        return true;
+      }
       if (this.page != null) this.page = page.index;
       const changed = !this.result || this.result.start !== page.start || this.result.text !== page.text;
       if (changed) v.editor.reset(page.text, { preserveScroll: !navigate, keepSelection: !navigate });
@@ -128,11 +145,13 @@ export class TextControls {
       this.result = page;
       d.size = page.size;
       d.mtime = page.mtime;
+      d.hash = page.hash;
       d.lossy = page.lossy;
       d.encoding = page.encoding;
       d.bom = page.bom;
       this.jump.max = page.pages;
       this.jump.value = this.page == null ? '' : page.index + 1;
+      v.clearExternalState();
       delete this.status.dataset.error;
       const block = this.page == null ? '文件末尾' : '第 ' + fmtInt(page.index + 1) + ' / ' + fmtInt(page.pages) + ' 块';
       const size = (page.size / 1024 / 1024).toFixed(1) + ' MB';
@@ -146,14 +165,19 @@ export class TextControls {
       return changed;
     }).catch(error => {
       if (!current()) return false;
+      const message = String(error);
+      v.externalState = message === '文件不存在' ? 'deleted' : 'error';
+      v.externalErr = message;
       this.status.dataset.error = '1';
-      this.status.textContent = String(error);
-      if (navigate) toast(String(error), { error: true });
+      this.status.textContent = message;
+      v.hooks.status(v);
+      if (navigate) toast(message, { error: true });
       return false;
     }).finally(() => {
       if (this.pending === p) this.pending = null;
     });
     this.pending = p;
+    this.pendingAutomatic = automatic;
     return p;
   }
 

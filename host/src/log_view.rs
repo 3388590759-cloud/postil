@@ -21,11 +21,15 @@ pub fn large_doc(path: &str, forced: Option<&str>) -> Result<Option<DocData>, St
     if !is_log(p) || !fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > PAGED_AT) {
         return Ok(None);
     }
-    let mut log = Log::open(p, forced).map_err(|e| docs::io_msg(&e))?;
+    let mut log = Log::open(p, forced, None).map_err(|e| docs::io_msg(&e))?;
+    if log.size <= PAGED_AT {
+        return Ok(None);
+    }
     let end = log.size.min(BUFFER as u64);
     let (text, lossy) = log
         .decode(log.bom, end, log.bom)
         .map_err(|e| docs::io_msg(&e))?;
+    let hash = log.fingerprint();
     Ok(Some(DocData {
         path: path.into(),
         text: String::new(),
@@ -40,7 +44,7 @@ pub fn large_doc(path: &str, forced: Option<&str>) -> Result<Option<DocData>, St
         readonly: true,
         paged: true,
         changes: None,
-        hash: format!("log:{}:{}", log.size, log.mtime),
+        hash,
     }))
 }
 
@@ -54,6 +58,8 @@ pub struct Page {
     end: u64,
     size: u64,
     mtime: u64,
+    hash: String,
+    paged: bool,
     lossy: bool,
     encoding: String,
     bom: bool,
@@ -64,7 +70,7 @@ pub fn read_page(path: &str, encoding: Option<&str>, page: Option<u64>) -> Resul
     if !is_log(p) {
         return Err("只能分块读取 .log 文件".into());
     }
-    Log::open(p, encoding)
+    Log::open(p, encoding, page)
         .and_then(|mut log| log.page(page))
         .map_err(|e| docs::io_msg(&e))
 }
@@ -79,7 +85,7 @@ struct Log {
 }
 
 impl Log {
-    fn open(path: &Path, forced: Option<&str>) -> io::Result<Self> {
+    fn open(path: &Path, forced: Option<&str>, page: Option<u64>) -> io::Result<Self> {
         let mut file = File::open(path)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
@@ -88,7 +94,34 @@ impl Log {
         let size = meta.len();
         let mut sample = vec![0; size.min(BUFFER as u64) as usize];
         file.read_exact(&mut sample)?;
-        let (encoding, bom) = docs::detect_encoding(&sample, forced, sample.len() as u64 == size);
+        let (mut encoding, bom) = docs::detect_encoding(&sample, forced, sample.len() as u64 == size);
+        if forced.is_none() && sample.is_ascii() && size > BUFFER as u64 {
+            // An ASCII header does not establish the encoding of later entries.
+            // Check the tail first so the usual case uses the same guess on all pages.
+            let tail = size.saturating_sub(PAGE_BYTES);
+            let start = page.map_or(tail, |index| {
+                index.min((size - 1) / PAGE_BYTES) * PAGE_BYTES
+            });
+            for offset in [tail, start] {
+                let count = (size - offset).min(PAGE_BYTES + LOOKAHEAD as u64) as usize;
+                sample.resize(count, 0);
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(&mut sample)?;
+                if !sample.is_ascii() {
+                    // A window may start inside a UTF-8 character. Remove an
+                    // incomplete prefix only when the rest is valid UTF-8.
+                    let skip = if offset == 0 { 0 } else {
+                        sample.iter().take(3).take_while(|b| **b & 0xc0 == 0x80).count()
+                    };
+                    let complete = offset + count as u64 == size;
+                    let utf8 = std::str::from_utf8(&sample[skip..])
+                        .map_or_else(|e| !complete && e.error_len().is_none(), |_| true);
+                    encoding = if utf8 { UTF_8 } else { docs::detect_encoding(&sample, None, complete).0 };
+                    break;
+                }
+                if start == tail { break; }
+            }
+        }
         Ok(Self {
             file,
             size,
@@ -99,11 +132,19 @@ impl Log {
         })
     }
 
+    fn fingerprint(&self) -> String {
+        format!("log:{}:{}", self.size, self.mtime)
+    }
+
     fn page(&mut self, requested: Option<u64>) -> io::Result<Page> {
-        let pages = self.size.div_ceil(PAGE_BYTES).max(1);
+        let mut pages = self.size.div_ceil(PAGE_BYTES).max(1);
+        if pages > 1 && self.cut((pages - 1) * PAGE_BYTES)?.0 == self.size {
+            pages -= 1;
+        }
         let index = requested.unwrap_or(pages - 1).min(pages - 1);
         let (first, last) = match requested {
-            Some(_) => (index * PAGE_BYTES, (index + 1).saturating_mul(PAGE_BYTES)),
+            Some(_) if index + 1 < pages => (index * PAGE_BYTES, (index + 1) * PAGE_BYTES),
+            Some(_) => (index * PAGE_BYTES, self.size),
             None => (self.size.saturating_sub(PAGE_BYTES), self.size),
         };
         let (start, aligned) = self.cut(first)?;
@@ -124,6 +165,8 @@ impl Log {
             end,
             size: self.size,
             mtime: self.mtime,
+            hash: self.fingerprint(),
+            paged: self.size > PAGED_AT,
             lossy,
             encoding: self.encoding_label.clone(),
             bom: self.bom != 0,

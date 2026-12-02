@@ -364,8 +364,11 @@ export class DocView {
     if (this.disposed || !this.tab.path) return false;
     // 后台标签还没做过首次加载：等切过去时 ensureLoaded 直接读最新版
     if (!this.data && !this.error) return false;
-    if (this.data?.paged) return this.textControls.reload();
     if (this.textControls?.follow && !this.dirty) force = true;
+    const autoOn = settings.follow?.autoReload !== false;
+    if (this.data?.paged && (force || autoOn)) {
+      return this.textControls.reload({ automatic: !force });
+    }
     const ver0 = ver ?? (this.editor ? this.editor.version : 0);
     const req = { force, discard, reason, ver: ver0 };
     // 本窗口正在保存：等保存落盘后再核对，避免把自己的 ReplaceFileW 误判成外部修改
@@ -381,8 +384,8 @@ export class DocView {
     this.reloading = true;
     const mySeq = ++this.reloadSeq;
     const path = this.tab.path;
-    const autoOn = !settings.follow || settings.follow.autoReload !== false;
     const canReload = force || (!this.dirty && autoOn);
+    const checkedData = this.data;
     // 丢弃本地修改时不带指纹：磁盘没变也要读回全文，才能把编辑器恢复成磁盘内容
     const displayedText = this.baseText;
     const expectHash = discard || !this.data ? null : (this.dirty ? this.baseHash : this.data.hash);
@@ -394,6 +397,7 @@ export class DocView {
         encoding: this.tab.encoding || null,
         includeDoc: canReload,
         displayedHash: this.data?.hash,
+        logPaging: true,
       });
       const changes = res.doc?.changes;
       if (res.doc && !res.doc.paged && displayedText != null && (!changes || changes.needsBase ||
@@ -401,6 +405,7 @@ export class DocView {
         res.doc.changes = { ...changes, edits: await invoke('follow_diff', { before: displayedText, after: res.doc.text }) };
       }
       if (this.disposed || this.tab.path !== path || mySeq !== this.reloadSeq) return false;
+      if (checkedData?.paged && (this.data !== checkedData || checkedData.hash !== expectHash)) return false;
       // 读取期间用户开始保存：放弃本轮结果，保存完成后再核对
       if (this.saving) {
         this.reloadQueued = req;
@@ -482,6 +487,7 @@ export class DocView {
   /** 应用外部新版本：无未保存修改时静默增量更新，按锚点块保持阅读位置（F6-02） */
   applyExternalDoc(doc, { detectRemoved = true } = {}) {
     const hadData = !!this.data && !this.error;
+    const wasPaged = !!this.data?.paged;
     const previous = hadData && !this.dirty && !this.editor && !this.stale ? this.baseText : null;
     const vis = this.visible();
     // 传入新全文：视口顶部块在改动范围之外时按行号换算找回，不必遍历全部正文块
@@ -497,8 +503,8 @@ export class DocView {
     this.eolOverride = null;
     // 编辑基准已和磁盘一致：冲突时暂停的自动保存恢复
     this.autoPaused = false;
+    if (wasPaged || doc.paged) this.updateTextControls();
     if (doc.paged) {
-      this.updateTextControls();
       this.editor?.reset('');
       this.render();
       if (this.editor) this.textControls.reload();

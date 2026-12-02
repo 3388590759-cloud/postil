@@ -192,6 +192,7 @@ pub async fn check_doc<R: Runtime>(
     encoding: Option<String>,
     include_doc: Option<bool>,
     displayed_hash: Option<String>,
+    log_paging: Option<bool>,
 ) -> Result<crate::docs::CheckRes, String> {
     if let Some(dir) = Path::new(&path).parent() {
         let _ = app.asset_protocol_scope().allow_directory(dir, true);
@@ -199,7 +200,13 @@ pub async fn check_doc<R: Runtime>(
     let inc = include_doc.unwrap_or(true);
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = crate::snapshots::lock(&path);
-        if let Some(doc) = crate::log_view::large_doc(&path, encoding.as_deref())? {
+        // Merge checks must compare the same content hash as merge_prepare.
+        let paged = if log_paging.unwrap_or(false) {
+            crate::log_view::large_doc(&path, encoding.as_deref())?
+        } else {
+            None
+        };
+        if let Some(doc) = paged {
             let same = expect_hash.as_deref() == Some(doc.hash.as_str());
             return Ok(crate::docs::CheckRes {
                 status: if same { "unchanged" } else { "changed" },

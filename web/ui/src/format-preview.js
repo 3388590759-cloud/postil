@@ -34,6 +34,15 @@ class TablePreview {
     this.root = el('div', 'format-view format-table');
     this.search = search('筛选表格');
     this.column = el('select', '', { 'aria-label': '筛选列' });
+    this.delimiterChoice = el('select', '', { 'aria-label': '分隔符', title: '分隔符' });
+    this.delimiterChoice.append(el('option', '', { value: '', text: '自动分隔符' }));
+    for (const [value, text] of Object.entries(DELIMITER_NAMES)) {
+      this.delimiterChoice.append(el('option', '', { value, text }));
+    }
+    this.headerChoice = el('input', '', { type: 'checkbox' });
+    this.headerChoice.checked = true;
+    const headerLabel = el('label', 'format-view-check');
+    headerLabel.append(this.headerChoice, '首行作表头');
     this.info = el('span', 'format-view-info', { role: 'status' });
     this.scroller = el('div', 'f10-grid-scroll', { tabindex: '0', 'aria-label': '表格' });
     this.grid = el('div', 'f10-grid', { role: 'table' });
@@ -46,7 +55,7 @@ class TablePreview {
     this.grid.append(this.header, this.body);
     this.scroller.append(this.grid);
     const bar = el('div', 'format-view-bar');
-    bar.append(this.search, this.column, this.info);
+    bar.append(this.search, this.column, this.delimiterChoice, headerLabel, this.info);
     this.root.append(bar, this.scroller, this.error);
     this.worker = new Worker(new URL('./delimited_worker.js', import.meta.url), { type: 'module' });
     this.worker.onmessage = ({ data }) => this.receive(data);
@@ -57,6 +66,12 @@ class TablePreview {
     this.filterSoon = debounce(() => this.filter(), 100);
     this.search.addEventListener('input', this.filterSoon);
     this.column.addEventListener('change', () => this.filter());
+    for (const option of [this.delimiterChoice, this.headerChoice]) {
+      option.addEventListener('change', () => {
+        this.scroller.scrollTop = 0;
+        this.parse();
+      });
+    }
     this.revision = this.seq = this.count = this.raf = 0;
     this.sort = -1;
   }
@@ -65,11 +80,19 @@ class TablePreview {
     if (this.text === text && this.path === path) return;
     this.text = text;
     this.path = path;
+    this.parse();
+  }
+
+  parse() {
     this.ready = false;
     this.info.textContent = '正在解析…';
     this.error.hidden = true;
     this.scroller.hidden = false;
-    this.worker.postMessage({ type: 'parse', revision: ++this.revision, text, preferred: extname(path) === 'tsv' ? '\t' : ',' });
+    this.worker.postMessage({
+      type: 'parse', revision: ++this.revision, text: this.text,
+      preferred: extname(this.path) === 'tsv' ? '\t' : ',',
+      delimiter: this.delimiterChoice.value, header: this.headerChoice.checked,
+    });
   }
 
   receive(data) {
@@ -175,6 +198,8 @@ class RawNumber {
   constructor(source) { this.source = source; }
 }
 
+const ALIAS_SEARCH_LIMIT = 50000;
+
 function compound(value) {
   return value !== null && typeof value === 'object' && !(value instanceof RawNumber) && !(value instanceof Date);
 }
@@ -191,7 +216,31 @@ function childPath(path, key, array) {
   return path + '[' + JSON.stringify(key) + ']';
 }
 
+function treeEntries(value, path) {
+  if (value instanceof Map || value instanceof Set) {
+    const pairs = value instanceof Map ? value : Array.from(value, key => [key, null]);
+    return Array.from(pairs, ([key, child], index) => typeof key === 'string'
+      ? { key, path: childPath(path, key, false), value: child }
+      : { key: window.PostilV.yamlKeyLabel(key), path: path + '[key#' + (index + 1) + ']', value: child });
+  }
+  const array = Array.isArray(value);
+  return Object.entries(value).map(([key, child]) => ({ key, path: childPath(path, key, array), value: child }));
+}
+
+function hasAncestor(value, parent) {
+  for (let p = parent; p; p = p.parent) {
+    if (p.value === value) return true;
+  }
+  return false;
+}
+
+function pathContainsQuery(path, query) {
+  const lower = path.toLowerCase();
+  return query === lower || query.startsWith(lower + '.') || query.startsWith(lower + '[');
+}
+
 async function syntaxLocation(error, text) {
+  if (error.linePos?.[0]) return [error.linePos[0].line, error.linePos[0].col];
   if (error.mark) return [error.mark.line + 1, error.mark.column + 1];
   const m = /\(line (\d+) column (\d+)\)/.exec(error.message);
   if (m) return [+m[1], +m[2]];
@@ -239,6 +288,7 @@ class TreePreview {
       this.valid = true;
       this.render();
     } catch (error) {
+      this.valid = false;
       this.info.textContent = '语法错误';
       const [line, col] = await syntaxLocation(error, text).catch(() => [1, 1]);
       if (this.text === text && this.path === path && !this.valid) {
@@ -250,13 +300,14 @@ class TreePreview {
   render() {
     if (!this.valid) return;
     const query = this.search.value.trim().toLowerCase();
-    // A shared YAML alias is traversed once. Its other occurrences remain
-    // searchable by key/path, including aliases pointing to an ancestor.
     const matched = new Set();
     const branches = new Set();
+    const root = { value: this.value, path: '$', key: '$', parent: null };
+    let limited = false;
     if (query) {
       const visited = new WeakSet();
-      const todo = [{ value: this.value, path: '$', key: '$', parent: null }];
+      let budget = ALIAS_SEARCH_LIMIT;
+      const todo = [root];
       while (todo.length) {
         const node = todo.pop();
         const { value, path, key } = node;
@@ -266,26 +317,40 @@ class TreePreview {
           matched.add(path);
           for (let p = node.parent; p && !branches.has(p.path); p = p.parent) branches.add(p.path);
         }
-        if (!branch || visited.has(value)) continue;
-        visited.add(value);
-        for (const [k, child] of Object.entries(value).reverse()) {
-          todo.push({ value: child, path: childPath(path, k, Array.isArray(value)), key: k, parent: node });
+        if (!branch || hasAncestor(value, node.parent)) continue;
+        if (visited.has(value) && budget === 0 && !pathContainsQuery(path, query)) {
+          limited = true;
+          continue;
+        }
+        let children = treeEntries(value, path);
+        if (visited.has(value)) {
+          if (children.length > budget) {
+            limited = true;
+            budget = 0;
+            children = children.filter(child => pathContainsQuery(child.path, query));
+          } else {
+            budget -= children.length;
+          }
+        } else {
+          visited.add(value);
+        }
+        for (const child of children.reverse()) {
+          todo.push({ ...child, parent: node });
         }
       }
     }
-    this.info.textContent = query ? fmtInt(matched.size) + ' 个匹配' : '';
+    this.info.textContent = query ? fmtInt(matched.size) + ' 个匹配' + (limited ? ' · 部分别名未展开，可输入完整路径' : '') : '';
     this.body.replaceChildren();
     if (query && !matched.size) return;
-    this.body.append(this.node(this.value, '$', '$', null, !!query, matched, branches));
+    this.body.append(this.node(root, !!query, matched, branches));
   }
 
-  node(value, key, path, parent, filtered, matches, branches) {
+  node(node, filtered, matches, branches) {
+    const { value, key, path, parent } = node;
     const array = Array.isArray(value);
-    let cyclic = false;
-    for (let p = parent; compound(value) && p; p = p.parent) {
-      if (p.value === value) { cyclic = true; break; }
-    }
-    const items = compound(value) && !cyclic ? Object.entries(value) : null;
+    const branch = compound(value);
+    const cyclic = branch && hasAncestor(value, parent);
+    const items = branch && !cyclic ? treeEntries(value, path) : null;
     const row = el(items?.length ? 'summary' : 'div', 'f10-tree-row' + (matches.has(path) ? ' f10-tree-match' : ''));
     row.append(el('span', 'f10-tree-key', { text: key }),
       el('span', items ? 'f10-tree-count' : 'f10-tree-value', {
@@ -300,10 +365,7 @@ class TreePreview {
     if (!items?.length) return row;
     const details = el('details', 'f10-tree-branch');
     details.append(row);
-    const visible = filtered ? items.filter(([k]) => {
-      const p = childPath(path, k, array);
-      return matches.has(p) || branches.has(p);
-    }) : items;
+    const visible = filtered ? items.filter(child => matches.has(child.path) || branches.has(child.path)) : items;
     const add = () => {
       const list = el('div', 'f10-tree-children');
       let i = 0;
@@ -312,8 +374,7 @@ class TreePreview {
         const end = Math.min(i + 200, visible.length);
         const part = document.createDocumentFragment();
         for (; i < end; i++) {
-          const [k, child] = visible[i];
-          part.append(this.node(child, k, childPath(path, k, array), { value, parent }, filtered, matches, branches));
+          part.append(this.node({ ...visible[i], parent: node }, filtered, matches, branches));
         }
         more.remove();
         list.append(part);
