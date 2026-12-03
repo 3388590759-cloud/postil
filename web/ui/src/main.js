@@ -1215,6 +1215,7 @@ function mainMenu() {
     { label: uiText("main.show-resolved-comments"), checked: cmtUi.status !== 'open', action: () => setStatus(cmtUi.status === 'open' ? 'all' : 'open') },
     { label: uiText("main.resolve-all-1", n && n.open ? `（${n.open}）` : ''), disabled: !n || !n.open, action: () => v.cmts.resolveAll() },
     { label: uiText("main.remove-all-settled-comments-1", n && n.resolved ? `（${n.resolved}）` : ''), disabled: !n || !n.resolved, action: () => v.cmts.deleteResolved() },
+    { label: uiText('comment-report.export-all'), disabled: !n?.total, action: () => v.cmts.exportAll() },
     {
       label: uiText("commentlist.storage-mode"),
       note: doc ? (v.cmts.storage === 'inline' ? uiText("commentlist.inline-comments") : uiText("commentlist.sidecar-file")) : ((settings.comments && settings.comments.storage) === 'inline' ? uiText("main.default-original-comment") : uiText("main.default-sideline-file")),

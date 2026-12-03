@@ -182,6 +182,7 @@ export class CommentList {
         const items = [
           { label: uiText("commentlist.solve-all-1", n.open), disabled: !n.open, action: () => cm.resolveAll() },
           { label: uiText("commentlist.remove-all-resolved-comments-1", n.resolved), disabled: !n.resolved, action: () => cm.deleteResolved() },
+          { label: uiText('comment-report.export-all'), disabled: !n.total, action: () => cm.exportAll() },
           { sep: true },
           { label: uiText("commentlist.copy-as-prompt"), kbd: shortcutHint('copyPrompt'), disabled: !n.open, action: () => cm.copyPrompt() },
           { label: uiText("commentlist.reviewing-documents"), action: () => reviewMenu(cm, at) },

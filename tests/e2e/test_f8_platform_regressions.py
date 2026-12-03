@@ -385,7 +385,7 @@ def test_charts(view, work, jar, use_word):
     fallback_file = view.figure_save(target, "图表另存为 SVG…", "svg")
     fallback = ET.parse(fallback_file).getroot()
     assert fallback.find(".//s:foreignObject", SVG) is not None
-    image = fallback.find("./s:switch/s:image", SVG).get(XLINK_HREF)
+    image = fallback.find(".//s:switch/s:image", SVG).get(XLINK_HREF)
     assert image.startswith("data:image/png;base64,")
     fallback_png = work / "architecture.png"
     fallback_png.write_bytes(base64.b64decode(image.split(",")[1]))

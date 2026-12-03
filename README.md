@@ -21,9 +21,10 @@ Postil 是一个跨平台的 Markdown 阅读器，带源码编辑、分屏预览
 
 - **安装版** 下载对应版本的 `Postil-Setup_V<版本>.exe`。默认仅为当前用户安装，可选为所有用户安装。选择为所有用户安装时会请求管理员授权。缺少 WebView2 时安装器会运行微软的 Evergreen 引导程序，需要联网下载运行时。安装结束后可打开 Windows 的默认应用设置，为 `.md` 等格式选择 Postil。
 - **便携版** 解压 `Postil-Portable_V<版本>.zip` 后运行 `Postil\postil.exe`。缺少 WebView2 时可从微软下载运行时。手动覆盖更新前先退出 Postil，保留 `portable` 标记和 `data\`。 [Microsoft WebView2 下载](https://developer.microsoft.com/microsoft-edge/webview2/#download-section)
-- **签名与放行** V0.8.1 的 EXE 尚无 Windows 发布者签名。如出现 SmartScreen 提示，先确认文件来自有权访问的 Postil Release，并用 PowerShell `Get-FileHash -Algorithm SHA256 -LiteralPath '<文件>'` 核对发布说明中的 SHA-256。确认一致后可以选择「更多信息 → 仍要运行」。如下载文件被标记为阻止，也可以针对该文件在「属性 → 常规」勾选「解除锁定」。 [Postil Releases](https://github.com/3388590759-cloud/postil/releases)
+- **签名与放行** V0.9.0 的 EXE 尚无 Windows 发布者签名。如出现 SmartScreen 提示，先确认文件来自有权访问的 Postil Release，并用 PowerShell `Get-FileHash -Algorithm SHA256 -LiteralPath '<文件>'` 核对发布说明中的 SHA-256。确认一致后可以选择「更多信息 → 仍要运行」。如下载文件被标记为阻止，也可以针对该文件在「属性 → 常规」勾选「解除锁定」。 [Postil Releases](https://github.com/3388590759-cloud/postil/releases)
 - **应用内更新** 「帮助 → 检查更新」可立即检查。默认在启动满 24 小时后检查一次，可在「设置 → 通用」切换为仅手动检查或关闭。选择「更新并重启」后，应用会验证发布签名和安装包摘要，保存并恢复窗口与标签。有未保存的编辑时会提示先保存。
-- **私有发布** V0.8.1 的附件限获授权的 GitHub 账号访问。用 Windows 版 GitHub CLI 登录有权访问仓库的账号，再在「设置 → 通用」勾选「使用本机 GitHub CLI 登录访问私有发布」。若 `gh.exe` 安装在 `%ProgramFiles%\GitHub CLI` 之外，在同一页填写该程序的绝对路径。也可以在浏览器登录后手动下载。本版 Gitee 镜像留空。 [GitHub CLI 登录](https://cli.github.com/manual/gh_auth_login) · [Postil Releases](https://github.com/3388590759-cloud/postil/releases)
+- **任务栏最近文件** Windows 启用系统最近项时，右键单击任务栏上的 Postil 图标，可重新打开近期读过的文件。
+- **私有发布** V0.9.0 的附件限获授权的 GitHub 账号访问。用 Windows 版 GitHub CLI 登录有权访问仓库的账号，再在「设置 → 通用」勾选「使用本机 GitHub CLI 登录访问私有发布」。若 `gh.exe` 安装在 `%ProgramFiles%\GitHub CLI` 之外，在同一页填写该程序的绝对路径。也可以在浏览器登录后手动下载。本版 Gitee 镜像留空。 [GitHub CLI 登录](https://cli.github.com/manual/gh_auth_login) · [V0.9.0 Release](https://github.com/3388590759-cloud/postil/releases/tag/v0.9.0)
 
 ## 目录结构
 
@@ -48,10 +49,10 @@ Postil 是一个跨平台的 Markdown 阅读器，带源码编辑、分屏预览
 
 ### 发布 Windows x64 版本
 
-1. 从当前工程构建并验证。安装 NSIS 3.12 或更高版本，运行 `node tools/pack.mjs`，在 `release/` 生成安装器和便携 ZIP。打包时从微软获取 WebView2 引导程序并核验其 Windows 签名。
+1. 从当前工程构建并验证。安装 NSIS 3.12 或更高版本，运行 `node tools/pack.mjs`，在 `release/` 生成安装器、便携 ZIP 和 Claude Code 插件 ZIP。打包时从微软获取 WebView2 引导程序并核验其 Windows 签名。
 2. 若已有 SignPath Windows 发布者证书，先签名应用 EXE 并打包，再签名安装器。免费开源签名接入需可供审查的开源项目及受信任构建来源，等公开发布条件具备再申请。 [SignPath Foundation 条件](https://signpath.org/terms) · [SignPath 构建来源验证](https://docs.signpath.io/origin-verification/)
 3. 使用本机发布账号运行 `node tools/sign-release.mjs sign` 和 `node tools/sign-release.mjs verify`。发布公钥内嵌在应用中，Ed25519 私钥由当前 Windows 用户的 DPAPI 保护，存于 `%LOCALAPPDATA%\PostilRelease\update-key.dpapi`。持续发布需保有可解密的同一密钥和对应的 Windows 用户配置。`init` 仅在项目首次建立签名信任时使用。
-4. 把安装器、便携 ZIP 和 `Postil-Update_V<版本>.json` 上传到对应 tag 的 Release，核对远端附件的大小和摘要。启用 Gitee 渠道时，镜像同一个 tag 和同一组附件，确保 Gitee Releases API 提供附件名称与下载地址，再在应用设置填写 `owner/repo`。历史交付物保存在各 tag 的远程 Release。
+4. 把安装器、便携 ZIP、Claude Code 插件 ZIP 和 `Postil-Update_V<版本>.json` 上传到对应 tag 的 Release，核对远端附件的大小和摘要。启用 Gitee 渠道时，镜像同一个 tag 和同一组附件，确保 Gitee Releases API 提供附件名称与下载地址，再在应用设置填写 `owner/repo`。历史交付物保存在各 tag 的远程 Release。
 
 ### 编辑 Markdown
 
@@ -104,9 +105,21 @@ postil export "记录.md" --to docx --template "公司模板.docx" --math office
 
 在「导出 → 导出长图 PNG…」设置每段最大高度（输出像素，默认 8000）。超长时优先在章节标题前切分，其次在正文块之间切分，单个块仍超高时按限高切分。单张 PNG 保存到所选位置。多张 PNG 保存到同一位置的「文件名-分段」文件夹，按顺序编号。重复导出会创建新文件夹。复制超限长图时也可以转为保存分段。
 
-PDF 和长图共用文字水印及署名设置。默认显示低调的「Made with Postil」，可关闭。水印留空即关闭。导出设置会记住上次选择，并可用于当前未保存草稿。
+在 PDF 导出对话框勾选「带批注导出（文末清单）」即可附上当前文档的批注，默认不勾选。批注菜单的「导出全部批注」会另存为独立 Markdown，包含待处理和已解决的线程、全文意见及失位批注。源码和分屏的行号旁可悬停查看对应的批注。
+
+PDF 和长图共用文字水印，留空即关闭。默认显示的「Made with Postil」可在导出设置关闭，设置同时用于 PDF、文档长图、HTML、Word 和另存的单张图表或表格。导出设置会记住上次选择，并可用于当前未保存草稿。
+
+从终端导出时读取磁盘上的 Markdown，使用保存的导出设置，输出实际写入的文件或分段目录路径。用 `--output` 指定目标，省略时输出到原文所在目录。
+
+~~~powershell
+postil export "记录.md" --to pdf
+postil export "记录.md" --to html --output "离线阅读.html"
+postil export "记录.md" --to png --output "记录长图.png"
+~~~
 
 ### 从批注栏运行 AI 工具
+
+Claude Code 也可以直接加载 Release 的 `Postil-Claude-Code_V<版本>.zip`。解压后按插件说明配置本机 Postil 路径。 [Claude Code 插件说明](tools/claude-plugin/README.md)
 
 在文档上添加批注后，点批注栏的 **让 AI 处理**，选择本机已安装并完成登录的 Claude Code、Codex、Gemini CLI 或自定义工具。首次运行会显示完整命令、标准输入、工作目录和待处理批注数。勾选「以后不再询问此工具」只对本工具和当前工作目录生效。可在主菜单「交给 AI → AI 命令行模板」恢复每次确认。
 

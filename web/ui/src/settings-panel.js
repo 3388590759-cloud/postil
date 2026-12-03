@@ -157,6 +157,8 @@ export async function settingsPanel(run, { group = 'general', portable = false }
     const update = force => {
       if (!force && document.activeElement === control && ['text', 'number'].includes(row.kind)) return;
       const value = get(row.id);
+      if (row.id === 'export.pdfFooter') control.placeholder = value == null
+        ? uiText('export-layout.default-page-number') : '';
       if (row.kind === 'check') control.checked = !!value;
       else {
         const text = String(value ?? '');

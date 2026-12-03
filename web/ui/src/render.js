@@ -408,13 +408,35 @@ function createMd() {
 
 // ---------- 净化 ----------
 let sanitizeBase = '';
+const inlineLayout = new Set([
+  'width', 'height', 'min-width', 'min-height', 'max-width', 'max-height',
+  'top', 'right', 'bottom', 'left', 'margin-top', 'margin-right', 'margin-bottom', 'margin-left',
+  'padding-top', 'padding-right', 'padding-bottom', 'padding-left', 'vertical-align',
+  'font-size', 'line-height', 'border-top-width', 'border-bottom-width', 'letter-spacing',
+]);
+const parsedLayout = document.createElement('span').style;
+function localLayoutStyle(text) {
+  parsedLayout.cssText = text;
+  const declarations = [];
+  for (let i = 0; i < parsedLayout.length; i++) {
+    const name = parsedLayout.item(i);
+    const value = parsedLayout.getPropertyValue(name);
+    if (inlineLayout.has(name) && !/[()\\]/.test(value)) declarations.push(`${name}: ${value}`);
+  }
+  parsedLayout.cssText = '';
+  return declarations.join('; ');
+}
+
 DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
   const name = data.attrName;
   if (!settings.privacy?.remoteImages) {
     const remote = /(?:^|[\s,])(?:https?:)?\/\/(?!asset\.localhost\/)/i.test(data.attrValue.trim());
     if ((['src', 'srcset', 'poster', 'background'].includes(name) || (node.nodeName.toLowerCase() === 'image' && name.endsWith('href'))) &&
         remote) data.keepAttr = false;
-    if (name === 'style') data.keepAttr = false;
+    if (name === 'style') {
+      data.attrValue = localLayoutStyle(data.attrValue);
+      data.keepAttr = !!data.attrValue;
+    }
   }
   if (data.keepAttr && node.nodeName === 'IMG' && name === 'src') data.attrValue = resourceUrl(data.attrValue, sanitizeBase);
   // 链接一律由页面拦截处理，不允许在新窗口打开

@@ -20,6 +20,7 @@ mod word_cli;
 mod export;
 mod headless;
 mod inline;
+mod jump_list;
 mod ipc;
 mod mcp;
 mod mcp_path;
@@ -52,6 +53,7 @@ fn main() {
         std::process::exit(headless::worker());
     }
     if let Some(code) = assoc::installer_command() { std::process::exit(code); }
+    if let Some(code) = jump_list::installer_command() { std::process::exit(code); }
     let cwd = std::env::current_dir().unwrap_or_default();
     let cmd = match cli::parse(std::env::args_os().skip(if restarted_for_update { 2 } else { 1 }), &cwd) {
         Ok(c) => c,
@@ -76,7 +78,7 @@ fn main() {
         cli::Command::Validate { path, json } => std::process::exit(headless::validate_cli(&path, json)),
         cli::Command::Help => return platform::print(cli::HELP, false),
         cli::Command::Version => return platform::print(&format!("Postil {}\n", commands::VERSION), false),
-        cli::Command::Word { path, template, output, math } => std::process::exit(word_cli::run(path, template, output, math)),
+        cli::Command::Export { format, path, template, output, math } => std::process::exit(word_cli::run(format, path, template, output, math)),
         cli::Command::RegisterFileTypes | cli::Command::UnregisterFileTypes => {
             let reg = matches!(cmd, cli::Command::RegisterFileTypes);
             let exe = std::env::current_exe().unwrap_or_default();
@@ -109,6 +111,7 @@ fn main() {
         },
     };
     util::init_log(paths.log_file());
+    jump_list::set_process_id();
     run(paths, key, lock, req, restarted_for_update);
 }
 
@@ -260,6 +263,7 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest,
             commands::file_types,
             commands::encodings,
             commands::comments_load,
+            commands::comment_source_lines,
             commands::comments_apply,
             commands::comments_copy,
             commands::comments_switch_storage,
@@ -277,6 +281,7 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest,
             docx::write_docx,
             commands::export_save_dialog,
             commands::export_write_html,
+            commands::export_write_comments,
             commands::export_clipboard_rich,
             commands::export_figure,
             commands::export_loaded_image,

@@ -193,6 +193,37 @@ fn fallback(search: &str, doc: &Path, c: &Map<String, Value>, elements: &std::ce
     loc
 }
 
+/// 预览尚未刷新时只从当前源码定位。旧行号仅用于选择近邻，不作为命中结果。
+pub fn source_lines(path: &Path, text: &str, comments: &[Value]) -> HashMap<String, u32> {
+    let elements = std::cell::OnceCell::new();
+    let mut lines = HashMap::new();
+    for entry in comments {
+        let Some(c) = entry.as_object() else { continue };
+        let line = match s_of(c, "scope") {
+            "range" => {
+                if opt_s(c.get("anchor").and_then(|a| a.get("quote"))).is_none() { continue; }
+                let loc = fallback(text, path, c, &elements);
+                if loc.lost { continue; }
+                loc.line
+            }
+            "element" => crate::element_loc::locate(&elements, text, path, c)
+                .and_then(|loc| if loc.lost { None } else { loc.line }),
+            "block" => {
+                let anchor = &entry["anchor"];
+                let Some(quote) = anchor["quote"].as_str() else { continue };
+                let Some(first) = quote.lines().map(str::trim).find(|line| !line.is_empty()) else { continue };
+                let hint = anchor["line"].as_u64().and_then(|line| u32::try_from(line).ok());
+                find_near(text, first, hint).map(|(line, _)| line)
+            }
+            _ => None,
+        };
+        if let Some(line) = line {
+            lines.insert(s_of(c, "id").to_owned(), line);
+        }
+    }
+    lines
+}
+
 /// 在 text 里找 needle，取离 near 行最近的一处（一样近时取前面的）；返回起止行（从 1 开始）。
 /// 行号只数上一处到这一处之间的换行，越过 near 之后不再变近就停：重复很多次的文字也是线性的
 fn find_near(text: &str, needle: &str, near: Option<u32>) -> Option<(u32, u32)> {

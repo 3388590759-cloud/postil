@@ -2,10 +2,10 @@
 // web/ui/vendor/cm/editor.js（按需加载，代码分割）。代码块里各语言的解析器由 @codemirror/language-data
 // 按需加载，各自是一个分块文件，用到哪种语言才读哪个。
 // 只导出 web/ui/src/editor.js 用到的接口
-export { EditorState, EditorSelection, Compartment, StateEffect, StateField, ChangeSet, Text, Transaction } from '@codemirror/state';
+export { EditorState, EditorSelection, Compartment, StateEffect, StateField, ChangeSet, Text, Transaction, Prec, RangeSet } from '@codemirror/state';
 export {
   EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, dropCursor,
-  highlightSpecialChars, scrollPastEnd, Decoration, ViewPlugin, rectangularSelection, crosshairCursor,
+  highlightSpecialChars, scrollPastEnd, Decoration, ViewPlugin, rectangularSelection, crosshairCursor, gutter, GutterMarker,
 } from '@codemirror/view';
 export {
   history, defaultKeymap, historyKeymap, undo, redo, selectAll, undoDepth, redoDepth,

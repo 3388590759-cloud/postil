@@ -1,5 +1,5 @@
 //! CLI 使用独立的不可见渲染窗口，和桌面导出共用排版与打包代码。
-use crate::{docs, docx, paths::Paths, platform};
+use crate::{cli::ExportFormat, docs, docx, paths::Paths, platform};
 use serde::Serialize;
 use std::{
     path::{Path, PathBuf},
@@ -10,8 +10,11 @@ use tauri::{Manager, State, WebviewUrl, WebviewWindowBuilder};
 #[derive(Serialize)]
 struct Input {
     doc: docs::DocData,
+    format: ExportFormat,
+    output: String,
     math: String,
-    plantuml: serde_json::Value,
+    settings: serde_json::Value,
+    language: &'static str,
 }
 
 #[tauri::command]
@@ -19,7 +22,12 @@ fn word_input(state: State<Mutex<Option<Input>>>) -> Option<Input> {
     state.lock().ok()?.take()
 }
 
-type Report = Result<Vec<docx::WordBlock>, String>;
+enum Completion {
+    Word(Vec<docx::WordBlock>),
+    Output(String),
+}
+
+type Report = Result<Completion, String>;
 
 // 只给当前导出实际引用的项目图片授权。符号链接解析后的目标也必须位于项目内。
 #[tauri::command]
@@ -49,9 +57,16 @@ fn word_done(
     app: tauri::AppHandle,
     state: State<mpsc::Sender<Report>>,
     blocks: Option<Vec<docx::WordBlock>>,
+    output: Option<String>,
     error: Option<String>,
 ) {
-    let _ = state.send(blocks.ok_or_else(|| error.unwrap_or_else(|| "Word 渲染失败".into())));
+    let report = match (error, blocks, output) {
+        (None, Some(blocks), None) => Ok(Completion::Word(blocks)),
+        (None, None, Some(path)) => Ok(Completion::Output(path)),
+        (Some(error), _, _) => Err(error),
+        _ => Err("导出窗口没有返回有效结果".into()),
+    };
+    let _ = state.send(report);
     app.exit(0);
 }
 
@@ -66,6 +81,7 @@ async fn render_plantuml(
 }
 
 fn export(
+    format: ExportFormat,
     path: String,
     template: Option<String>,
     output: Option<String>,
@@ -84,7 +100,8 @@ fn export(
             .then(|| word["wordTemplate"].as_str().unwrap_or("").to_owned())
     });
     let formal = word["wordStyle"] == "formal";
-    let output = output.unwrap_or_else(|| crate::cli::path_string(&source.with_extension("docx")));
+    let output = output.unwrap_or_else(|| crate::cli::path_string(&source.with_extension(format.extension())));
+    crate::export::check_export_target(&path, Path::new(&output))?;
     let dir = source.parent().ok_or("文档目录无效")?.to_owned();
     let project = dir
         .ancestors()
@@ -109,8 +126,11 @@ fn export(
     let plantuml = settings["plantuml"].clone();
     let input = Input {
         doc,
+        format,
+        output: output.clone(),
         math: math.unwrap_or_else(|| word["wordMath"].as_str().unwrap_or("image").into()),
-        plantuml: plantuml.clone(),
+        language: crate::locale::resolve(&settings),
+        settings,
     };
     let (tx, rx) = mpsc::channel::<Report>();
     let app = tauri::Builder::default()
@@ -123,6 +143,12 @@ fn export(
             word_images,
             word_done,
             render_plantuml,
+            crate::commands::export_write_html,
+            crate::commands::export_pdf,
+            crate::commands::export_capture_begin,
+            crate::commands::export_capture_end,
+            crate::commands::export_capture_segments,
+            crate::commands::export_capture_finish,
             crate::wiki::wiki_lookup,
             crate::wiki::wiki_resolve,
             crate::wiki::wiki_read
@@ -153,18 +179,24 @@ fn export(
     });
     app.run_return(|_, _| {});
     let _ = finished.send(());
-    let blocks = rx.try_recv().map_err(|_| "Word 渲染超时或窗口提前退出")??;
-    docx::write(&output, &path, template.as_deref(), formal, &blocks)?;
-    Ok(output)
+    match (format, rx.try_recv().map_err(|_| "导出超时或渲染窗口提前退出")??) {
+        (ExportFormat::Docx, Completion::Word(blocks)) => {
+            docx::write(&output, &path, template.as_deref(), formal, &blocks)?;
+            Ok(output)
+        }
+        (ExportFormat::Pdf | ExportFormat::Html | ExportFormat::Png, Completion::Output(path)) => Ok(path),
+        _ => Err("导出结果与请求格式不一致".into()),
+    }
 }
 
 pub fn run(
+    format: ExportFormat,
     path: String,
     template: Option<String>,
     output: Option<String>,
     math: Option<String>,
 ) -> i32 {
-    match export(path, template, output, math) {
+    match export(format, path, template, output, math) {
         Ok(path) => {
             platform::print(&format!("{path}\n"), false);
             0

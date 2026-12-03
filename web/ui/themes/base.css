@@ -78,6 +78,16 @@ button { font: inherit; }
 .content > :first-child { margin-top: 0; }
 
 /* ---------- 排版 ---------- */
+@supports (text-autospace: normal) {
+  .content :is(p, li, dt, dd, summary, th, td, h1, h2, h3, h4, h5, h6) {
+    text-autospace: normal;
+  }
+  .content :is(pre, code, kbd, samp, .katex, svg, math) { text-autospace: no-autospace; }
+}
+@supports (text-spacing-trim: trim-start) {
+  .content :is(p, li, dt, dd, summary, th, td, h1, h2, h3, h4, h5, h6) { text-spacing-trim: trim-start; }
+  .content :is(pre, code, kbd, samp, .katex, svg, math) { text-spacing-trim: space-all; }
+}
 .content h1, .content h2, .content h3, .content h4, .content h5, .content h6 {
   font-family: var(--font-heading); color: var(--heading); line-height: var(--lh-heading); font-weight: var(--fw-h);
   margin-block: 1.6em .6em; scroll-margin-top: 16px;

@@ -17,7 +17,8 @@ import { wordBlocks, wordOptions } from './docx.js';
 import { platformNames, preparePaste, preserveListStarts, finishPaste, tableFigure, tableTsv } from './export-platform.js';
 import { standaloneChart, withDiagramFallback } from './export-svg.js';
 import { choose } from './dialog.js';
-import { coverMetadata, pdfFrontPages, imageSegments, imageMarks, layoutOptions, layoutSettings } from './export-layout.js';
+import { coverMetadata, pdfFrontPages, imageSegments, imageMarks, layoutOptions, layoutSettings, PRODUCT_CREDIT } from './export-layout.js';
+import { commentAppendix } from './comment-report.js';
 export { platformNames };
 
 const { htmlToImage } = window.PostilV;
@@ -514,7 +515,7 @@ export async function buildWordBlocks(content, mode, welcome=false) {
   try {
     await waitForImages(content);
     await document.fonts.ready;
-    return await wordBlocks(content,mode,{
+    const blocks = await wordBlocks(content,mode,{
       math: async k => mathPng(k,await katexFontFaceCss()),
       chart: async svg => {
         const {dataUrl,w,h}=await svgToPngDataUrl(svg);
@@ -541,6 +542,8 @@ export async function buildWordBlocks(content, mode, welcome=false) {
         } catch { return {type:'text',text:missingImageEl(img).textContent}; }
       },
     },welcome);
+    if (layoutSettings().attribution) blocks.push({ type: 'attribution', text: PRODUCT_CREDIT });
+    return blocks;
   } finally {
     lazy.forEach(img => { img.loading='lazy'; });
     closed.forEach(d=>{d.open=false;});
@@ -891,6 +894,29 @@ export async function copyRich(v, hooks = {}, profile = null, scope = null) {
 }
 
 /** 右键导出始终绑定当时的对象，切换标签、外部重载或取消保存时不会改写其他图表。 */
+function creditedFigure({ xml, w, h }) {
+  const artwork = new DOMParser().parseFromString(xml, 'image/svg+xml').documentElement;
+  const ns = 'http://www.w3.org/2000/svg';
+  const outer = document.createElementNS(ns, 'svg');
+  const fontSize = Math.min(10, w / 9);
+  const height = Math.ceil(h + fontSize + 8);
+  outer.setAttribute('width', w);
+  outer.setAttribute('height', height);
+  outer.setAttribute('viewBox', `0 0 ${w} ${height}`);
+  artwork.setAttribute('width', w);
+  artwork.setAttribute('height', h);
+  const caption = document.createElementNS(ns, 'text');
+  caption.setAttribute('x', w - 2);
+  caption.setAttribute('y', h + fontSize + 3);
+  caption.setAttribute('text-anchor', 'end');
+  caption.setAttribute('font-family', 'sans-serif');
+  caption.setAttribute('font-size', fontSize);
+  caption.setAttribute('fill', '#64748b');
+  caption.textContent = PRODUCT_CREDIT;
+  outer.append(document.importNode(artwork, true), caption);
+  return { xml: new XMLSerializer().serializeToString(outer), w, h: height };
+}
+
 export async function exportFigure(v, node, format, save, revision, hooks = {}) {
   if (!checkExportable(v)) return;
   const table = node.matches('table');
@@ -946,6 +972,7 @@ export async function exportFigure(v, node, format, save, revision, hooks = {}) 
         }
       }
     }
+    if (figure && path && layoutSettings().attribution) figure = creditedFigure(figure);
     if (format === 'svg') data = figure.xml;
     if (format === 'png') data = (await figurePng(figure)).split(',')[1];
     current();
@@ -968,6 +995,7 @@ export async function exportFigure(v, node, format, save, revision, hooks = {}) 
 // 单文件导出使用类名，避免与正文标题 ID 冲突。
 const EXPORT_HTML_EXTRA_CSS = `
 body.exported { display: block; height: auto; overflow: auto; }
+.content > .export-attribution { margin-block-start: 2em; color: var(--muted); font-size: .85em; }
 body.exported > .postil-main { margin-left: 0; min-height: 100vh; }
 body.exported > .postil-toc {
   position: fixed; left: 0; top: 0; bottom: 0; width: 256px; z-index: 40; display: none; flex-direction: column;
@@ -1038,55 +1066,60 @@ function safeStyleText(css) {
 export async function buildExportHtml(v, hooks = {}, output = null) {
   const restore = await prepareForExport(v, hooks, null, false);
   try {
-    if (v.disposed) return null;
-    const theme = document.documentElement.dataset.theme;
-    const fontOverrides = fontOverridesCss();
-    const [base, themeCss, printCss, readingFonts] = await Promise.all([
-      fetchText('themes/base.css'),
-      fetchText(`themes/${theme}.css`),
-      fetchText('themes/print.css'),
-      inlineReadingFonts(),
-    ]);
-    if (v.disposed) return null;
-    const clone = v.content.cloneNode(true);
-    exportWikiLinks(clone, v.tab.path, output);
-    for (const block of clone.querySelectorAll('.mermaid-block')) {
-      const result = block.querySelector(':scope > .mermaid-svg');
-      if (block.dataset.rendered !== theme + '|light' || !result?.querySelector(':scope > svg, :scope > .mermaid-syntax, :scope > .chart-fallback')) {
-        throw new Error(uiText("export.i-don-t-think-so") + (Number(block.dataset.line || 0) + 1) + uiText("export.line-chart-not-yet-completed"));
-      }
-    }
-    clone.querySelectorAll('.chart-hits, .code-copy, .mermaid-src, .mermaid-action, .cmt-ins, .doc-gate').forEach((n) => n.remove());
-    if (v.isWelcome()) clone.querySelectorAll('.welcome-actions').forEach((n) => n.remove());
-    clone.querySelectorAll('.cursor-block, .postil-flash, .cmt-block, .cmt-cell, .cmt-el, .cmt-on, .cmt-done, .sh-l, .sh-r, .mm-tall').forEach((n) => {
-      n.classList.remove('cursor-block', 'postil-flash', 'cmt-block', 'cmt-cell', 'cmt-el', 'cmt-on', 'cmt-done', 'sh-l', 'sh-r', 'mm-tall');
-    });
-    const imgCache = new Map();
-    for (const img of Array.from(clone.querySelectorAll('img'))) {
-      const src = img.getAttribute('src') || '';
-      if (!isLocalAssetUrl(src)) continue;
-      try {
-        img.setAttribute('src', await urlToDataUrl(src, imgCache));
-      } catch {
-        // 读取失败替换为安全缺图占位，不保留 asset.localhost 或本机绝对路径
-        img.replaceWith(missingImageEl(img, false));
-      }
-    }
-    const katexCss = clone.querySelector('.katex') ? await inlineKatexCss() : '';
-    const title = docTitle(v);
-    const toc = staticToc(v.content);
-    return '<!doctype html>\n' +
-      `<html lang="${getLanguage()}" data-theme="${esc(theme)}" data-scheme="light">\n<head>\n<meta charset="utf-8">\n` +
-      '<meta name="viewport" content="width=device-width, initial-scale=1">\n' +
-      `<meta name="generator" content="Postil">\n<title>${esc(title)}</title>\n` +
-      `<style>\n${[katexCss, readingFonts, base, themeCss, fontOverrides, EXPORT_HTML_EXTRA_CSS, printCss].map(safeStyleText).join('\n')}\n</style>\n</head>\n` +
-      `<body class="exported${toc ? ' has-toc' : ''}">\n` +
-      (toc ? `<nav class="postil-toc" aria-label="${esc(uiText("export-layout.outline"))}"><div class="toc-head">${esc(uiText("export-layout.outline"))}</div><div class="toc-body">\n${toc}\n</div></nav>\n` : '') +
-      `<main class="postil-main"><article class="content">\n${clone.innerHTML}\n</article></main>\n` +
-      `<script>${exportScript()}</script>\n</body>\n</html>\n`;
+    return await serializeExportHtml(v, output);
   } finally {
     await restore();
   }
+}
+
+async function serializeExportHtml(v, output) {
+  if (v.disposed) return null;
+  const theme = document.documentElement.dataset.theme;
+  const fontOverrides = fontOverridesCss();
+  const [base, themeCss, printCss, readingFonts] = await Promise.all([
+    fetchText('themes/base.css'),
+    fetchText(`themes/${theme}.css`),
+    fetchText('themes/print.css'),
+    inlineReadingFonts(),
+  ]);
+  if (v.disposed) return null;
+  const clone = v.content.cloneNode(true);
+  exportWikiLinks(clone, v.tab.path, output);
+  for (const block of clone.querySelectorAll('.mermaid-block')) {
+    const result = block.querySelector(':scope > .mermaid-svg');
+    if (block.dataset.rendered !== theme + '|light' || !result?.querySelector(':scope > svg, :scope > .mermaid-syntax, :scope > .chart-fallback')) {
+      throw new Error(uiText("export.i-don-t-think-so") + (Number(block.dataset.line || 0) + 1) + uiText("export.line-chart-not-yet-completed"));
+    }
+  }
+  clone.querySelectorAll('.chart-hits, .code-copy, .mermaid-src, .mermaid-action, .cmt-ins, .doc-gate').forEach((n) => n.remove());
+  if (v.isWelcome()) clone.querySelectorAll('.welcome-actions').forEach((n) => n.remove());
+  clone.querySelectorAll('.cursor-block, .postil-flash, .cmt-block, .cmt-cell, .cmt-el, .cmt-on, .cmt-done, .sh-l, .sh-r, .mm-tall').forEach((n) => {
+    n.classList.remove('cursor-block', 'postil-flash', 'cmt-block', 'cmt-cell', 'cmt-el', 'cmt-on', 'cmt-done', 'sh-l', 'sh-r', 'mm-tall');
+  });
+  const imgCache = new Map();
+  for (const img of Array.from(clone.querySelectorAll('img'))) {
+    const src = img.getAttribute('src') || '';
+    if (!isLocalAssetUrl(src)) continue;
+    try {
+      img.setAttribute('src', await urlToDataUrl(src, imgCache));
+    } catch {
+      // 读取失败替换为安全缺图占位，不保留 asset.localhost 或本机绝对路径
+      img.replaceWith(missingImageEl(img, false));
+    }
+  }
+  const katexCss = clone.querySelector('.katex') ? await inlineKatexCss() : '';
+  if (layoutSettings().attribution) clone.append(el('footer', 'export-attribution', { text: PRODUCT_CREDIT }));
+  const title = docTitle(v);
+  const toc = staticToc(v.content);
+  return '<!doctype html>\n' +
+    `<html lang="${getLanguage()}" data-theme="${esc(theme)}" data-scheme="light">\n<head>\n<meta charset="utf-8">\n` +
+    '<meta name="viewport" content="width=device-width, initial-scale=1">\n' +
+    `<meta name="generator" content="Postil">\n<title>${esc(title)}</title>\n` +
+    `<style>\n${[katexCss, readingFonts, base, themeCss, fontOverrides, EXPORT_HTML_EXTRA_CSS, printCss].map(safeStyleText).join('\n')}\n</style>\n</head>\n` +
+    `<body class="exported${toc ? ' has-toc' : ''}">\n` +
+    (toc ? `<nav class="postil-toc" aria-label="${esc(uiText("export-layout.outline"))}"><div class="toc-head">${esc(uiText("export-layout.outline"))}</div><div class="toc-body">\n${toc}\n</div></nav>\n` : '') +
+    `<main class="postil-main"><article class="content">\n${clone.innerHTML}\n</article></main>\n` +
+    `<script>${exportScript()}</script>\n</body>\n</html>\n`;
 }
 
 export async function exportHtml(v, { path = null } = {}, hooks = {}) {
@@ -1121,6 +1154,38 @@ export async function exportHtml(v, { path = null } = {}, hooks = {}) {
 // =========================================================================
 // 3. 复制为长图 / 导出长图 PNG（WebView2 CDP 分片高清截取 + Rust 拼接）
 // =========================================================================
+function longImageBounds(content, sec) {
+  const cr = content.getBoundingClientRect();
+  const sy = window.scrollY;
+  let y0 = cr.top + sy;
+  let y1 = cr.bottom + sy;
+  if (sec && sec.start && sec.start.isConnected) {
+    y0 = sec.start.getBoundingClientRect().top + sy - 28;
+    if (sec.end && sec.end.isConnected) {
+      y1 = sec.end.getBoundingClientRect().top + sy - 12;
+    } else {
+      const last = content.lastElementChild;
+      y1 = (last ? last.getBoundingClientRect().bottom + sy : y1) + 36;
+    }
+  }
+  y0 = Math.max(0, Math.floor(y0));
+  // 兜底：若区域内仍有不可折行的超宽元素（如超长公式）超出容器右边界，按实际溢出宽度外扩截取矩形
+  let right = cr.right;
+  for (const ch of content.children) {
+    const r = ch.getBoundingClientRect();
+    if (r.bottom + sy < y0 || r.top + sy > y1) continue;
+    const edge = Math.max(r.right, r.left + ch.scrollWidth);
+    if (edge > right + 1) right = edge;
+  }
+  const padR = right > cr.right + 1 ? 32 : 0;
+  return {
+    x: Math.max(0, Math.floor(cr.left)),
+    y: y0,
+    width: Math.ceil(right - cr.left + padR),
+    height: Math.max(1, Math.ceil(y1 - y0)),
+  };
+}
+
 export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', path = null, configure = false } = {}, hooks = {}) {
   if (!checkExportable(v)) return null;
   busy = true;
@@ -1169,37 +1234,8 @@ export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', pa
     if (v.disposed) { toast(uiText("export.original-document-closed-raw-growth-map-cancelled")); return null; }
 
     const content = v.content;
-    const cr = content.getBoundingClientRect();
-    const sy = window.scrollY;
-    let y0 = cr.top + sy;
-    let y1 = cr.bottom + sy;
-    if (sec && sec.start && sec.start.isConnected) {
-      y0 = sec.start.getBoundingClientRect().top + sy - 28;
-      if (sec.end && sec.end.isConnected) {
-        y1 = sec.end.getBoundingClientRect().top + sy - 12;
-      } else {
-        const last = content.lastElementChild;
-        y1 = (last ? last.getBoundingClientRect().bottom + sy : y1) + 36;
-      }
-    }
-    y0 = Math.max(0, Math.floor(y0));
-    // 兜底：若区域内仍有不可折行的超宽元素（如超长公式）超出容器右边界，按实际溢出宽度外扩截取矩形
-    let right = cr.right;
-    for (const ch of content.children) {
-      const r = ch.getBoundingClientRect();
-      if (r.bottom + sy < y0 || r.top + sy > y1) continue;
-      const edge = Math.max(r.right, r.left + ch.scrollWidth);
-      if (edge > right + 1) right = edge;
-    }
-    const padR = right > cr.right + 1 ? 32 : 0;
-    const rect = {
-      x: Math.max(0, Math.floor(cr.left)),
-      y: y0,
-      width: Math.ceil(right - cr.left + padR),
-      height: Math.max(1, Math.ceil(y1 - y0)),
-    };
-
-    const rects = imageSegments(rect, content.children, sy, prefs.imageSegmentHeight);
+    const rect = longImageBounds(content, sec);
+    const rects = imageSegments(rect, content.children, window.scrollY, prefs.imageSegmentHeight);
     if (rects.length > 1 && dest === 'clipboard') {
       await invoke('export_capture_end');
       metricsSet = false;
@@ -1284,6 +1320,23 @@ export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', pa
 // =========================================================================
 // 4. 导出 PDF（带书签，WebView2 CDP Page.printToPDF）
 // =========================================================================
+async function writePdfDocument(v, path, prefs, printNodes, appendix = null) {
+  const meta = coverMetadata(v.content);
+  const title = meta.title || docTitle(v);
+  document.title = title;
+  pdfFrontPages(v.content, prefs, title, meta, headingText, printNodes);
+  if (appendix) {
+    v.content.append(appendix);
+    printNodes.push(appendix);
+  }
+  await nextFrame();
+  if (v.disposed) return null;
+  return invoke('export_pdf', { path, source: v.tab.path || '', layout: {
+    title, header: prefs.pdfHeader, footer: prefs.pdfFooter,
+    logo: prefs.pdfLogo, logoPosition: prefs.pdfLogoPosition, attribution: prefs.attribution,
+  } });
+}
+
 export async function exportPdf(v, { path = null, configure = false } = {}, hooks = {}) {
   if (!checkExportable(v)) return null;
   busy = true;
@@ -1300,16 +1353,10 @@ export async function exportPdf(v, { path = null, configure = false } = {}, hook
     toast(uiText("export.generating-pdf"), { ms: 10000 });
     restore = await prepareForExport(v, hooks);
     if (v.disposed) { toast(uiText("export.original-document-closed-export-of-pdf-canceled")); return null; }
-    const meta = coverMetadata(v.content);
-    const title = meta.title || docTitle(v);
-    document.title = title;
-    pdfFrontPages(v.content, prefs, title, meta, headingText, printNodes);
-    await nextFrame();
-    if (v.disposed) { toast(uiText("export.original-document-closed-export-of-pdf-canceled")); return null; }
-    const res = await invoke('export_pdf', { path: target, source: v.tab.path || '', layout: {
-      title, header: prefs.pdfHeader, footer: prefs.pdfFooter,
-      logo: prefs.pdfLogo, logoPosition: prefs.pdfLogoPosition, attribution: prefs.attribution,
-    } });
+    const appendix = prefs.includeComments ? commentAppendix(await v.cmts.reportRows()) : null;
+    if (v.disposed) return null;
+    const res = await writePdfDocument(v, target, prefs, printNodes, appendix);
+    if (!res) { toast(uiText("export.original-document-closed-export-of-pdf-canceled")); return null; }
     printNodes.forEach((node) => node.remove());
     await restore();
     restore = null;
@@ -1325,6 +1372,52 @@ export async function exportPdf(v, { path = null, configure = false } = {}, hook
     printNodes.forEach((node) => node.remove());
     if (restore) await restore();
     busy = false;
+  }
+}
+
+/** 命令行隐窗只渲染指定文档，复用桌面排版与写出函数。 */
+export async function exportSnapshot(content, source, path, format) {
+  const v = { content, tab: { path: source }, isWelcome: () => false };
+  const prefs = layoutSettings();
+  for (const img of content.querySelectorAll('img[loading="lazy" i]')) img.loading = 'eager';
+  await waitForImages(content);
+  await document.fonts.ready;
+  if (format === 'html') {
+    const html = await serializeExportHtml(v, path);
+    await invoke('export_write_html', { path, html });
+    return path;
+  }
+  if (format === 'pdf') {
+    await writePdfDocument(v, path, prefs, []);
+    return path;
+  }
+
+  await invoke('export_capture_begin', { width: 960, height: 1000 });
+  const root = document.documentElement;
+  const doc = content.closest('.export-target');
+  let marks;
+  try {
+    root.classList.add('export-capture');
+    window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+    await nextFrame();
+    await nextFrame();
+    const rect = longImageBounds(content, null);
+    const rects = imageSegments(rect, content.children, window.scrollY, prefs.imageSegmentHeight);
+    marks = imageMarks(rects, prefs);
+    if (marks) await nextFrame();
+    if (rects.length > 1) {
+      const batchId = crypto.randomUUID();
+      doc.dataset.imageExportBatch = batchId;
+      const result = await invoke('export_capture_segments', { rects, path, batchId });
+      return result.folder;
+    }
+    await invoke('export_capture_finish', { rect, dest: 'file', path, source });
+    return path;
+  } finally {
+    marks?.remove();
+    delete doc.dataset.imageExportBatch;
+    root.classList.remove('export-capture');
+    await invoke('export_capture_end').catch(() => {});
   }
 }
 

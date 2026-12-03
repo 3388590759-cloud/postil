@@ -23,6 +23,7 @@ pub enum Block {
         #[serde(default)]
         header: bool,
     },
+    Attribution { text: String },
 }
 #[derive(Deserialize)]
 pub struct List {
@@ -287,6 +288,12 @@ impl Writer<'_> {
                         out.push_str(&format!(r#"<w:bookmarkEnd w:id="{n}"/>"#));
                     }
                     out.push_str("</w:p>");
+                }
+                Block::Attribution { text } => {
+                    out.push_str(&format!(
+                        r#"<w:p><w:pPr><w:spacing w:before="160"/></w:pPr><w:r><w:rPr><w:color w:val="64748B"/><w:sz w:val="18"/></w:rPr><w:t>{}</w:t></w:r></w:p>"#,
+                        escape(text)
+                    ));
                 }
                 Block::Table { rows, header } => {
                     let cols = rows

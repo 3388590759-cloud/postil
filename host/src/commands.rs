@@ -143,12 +143,20 @@ pub async fn read_doc<R: Runtime>(app: AppHandle<R>, path: String, encoding: Opt
     let paths = core(&app).paths.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = crate::snapshots::lock(&path);
-        if let Some(data) = crate::log_view::large_doc(&path, encoding.as_deref())? {
-            return Ok(data);
+        let data = match crate::log_view::large_doc(&path, encoding.as_deref())? {
+            Some(data) => data,
+            None => {
+                let mut data = crate::docs::read_doc(&path, encoding.as_deref())?;
+                data.changes = record_follow(&core(&app), &data, None, true, false);
+                crate::inline::remember_encoding(&paths, Path::new(&path), encoding.as_deref())?;
+                data
+            }
+        };
+        drop(_guard);
+        let file = Path::new(&path);
+        if encoding.is_none() && crate::docs::is_supported(file) && !file.starts_with(&paths.data_dir) {
+            crate::jump_list::record(file);
         }
-        let mut data = crate::docs::read_doc(&path, encoding.as_deref())?;
-        data.changes = record_follow(&core(&app), &data, None, true, false);
-        crate::inline::remember_encoding(&paths, Path::new(&path), encoding.as_deref())?;
         Ok(data)
     })
         .await
@@ -1103,6 +1111,7 @@ pub async fn export_save_dialog<R: Runtime>(
         "png" => ("exportImage", "pngFile", &["png"], "png"),
         "figure-png" => ("savePng", "pngFile", &["png"], "png"),
         "figure-svg" => ("saveSvg", "svgFile", &["svg"], "svg"),
+        "comments" => ("exportComments", "markdownFile", &["md"], "md"),
         _ => return None,
     };
     let (dir, name) = crate::export::default_export_target(&path, suffix.as_deref().unwrap_or(""), ext);
@@ -1129,6 +1138,25 @@ pub async fn export_write_html(path: String, html: String) -> Result<usize, Stri
     .map_err(|e| e.to_string())??;
     crate::log_info!("已导出 HTML {path}（{n} 字节）");
     Ok(n)
+}
+
+#[tauri::command]
+pub async fn comment_source_lines(path: String, text: String, comments: Vec<Value>) -> Result<std::collections::HashMap<String, u32>, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::review::source_lines(Path::new(&path), &text, &comments))
+        .await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn export_write_comments(source: String, path: String, text: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = Path::new(&path);
+        crate::export::check_export_target(&source, target)?;
+        let name = target.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_ascii_lowercase();
+        if !name.ends_with(".md") || name.ends_with(".review.md") {
+            return Err("批注清单必须另存为独立的 Markdown 文件".into());
+        }
+        crate::util::write_atomic(target, text.as_bytes()).map_err(|e| e.to_string())
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// 写入富文本剪贴板：CF_HTML + CF_UNICODETEXT（F8-01）

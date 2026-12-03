@@ -17,6 +17,7 @@ import {
 } from './anchor.js';
 import { Rail } from './rail.js';
 import { targetLabel } from './cards.js';
+import { commentMarkdown } from './comment-report.js';
 
 export const KINDS = { get comment() { return uiText("cards.comment"); }, get suggestion() { return uiText("comments.suggestion"); }, get question() { return uiText("comments.question"); } };
 export const PRIORITIES = { get must() { return uiText("comments.required"); }, get should() { return uiText("comments.suggested"); }, get could() { return uiText("comments.optional"); } };
@@ -383,7 +384,76 @@ export class Comments {
 
   afterChange() {
     this.rail.update();
+    this.scheduleSourceMarkers();
     emitComments(this.v);
+  }
+
+  scheduleSourceMarkers() {
+    if (!this.v.editor || this.v.tab.mode === 'read') return;
+    clearTimeout(this.sourceMarkerTimer);
+    this.sourceMarkerTimer = setTimeout(() => {
+      this.refreshSourceMarkers().catch(error => log('error', String(error)));
+    }, 120);
+  }
+
+  async currentLines(list, refresh = false) {
+    const v = this.v;
+    const domCurrent = !v.stale && !v.editTimer && !v.refreshSoon.pending();
+    const locs = refresh || domCurrent ? this.aiLocs({ all: true }) : {};
+    const missing = list.filter(c => c.scope !== 'document' && !locs[c.id]);
+    const lines = missing.length ? await invoke('comment_source_lines', {
+      path: v.tab.path, text: v.text(), comments: missing,
+    }) : {};
+    for (const [id, loc] of Object.entries(locs)) {
+      if (!loc.lost && loc.line) lines[id] = loc.line;
+    }
+    return lines;
+  }
+
+  async refreshSourceMarkers() {
+    const v = this.v;
+    const editor = v.editor;
+    if (!editor || v.disposed || v.tab.mode === 'read') return;
+    const version = editor.version;
+    const list = this.list;
+    const lines = await this.currentLines(list);
+    if (v.disposed || v.editor !== editor || version !== editor.version || list !== this.list) return;
+    const rows = new Map();
+    for (const c of list) {
+      const line = lines[c.id];
+      if (!line) continue;
+      if (!rows.has(line)) rows.set(line, []);
+      const body = (c.thread?.[0]?.body || '').replace(/\s+/g, ' ').slice(0, 160);
+      const status = uiText(c.status === 'resolved' ? 'comment-report.resolved' : 'comment-report.open');
+      rows.get(line).push([status, c.thread?.[0]?.author?.name, body].filter(Boolean).join(' · '));
+    }
+    editor.setCommentMarkers([...rows]);
+  }
+
+  async reportRows() {
+    if (!this.loaded) await this.load();
+    if (this.error) throw new Error(this.error);
+    const list = this.list.slice();
+    const lines = await this.currentLines(list, true);
+    return list.map(comment => ({ comment, line: lines[comment.id] || null }))
+      .sort((a, b) => (a.line || Infinity) - (b.line || Infinity));
+  }
+
+  async exportAll() {
+    const v = this.v;
+    try {
+      const rows = await this.reportRows();
+      if (v.disposed || !rows.length) return null;
+      const source = v.tab.path;
+      const path = await invoke('export_save_dialog', { kind: 'comments', path: source, suffix: '.comments' });
+      if (!path || v.disposed) return null;
+      await invoke('export_write_comments', { source, path, text: commentMarkdown(basename(source), rows) });
+      toast(uiText('comment-report.saved', basename(path)));
+      return path;
+    } catch (error) {
+      toast(uiText('comment-report.failed', String(error)), { error: true });
+      return null;
+    }
   }
 
   // ---------- 新建 ----------
@@ -974,7 +1044,7 @@ export class Comments {
    * 每条待处理批注现在的位置：源码行号（从 1 开始）、所属标题、原文（能对回源码时取源码，AI 可以直接搜到）、对象、
    * 原文是否变了 / 找不到了。Rust 据此生成提示词和审阅文件；大文档没渲染时不给，Rust 按锚点在磁盘上的文本里找
    */
-  aiLocs() {
+  aiLocs({ all = false } = {}) {
     const v = this.v;
     const out = {};
     if (!v.data || v.gated || v.error) return out;
@@ -986,7 +1056,7 @@ export class Comments {
     const src = v.text();
     const lines = src.split('\n');
     for (const c of this.list) {
-      if (c.status === 'resolved' || c.scope === 'document') continue;
+      if ((!all && c.status === 'resolved') || c.scope === 'document') continue;
       const r = this.loc.get(c.id);
       if (!r) { out[c.id] = { lost: true }; continue; }
       const changed = r.exact === false;
@@ -1295,6 +1365,7 @@ export class Comments {
   shownAgain() { this.rail.update(); }
 
   dispose() {
+    clearTimeout(this.sourceMarkerTimer);
     cancelAnimationFrame(this.relocRaf);
     this.undoStack.splice(0).forEach((e) => e.dispose && e.dispose());
     this.rail.dispose();

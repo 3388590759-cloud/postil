@@ -1,6 +1,6 @@
 [package]
 name = "postil"
-version = "0.8.1"
+version = "0.9.0"
 description = "Postil：Markdown 阅读、页边批注与 AI 协作"
 license = "GPL-3.0-only"
 edition = "2021"
@@ -48,7 +48,16 @@ ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] 
 winreg = "0.55"
 webview2-com = "0.39"
 windows-core = "0.62"
-windows = { version = "0.62", features = ["Win32_Media_Speech", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant"] }
+windows = { version = "0.62", features = [
+  "Win32_Media_Speech",
+  "Win32_Storage_EnhancedStorage",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Ole",
+  "Win32_System_Variant",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_PropertiesSystem",
+] }
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
   "Win32_Globalization",

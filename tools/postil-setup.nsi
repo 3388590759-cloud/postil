@@ -283,7 +283,10 @@ Section "Postil"
     WriteRegStr SHCTX "${INSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"$0'
     WriteRegDWORD SHCTX "${INSTALL_KEY}" "NoModify" 1
     WriteRegDWORD SHCTX "${INSTALL_KEY}" "NoRepair" 1
-    CreateShortcut "$SMPROGRAMS\Postil.lnk" "$INSTDIR\postil.exe"
+    ExecWait '"$INSTDIR\postil.exe" --postil-install-shortcut "$SMPROGRAMS\Postil.lnk"' $0
+    ${If} $0 != 0
+      Goto install_failed
+    ${EndIf}
     ExecWait '"$INSTDIR\postil.exe" --postil-install-associations $Scope' $0
     ${If} $0 != 0
       Goto install_failed

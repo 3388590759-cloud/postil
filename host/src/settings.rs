@@ -48,7 +48,7 @@ pub fn defaults() -> Value {
         "export": {
             "wordStyle": "simple", "wordTemplate": "", "wordMath": "image",
             "pdfCover": false, "pdfToc": false,
-            "pdfHeader": "{title}", "pdfFooter": "第 {page} / {pages} 页",
+            "pdfHeader": "{title}", "pdfFooter": null,
             "pdfLogo": "", "pdfLogoPosition": "header",
             "watermark": "", "imageSegmentHeight": 8000, "attribution": true
         },
@@ -181,7 +181,8 @@ pub fn sanitize(v: &mut Value) {
         if !exp[key].is_boolean() { exp[key] = def["export"][key].clone(); }
     }
     for (key, max) in [("pdfHeader", 100), ("pdfFooter", 100), ("watermark", 60)] {
-        if !exp[key].as_str().is_some_and(|s| s.chars().count() <= max && !s.chars().any(char::is_control)) {
+        if !exp[key].as_str().is_some_and(|s| s.chars().count() <= max && !s.chars().any(char::is_control))
+            && !(key == "pdfFooter" && exp[key].is_null()) {
             exp[key] = def["export"][key].clone();
         }
     }

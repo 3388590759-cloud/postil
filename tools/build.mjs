@@ -23,6 +23,7 @@ const targets = [
   ['host/tauri.conf.json', /"version"\s*:\s*"([^"]+)"/],
   ['web/package.json', /"version"\s*:\s*"([^"]+)"/],
   ['web/ui/src/version.js', /VERSION\s*=\s*'([^']+)'/],
+  ['tools/claude-plugin/.claude-plugin/plugin.json', /"version"\s*:\s*"([^"]+)"/],
 ];
 
 let mismatch = 0;

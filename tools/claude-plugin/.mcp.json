@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "postil": {
+      "type": "stdio",
+      "command": "${user_config.postilPath}",
+      "args": ["mcp"]
+    }
+  }
+}

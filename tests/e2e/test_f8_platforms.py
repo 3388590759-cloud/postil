@@ -169,10 +169,11 @@ def run(exe, work, jar):
             confirm_native_save(app, "另存为 " + fmt)
             saved = wait_for(lambda: next(folder.glob("审阅-表格*." + fmt.lower()), None), what="保存表格")
             if fmt == "PNG":
-                assert png(saved.read_bytes()) == size
+                width, height = png(saved.read_bytes())
+                assert width == size[0] and height > size[1], (size, width, height)
             else:
                 xml = saved.read_text(encoding="utf-8")
-                assert ET.fromstring(xml).tag.endswith("}svg")
+                assert ET.fromstring(xml).tag.endswith("}svg") and "Made with Postil" in xml
                 # 浏览器实际解码最终 SVG（包括 switch 的选择），检查表格不是空白。
                 raster = page.evaluate("""async xml => {
                   const img = new Image();

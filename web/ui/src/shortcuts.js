@@ -24,7 +24,7 @@ const translatedGroups = () => [
     ['findPrev', uiText("shortcuts.previous-match"), 'Shift+F3'],
     ['nextChange', uiText("shortcuts.next-change"), 'N', 'read'], ['prevChange', uiText("shortcuts.previous-change"), 'Shift+N', 'read'],
     ['autoReload', uiText("main.autoreload")], ['notices', uiText("shortcuts.new-file-notifications")],
-    ['zoomIn', uiText("shortcuts.zoom-in"), 'Ctrl+= Ctrl+NumpadAdd'], ['zoomOut', uiText("shortcuts.zoom-out"), 'Ctrl+- Ctrl+NumpadSubtract'],
+    ['zoomIn', uiText("shortcuts.zoom-in"), 'Ctrl+= Ctrl+Shift+= Ctrl+NumpadAdd'], ['zoomOut', uiText("shortcuts.zoom-out"), 'Ctrl+- Ctrl+NumpadSubtract'],
     ['zoomReset', uiText("shortcuts.reset-document-zoom"), 'Ctrl+0 Ctrl+Numpad0'],
     ['present', uiText("main.presentation-mode"), 'F5'], ['focus', uiText("main.focus-mode"), 'F11'],
     ['slidePrev', uiText("shortcuts.previous-slide"), 'Left Up', 'present'], ['slideNext', uiText("shortcuts.next-slide"), 'Right Down', 'present'],

@@ -93,6 +93,7 @@ mod imp {
         for (id, desc) in &progids {
             let (k, _) = registry.create_subkey(format!("{classes}\\{id}"))?;
             k.set_value("", &desc.to_string())?;
+            k.set_value("AppUserModelID", &crate::jump_list::APP_ID)?;
             k.set_value("FriendlyTypeName", &desc.to_string())?;
             let (di, _) = k.create_subkey("DefaultIcon")?;
             di.set_value("", &ico)?;
@@ -105,6 +106,7 @@ mod imp {
         }
         let (app, _) = registry.create_subkey(format!("{classes}\\Applications\\{}", exe_name(exe)))?;
         app.set_value("FriendlyAppName", &APP_NAME.to_string())?;
+        app.set_value("AppUserModelID", &crate::jump_list::APP_ID)?;
         let (c, _) = app.create_subkey("shell\\open\\command")?;
         c.set_value("", &cmd)?;
         let (di, _) = app.create_subkey("DefaultIcon")?;

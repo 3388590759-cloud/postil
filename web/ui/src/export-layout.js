@@ -3,13 +3,17 @@ import { choose } from './dialog.js';
 import { settings, setSettings } from './settings.js';
 import { el } from './util.js';
 
+export const PRODUCT_CREDIT = 'Made with Postil';
+
 const defaults = {
   pdfCover: false, pdfToc: false, pdfHeader: '{title}', get pdfFooter() { return uiText("export-layout.default-page-number"); },
   pdfLogo: '', pdfLogoPosition: 'header', watermark: '', imageSegmentHeight: 8000, attribution: true,
 };
 
 export function layoutSettings() {
-  return { ...defaults, ...settings.export };
+  const prefs = { ...defaults, ...settings.export };
+  prefs.pdfFooter ??= defaults.pdfFooter;
+  return prefs;
 }
 
 export async function layoutOptions(kind, { settingsOnly = false } = {}) {
@@ -34,11 +38,26 @@ export async function layoutOptions(kind, { settingsOnly = false } = {}) {
   let logoPosition;
   let logoTask;
   let logoError = '';
+  let includeComments;
+  let automaticFooter = settings.export?.pdfFooter == null;
   if (kind === 'pdf') {
     field('pdfCover', uiText("export-layout.generate-cover-reading-title-author-and-date"), 'checkbox');
     field('pdfToc', uiText("export-layout.generate-a-clickable-directory-page"), 'checkbox');
     field('pdfHeader', uiText("export-layout.header"), 'text', { maxlength: 100 });
-    field('pdfFooter', uiText("export-layout.footer-and-page-number-format"), 'text', { maxlength: 100 });
+    const footer = field('pdfFooter', uiText("export-layout.footer-and-page-number-format"), 'text', { maxlength: 100 });
+    const resetFooter = el('button', 'dlg-btn', { type: 'button', text: uiText('export-layout.default-footer') });
+    resetFooter.disabled = automaticFooter;
+    footer.oninput = () => {
+      automaticFooter = false;
+      resetFooter.disabled = false;
+    };
+    resetFooter.onclick = () => {
+      automaticFooter = true;
+      footer.value = defaults.pdfFooter;
+      footer.focus();
+      resetFooter.disabled = true;
+    };
+    box.append(resetFooter);
     box.append(el('div', 'dlg-detail', { text: uiText("export-layout.title-title-page-current-page-pages-total") }));
 
     const file = el('input', '', {
@@ -81,6 +100,12 @@ export async function layoutOptions(kind, { settingsOnly = false } = {}) {
     logoRow.append(file, logoPosition, clear, preview);
     box.append(logoRow);
     showLogo();
+    if (!settingsOnly) {
+      includeComments = el('input', '', { type: 'checkbox' });
+      const row = el('label', 'export-check');
+      row.append(includeComments, uiText('export-layout.include-comments'));
+      box.append(row);
+    }
   } else {
     field('imageSegmentHeight', uiText("export-layout.maximum-height-per-segment-output-pixels-600"), 'number', { min: 600, max: 16000, step: 1 });
   }
@@ -112,9 +137,10 @@ export async function layoutOptions(kind, { settingsOnly = false } = {}) {
     if (logoPosition) {
       patch.pdfLogo = logo;
       patch.pdfLogoPosition = logoPosition.value;
+      if (automaticFooter) patch.pdfFooter = null;
     }
     await setSettings({ export: patch });
-    return layoutSettings();
+    return { ...layoutSettings(), includeComments: !!includeComments?.checked };
   }
 }
 
@@ -243,7 +269,7 @@ export function imageMarks(rects, prefs) {
     const part = el('div', 'export-image-mark-part');
     Object.assign(part.style, { left: `${x}px`, top: `${y}px`, width: `${width}px`, height: `${height}px` });
     if (prefs.watermark) part.append(el('span', 'export-image-watermark', { text: prefs.watermark }));
-    if (prefs.attribution) part.append(el('span', 'export-image-attribution', { text: 'Made with Postil' }));
+    if (prefs.attribution) part.append(el('span', 'export-image-attribution', { text: PRODUCT_CREDIT }));
     layer.append(part);
   }
   document.body.append(layer);

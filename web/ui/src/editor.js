@@ -8,7 +8,7 @@ import { t as uiText } from './i18n.js';
 import { log } from './ipc.js';
 import { toast } from './util.js';
 import { settings } from './settings.js';
-import { bindings, conflicting } from './shortcuts.js';
+import { bindings, conflicting, keyboardChord } from './shortcuts.js';
 
 let CM = null;
 let loading = null;
@@ -72,6 +72,7 @@ function build(m) {
     '.cm-line': { padding: '0 24px 0 12px' },
     '.cm-gutters': { backgroundColor: 'var(--code-bg)', color: 'var(--muted)', border: 'none', paddingLeft: '8px' },
     '.cm-lineNumbers .cm-gutterElement': { padding: '0 6px 0 8px', minWidth: '28px', opacity: '.6' },
+    '.cm-comment-mark': { color: 'var(--accent)', paddingInline: '3px', cursor: 'help', fontWeight: 'bold' },
     '.cm-activeLineGutter': { backgroundColor: 'transparent', color: 'var(--fg)' },
     '.cm-activeLineGutter.cm-gutterElement': { opacity: '1' },
     '.cm-activeLine': { backgroundColor: 'color-mix(in srgb, var(--accent-soft) 75%, transparent)' },
@@ -123,7 +124,31 @@ function build(m) {
     },
     provide: (f) => EditorView.decorations.from(f),
   });
-  return { theme, highlight, flashEffect, flashField };
+  const commentEffect = StateEffect.define();
+  const commentField = StateField.define({
+    create: () => m.RangeSet.empty,
+    update(markers, tr) {
+      const replace = tr.effects.find(effect => effect.is(commentEffect));
+      return replace ? replace.value : markers.map(tr.changes);
+    },
+  });
+  class CommentMarker extends m.GutterMarker {
+    constructor(notes) {
+      super();
+      this.count = notes.length;
+      this.title = notes.join('\n');
+    }
+    eq(other) { return this.count === other.count && this.title === other.title; }
+    toDOM() {
+      const marker = document.createElement('span');
+      marker.className = 'cm-comment-mark';
+      marker.textContent = this.count === 1 ? '●' : String(this.count);
+      marker.title = this.title;
+      marker.setAttribute('aria-label', this.title);
+      return marker;
+    }
+  }
+  return { theme, highlight, flashEffect, flashField, commentEffect, commentField, CommentMarker };
 }
 
 function zoomTheme(z) {
@@ -204,7 +229,8 @@ export class SourceEditor {
       this.keyC.of(this.editKeymap()),
       this.indentC.of(this.indentation()),
       c.search({ top: true, createPanel: () => ({ dom: document.createElement('div'), top: true }), scrollToMatch: (r) => c.EditorView.scrollIntoView(r, { y: 'center' }) }),
-      K.flashField,
+      K.flashField, K.commentField,
+      c.gutter({ class: 'cm-comment-gutter', markers: view => view.state.field(K.commentField) }),
       this.wrapC.of(this.cfg.wrap ? c.EditorView.lineWrapping : []),
       this.roC.of(c.EditorState.readOnly.of(this.cfg.readOnly)),
       this.zoomC.of(zoomTheme(this.cfg.zoom)),
@@ -224,13 +250,25 @@ export class SourceEditor {
 
   editKeymap() {
     const ids = [...Object.keys(editorCommands), ...formatCommands, 'indent', 'outdent'];
-    this.keySignature = JSON.stringify(ids.map(id => bindings(id).filter(key => !conflicting(id, key))));
+    const keys = ids.map(id => bindings(id).filter(key => !conflicting(id, key)));
+    this.keySignature = JSON.stringify(keys);
     const stockHandlers = new Set([...Object.values(editorCommands).map(id => CM[id]), CM.indentMore, CM.indentLess, CM.selectParentSyntax]);
-    const configured = ids.flatMap(id => bindings(id).filter(key => !conflicting(id, key)).map(key => ({
-      key: cmKey(key), run: () => this.command(id, key),
-    })));
+    const configured = [];
+    const numpad = new Map();
+    ids.forEach((id, i) => {
+      for (const key of keys[i]) {
+        const run = () => this.command(id, key);
+        if (key.split('+').at(-1).startsWith('Numpad')) numpad.set(key, run);
+        else configured.push({ key: cmKey(key), run });
+      }
+    });
     const backspace = { key: 'Backspace', run: () => this.cfg.kind === 'markdown' && CM.deleteMarkupBackward(this.view) };
-    return CM.keymap.of([...configured, backspace, ...CM.defaultKeymap, ...CM.historyKeymap].filter(entry => !stockHandlers.has(entry.run)));
+    return [
+      CM.Prec.highest(CM.EditorView.domEventHandlers({
+        keydown: event => !!event.code?.startsWith('Numpad') && (numpad.get(keyboardChord(event))?.() ?? false),
+      })),
+      CM.keymap.of([...configured, backspace, ...CM.defaultKeymap, ...CM.historyKeymap].filter(entry => !stockHandlers.has(entry.run))),
+    ];
   }
 
   applyPreferences() {
@@ -257,6 +295,15 @@ export class SourceEditor {
     }
     if (id === 'insertLineBreak' && key !== 'Shift+Enter' && this.cfg.kind === 'markdown' && CM.insertNewlineContinueMarkup(this.view)) return true;
     return editorCommands[id] ? CM[editorCommands[id]](this.view) : false;
+  }
+
+  setCommentMarkers(rows) {
+    const { doc } = this.view.state;
+    const ranges = rows.filter(([line]) => line > 0 && line <= doc.lines)
+      .map(([line, notes]) => new K.CommentMarker(notes).range(doc.line(line).from));
+    const old = this.view.state.field(K.commentField);
+    const next = CM.RangeSet.of(ranges, true);
+    if (!CM.RangeSet.eq([old], [next])) this.view.dispatch({ effects: K.commentEffect.of(next) });
   }
 
   onUpdate(u) {

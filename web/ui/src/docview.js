@@ -940,6 +940,7 @@ export class DocView {
         cursor: () => { this.sync.cursorMoved(); this.hooks.cursor && this.hooks.cursor(this); },
       },
     });
+    this.cmts.scheduleSourceMarkers();
     this.updateToolbar();
     if (d.paged) this.textControls.reload();
     if (this.tab.mode !== 'read' && this.visible()) {
@@ -958,6 +959,7 @@ export class DocView {
     // 只看源码时阅读视图看不见：大文档先不刷新，切回阅读或分屏时再刷新
     if (this.tab.mode === 'source' && this.editor.doc.length > DEFER_HIDDEN_RENDER) { this.stale = true; this.cancelRefresh(); }
     else this.editRefresh();
+    this.cmts.scheduleSourceMarkers();
     if (this.dirty) this.scheduleBackup();
     if (this.dirty && settings.editor.autoSave === 'afterDelay') this.autoSaveSoon();
     this.hooks.edited && this.hooks.edited(this);
@@ -1593,6 +1595,7 @@ export class DocView {
     if (mode !== 'source' && this.stale) this.update();
     this.scrollToLine(line);
     if (mode !== 'read' && !this.editor) this.ensureEditor();
+    this.cmts.scheduleSourceMarkers();
     // 切到源码后直接可以打字：焦点交给这个标签的编辑器，首次切换等它建好
     if (mode === 'source') this.ensureEditor().then((ed) => { if (ed && this.tab.mode === 'source' && this.visible()) ed.focus(); });
     this.sync.driver = null;

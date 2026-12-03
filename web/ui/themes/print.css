@@ -100,6 +100,8 @@
   #views > .doc > .pane-read > .pdf-toc a { color: #233f60; text-decoration: none; overflow-wrap: anywhere; }
   #views > .doc > .pane-read > .pdf-toc .pdf-toc-empty { color: #45546a; }
   .content .pdf-toc-anchor { display: inline-block; width: 0; height: 1px; }
+  .content > .pdf-comments { break-before: page; }
+  .pdf-comments p { white-space: pre-wrap; overflow-wrap: anywhere; }
   #views > .doc.export-target > .pane-read > .pdf-watermark {
     display: grid;
     place-items: center;

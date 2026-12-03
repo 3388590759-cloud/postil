@@ -50,14 +50,25 @@ const rel = path.join(root, 'release');
 fs.mkdirSync(rel, { recursive: true });
 const zip = path.join(rel, `${product}-Portable_V${version}.zip`);
 const setup = path.join(rel, `${product}-Setup_V${version}.exe`);
+const pluginZip = path.join(rel, `${product}-Claude-Code_V${version}.zip`);
 try {
   const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
   execFileSync(tar, ['-a', '-c', '-f', zip, '-C', stage, product], { stdio: 'inherit' });
   buildInstaller(setup, dir);
+  const plugin = path.join(stage, 'claude-plugin');
+  const pluginFiles = ['.claude-plugin/plugin.json', '.mcp.json', 'README.md', 'skills/postil-review/SKILL.md'];
+  const configuredPlugin = path.join(root, 'tools', 'claude-plugin');
+  for (const name of pluginFiles) {
+    const destination = path.join(plugin, name);
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    fs.copyFileSync(path.join(configuredPlugin, name), destination);
+  }
+  fs.copyFileSync(path.join(root, 'LICENSE'), path.join(plugin, 'LICENSE.txt'));
+  execFileSync(tar, ['-a', '-c', '-f', pluginZip, '-C', plugin, ...pluginFiles, 'LICENSE.txt'], { stdio: 'inherit' });
 } finally {
   fs.rmSync(stage, { recursive: true, force: true });
 }
-for (const file of [zip, setup]) {
+for (const file of [zip, setup, pluginZip]) {
   console.log(`${path.relative(root, file)}（${(fs.statSync(file).size / 1024 / 1024).toFixed(1)} MiB）`);
 }
 
