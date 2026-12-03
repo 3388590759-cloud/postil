@@ -89,8 +89,10 @@ body.tab-detaching, body.tab-detaching * { cursor: grabbing !important; }
   display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px;
   border: 1px solid var(--border); border-radius: var(--radius); background: var(--chrome-bg); font-size: 13px;
 }
-::highlight(postil-reading-sentence) { background-color: var(--find-cur-bg); color: #161616; }
-.reading-speaking-block { background-color: var(--find-bg); }
+@media screen {
+  html:not(.export-prepare) ::highlight(postil-reading-sentence) { background-color: var(--find-cur-bg); color: #161616; }
+  html:not(.export-prepare) .reading-speaking-block { background-color: var(--find-bg); }
+}
 body.reading-focus { grid-template-rows: minmax(0, 1fr); }
 .reading-focus :is(#tabbar, #statusbar, #sidebar, #findbar, #linktip, .rail, .rail-tab, .doc-banner, .cmt-ins, .cmt-tools, .cmt-blockbtn, .code-copy) {
   display: none !important;

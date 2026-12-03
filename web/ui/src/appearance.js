@@ -48,6 +48,7 @@ let cssRequest = 0;
 let cssSheet;
 let paintedCss = '';
 let cssRevision = 0;
+let paletteFrame = 0;
 /** 测试用：强制明暗（null 表示按设置） */
 let forced = null;
 
@@ -91,8 +92,12 @@ export function enableCustomCss(enabled) {
   if (cssSheet) cssSheet.disabled = !enabled;
 }
 
+export function customCssActive() {
+  return !!paintedCss && !cssSheet.disabled;
+}
+
 export function diagramThemeKey(theme, scheme) {
-  return theme + '|' + scheme + (paintedCss && !cssSheet.disabled ? '|css-' + cssRevision : '');
+  return theme + '|' + scheme + (customCssActive() ? '|css-' + cssRevision : '');
 }
 
 export function fontOverridesCss() {
@@ -105,7 +110,7 @@ export function fontOverridesCss() {
 }
 
 function notify(change) {
-  if (!change.diagrams && !change.layout) return;
+  if (!change.diagrams && !change.layout && !change.palette) return;
   for (const fn of subs) {
     try { fn(change); } catch (e) { console.error(e); }
   }
@@ -140,6 +145,7 @@ function paint(settings, change) {
     if (d.style.getPropertyValue(prop) === value) continue;
     d.style.setProperty(prop, value);
     change.layout = true;
+    if (key === 'codeFont') change.editorFont = true;
   }
   if (cssStatus.text === paintedCss) return;
   if (!cssSheet) {
@@ -150,7 +156,7 @@ function paint(settings, change) {
   cssSheet.replaceSync(cssStatus.text);
   paintedCss = cssStatus.text;
   cssRevision++;
-  change.diagrams = change.layout = true;
+  change.diagrams = change.layout = change.editorFont = true;
 }
 
 /** 测试用：不改设置、强制亮色或暗色；null 恢复按设置 */
@@ -167,8 +173,20 @@ export function schemeLabel(pref = appearance.pref) {
   return (SCHEMES.find((s) => s.id === pref) || SCHEMES[0]).label;
 }
 
-darkMq.addEventListener('change', () => applyAppearance());
-document.fonts.addEventListener('loadingdone', () => notify({ layout: true }));
+function schedulePaletteCheck() {
+  if (!customCssActive() || paletteFrame) return;
+  paletteFrame = requestAnimationFrame(() => {
+    paletteFrame = 0;
+    if (customCssActive()) notify({ palette: true });
+  });
+}
+
+darkMq.addEventListener('change', () => {
+  applyAppearance();
+  schedulePaletteCheck();
+});
+window.addEventListener('resize', schedulePaletteCheck);
+document.fonts.addEventListener('loadingdone', () => notify({ layout: true, editorFont: true }));
 onSettings(() => {
   applyAppearance();
   if (settings.appearance.customCss !== requestedCssPath) refreshCustomCss();

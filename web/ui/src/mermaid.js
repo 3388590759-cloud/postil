@@ -4,7 +4,7 @@
 import { esc } from './util.js';
 import { stateTransitions } from './chart-elements.js';
 import { renderChart } from './charts.js';
-import { diagramThemeKey } from './appearance.js';
+import { customCssActive, diagramThemeKey, enableCustomCss } from './appearance.js';
 
 let loading = null;
 let configKey = '';
@@ -18,6 +18,15 @@ export const diagramActions = new WeakMap();
 const FONT = '"Microsoft YaHei UI","Microsoft YaHei","PingFang SC",sans-serif';
 /** 图里的文字字号（与正文一致，F12-04） */
 const FONT_PX = 14;
+const COLOR_NAMES = [
+  'bg', 'text', 'title', 'line', 'primary', 'primary-border', 'primary-text', 'secondary', 'tertiary',
+  'cluster-bg', 'cluster-border', 'label-bg', 'note-bg', 'note-border', 'note-text',
+  ...Array.from({ length: 8 }, (_, i) => 'pie' + (i + 1)),
+];
+const PALETTE_NAMES = ['dark', ...COLOR_NAMES];
+const HEX_COLOR = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
+let palette;
+let colorContext;
 
 function load() {
   if (window.mermaid) return Promise.resolve(window.mermaid);
@@ -33,10 +42,78 @@ function load() {
   return loading;
 }
 
+function readPalette(style) {
+  return Object.fromEntries(PALETTE_NAMES.map(name => [name, style.getPropertyValue('--mm-' + name).trim()]));
+}
+
+function normalizeColor(raw, context) {
+  if (HEX_COLOR.test(raw)) return raw;
+  if (!context || /^(inherit|initial|unset|revert(-layer)?)$/i.test(raw)) return '';
+  const probe = context.canvas;
+  probe.style.removeProperty('color');
+  probe.style.setProperty('color', raw, 'important');
+  if (!probe.style.color) return '';
+
+  // 先用 CSS 求值，再把现代色彩空间转换成 Mermaid 能解析的 sRGB。
+  context.fillStyle = getComputedStyle(probe).color;
+  const value = context.fillStyle;
+  if (HEX_COLOR.test(value) || value.startsWith('rgb')) return value;
+  context.clearRect(0, 0, 1, 1);
+  context.fillRect(0, 0, 1, 1);
+  const [r, g, b, alpha] = context.getImageData(0, 0, 1, 1).data;
+  return `rgba(${r}, ${g}, ${b}, ${alpha / 255})`;
+}
+
+function resolvePalette(raw) {
+  const needsContext = COLOR_NAMES.some(name => raw[name] && !HEX_COLOR.test(raw[name]));
+  if (needsContext && !colorContext) {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    canvas.style.setProperty('display', 'none', 'important');
+    colorContext = canvas.getContext('2d', { willReadFrequently: true });
+  }
+  const context = needsContext ? colorContext : null;
+  const colors = { dark: raw.dark === '0' || raw.dark === '1' ? raw.dark : '' };
+  if (context) document.documentElement.append(context.canvas);
+  try {
+    for (const name of COLOR_NAMES) colors[name] = normalizeColor(raw[name], context);
+  } finally {
+    context?.canvas.remove();
+  }
+  if (PALETTE_NAMES.every(name => colors[name])) return colors;
+
+  // 只替换解析失败的变量，保留当前主题的其他自定义颜色。
+  enableCustomCss(false);
+  try {
+    const builtIn = readPalette(getComputedStyle(document.documentElement));
+    for (const name of PALETTE_NAMES) colors[name] ||= builtIn[name];
+  } finally {
+    enableCustomCss(true);
+  }
+  return colors;
+}
+
+/** 在新批次或媒体条件变化时更新配色。渲染队列用快照检查过期结果。 */
+export function refreshMermaidPalette() {
+  const base = pageThemeKey();
+  if (!customCssActive()) {
+    palette = null;
+    return base;
+  }
+  const style = getComputedStyle(document.documentElement);
+  const raw = readPalette(style);
+  const input = JSON.stringify([raw, style.color, style.colorScheme]);
+  if (palette?.base === base && palette.input === input) return palette.key;
+  const colors = resolvePalette(raw);
+  const key = base + '|' + PALETTE_NAMES.map(name => colors[name]).join('/');
+  palette = { base, input, key, colors };
+  return key;
+}
+
 /** 当前主题的 Mermaid 配色（主题 CSS 里的 --mm-* 变量）；主题没有定义时返回 null */
 function themeVars() {
-  const cs = getComputedStyle(document.documentElement);
-  const v = (name) => cs.getPropertyValue(`--mm-${name}`).trim();
+  const colors = palette?.base === pageThemeKey() ? palette.colors : readPalette(getComputedStyle(document.documentElement));
+  const v = (name) => colors[name];
   if (!v('primary')) return null;
   const dark = v('dark') === '1';
   const text = v('text');
@@ -237,9 +314,14 @@ function errorHtml(e, syntax) {
   return `<div class="mermaid-error ${syntax ? 'mermaid-syntax' : 'mermaid-failed'}"><div class="mermaid-error-title">${syntax ? 'Mermaid 图表语法错误' : 'Mermaid 图表绘制失败'}</div><pre>${esc(msg)}</pre></div>`;
 }
 
-function pageKey() {
+function pageThemeKey() {
   const { theme, scheme } = document.documentElement.dataset;
   return diagramThemeKey(theme || 'postil', scheme || 'light');
+}
+
+function pageKey() {
+  const base = pageThemeKey();
+  return palette?.base === base ? palette.key : base;
 }
 
 async function ganttAxis(mm, code) {
@@ -345,22 +427,21 @@ async function renderOne(block, key, scheme) {
 
 /** 返回本次实际替换过内容的块，供正在查找或查看大图的视图更新引用。 */
 export function renderMermaidBlocks(list, theme, scheme, retry = false) {
-  const key = diagramThemeKey(theme, scheme);
   const changed = [];
   const pending = [];
-  if (pageKey() === key) {
-    for (const block of list) {
-      if (!block.isConnected) continue;
-      if (block.dataset.rendered === key && !(retry && block.querySelector('.mermaid-failed'))) continue;
-      const svg = !block.dataset.chart && cache.get(key + '|' + sourceOf(block));
-      const target = block.querySelector('.mermaid-svg');
-      if (svg && target) {
-        showSvg(target, svg);
-        block.dataset.rendered = key;
-        changed.push(block);
-      } else {
-        pending.push(block);
-      }
+  if (pageThemeKey() !== diagramThemeKey(theme, scheme)) return Promise.resolve(changed);
+  const key = refreshMermaidPalette();
+  for (const block of list) {
+    if (!block.isConnected) continue;
+    if (block.dataset.rendered === key && !(retry && block.querySelector('.mermaid-failed'))) continue;
+    const svg = !block.dataset.chart && cache.get(key + '|' + sourceOf(block));
+    const target = block.querySelector('.mermaid-svg');
+    if (svg && target) {
+      showSvg(target, svg);
+      block.dataset.rendered = key;
+      changed.push(block);
+    } else {
+      pending.push(block);
     }
   }
   if (!pending.length) return Promise.resolve(changed);
@@ -400,12 +481,14 @@ export function mermaidIdle() { return chain; }
 
 /** 在同一队列生成可独立显示的标签，保留阅读器已经绘制的版本。 */
 export function renderMermaidVector(block, theme, scheme) {
+  const base = diagramThemeKey(theme, scheme);
+  const key = pageThemeKey() === base ? refreshMermaidPalette() : base;
   const original = sourceOf(block);
-  const code = cache.get(diagramThemeKey(theme, scheme) + '|' + original)?.issue?.fixed || original;
+  const code = cache.get(key + '|' + original)?.issue?.fixed || original;
+  const options = themeConfig(scheme);
   const id = 'postil-mm-' + (++seq);
   const job = chain.then(async () => {
     const mm = await ensureMermaid();
-    const options = themeConfig(scheme);
     options.gantt.axisFormat = await ganttAxis(mm, code);
     options.htmlLabels = false;
     options.secure = [...mm.mermaidAPI.getSiteConfig().secure, 'htmlLabels'];
@@ -428,6 +511,7 @@ export async function ensureMermaid() {
   const mm = await load();
   if (!configKey) {
     const scheme = document.documentElement.dataset.scheme || 'light';
+    refreshMermaidPalette();
     mm.initialize(themeConfig(scheme));
     configKey = pageKey() + '|%m-%d';
   }

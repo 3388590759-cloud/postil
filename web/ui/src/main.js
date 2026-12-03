@@ -35,6 +35,7 @@ import { handleMcpRequest, buildReaderContext } from './mcp_bridge.js';
 import { showHealth } from './health.js';
 import { ReadingView, readingAvailable } from './reading.js';
 import { ReadingSpeech } from './reading-speech.js';
+import { refreshMermaidPalette } from './mermaid.js';
 
 const foundFiles = new Map();
 let noticePath = null;
@@ -94,13 +95,22 @@ const sidebar = new Sidebar($('#sidebar'), {
 });
 
 // ---------- 外观（F12） ----------
+let lastPaletteKey;
 onAppearance((c) => {
   if (document.documentElement.classList.contains('export-prepare')) return;
-  if (c.diagrams) reading.refreshAppearance();
+  let redraw = c.diagrams;
+  if (c.diagrams || c.palette) {
+    const key = refreshMermaidPalette();
+    redraw ||= key !== lastPaletteKey;
+    lastPaletteKey = key;
+  }
+  if (!redraw && !c.layout) return;
+  if (redraw) reading.refreshAppearance();
   for (const t of mgr.tabs) {
     if (!t.view || !t.view.data) continue;
     // 主题或明暗变了：Mermaid 图按新配色重画（视口附近的马上画，其余进入视口时再画）
-    if (c.diagrams) t.view.rerenderDiagrams();
+    if (redraw) t.view.rerenderDiagrams();
+    if (c.editorFont) t.view.editor?.view.requestMeasure();
     if (c.layout && t.view.visible()) {
       t.view.map.invalidate();
       t.view.markLayout();
