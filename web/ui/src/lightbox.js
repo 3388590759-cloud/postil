@@ -146,15 +146,24 @@ function cloneDiagram(svg) {
   const node = svg.cloneNode(true);
   node.querySelector('.chart-hits')?.remove();
   node.removeAttribute('style');
+  node.removeAttribute('tabindex');
   node.setAttribute('width', String(w));
   node.setAttribute('height', String(h));
   return { node, w, h };
 }
 
+function diagramSvg(src) {
+  return src.matches('.plantuml-page') ? src : src.querySelector('.mermaid-svg svg');
+}
+
 export function refreshLightbox(view, changed) {
-  if (!st?.vector || owner !== view || !changed.includes(origin)) return;
-  const svg = origin.querySelector('.mermaid-svg svg');
+  if (!st?.vector || owner !== view || !changed.includes(st.block)) return;
+  const svg = st.page ? st.block.querySelector('.plantuml-page[data-chart-page="' + st.page + '"]') : diagramSvg(st.block);
   if (!svg) { closeLightbox(); return; }
+  if (st.page) {
+    if (lastFocus === origin) lastFocus = svg;
+    origin = svg;
+  }
   const { node, w, h } = cloneDiagram(svg);
   item.replaceChildren(node);
   item.style.width = w + 'px';
@@ -164,7 +173,7 @@ export function refreshLightbox(view, changed) {
 }
 
 /**
- * 打开：img 元素或 .mermaid-block
+ * 打开：img、图表块或 PlantUML 分页图中的一页
  * @param opts.onSource 点“定位源码”时调用（灯箱先关闭）；不传则不显示这个按钮
  * @param opts.owner    打开大图的文档视图，见 closeLightboxOf
  */
@@ -179,7 +188,7 @@ export function openLightbox(src, opts = {}) {
     node = el('img', 'lb-img', { src: src.currentSrc || src.src, alt: src.alt || '', draggable: 'false' });
     w = src.naturalWidth; h = src.naturalHeight;
   } else {
-    const svg = src.querySelector('.mermaid-svg svg');
+    const svg = diagramSvg(src);
     if (!svg) return;
     ({ node, w, h } = cloneDiagram(svg));
     vector = true;
@@ -188,7 +197,7 @@ export function openLightbox(src, opts = {}) {
   item.classList.toggle('vector', vector);
   item.style.width = w + 'px';
   item.style.height = h + 'px';
-  st = { x: 0, y: 0, s: 1, w, h, vector };
+  st = { x: 0, y: 0, s: 1, w, h, vector, block: src.closest('.mermaid-block'), page: src.dataset.chartPage };
   origin = src;
   owner = opts.owner || null;
   onSource = typeof opts.onSource === 'function' ? opts.onSource : null;
@@ -251,7 +260,7 @@ async function toPng(src) {
     // 本地图片走 asset 协议，跟页面不同源：要带 CORS 请求，画布才能导出
     cors = !/^(data|blob):/i.test(url);
   } else {
-    const svg = src.querySelector('.mermaid-svg svg');
+    const svg = diagramSvg(src);
     if (!svg) throw new Error(uiText("lightbox.the-chart-s-not-ready-yet"));
     const vb = svg.viewBox && svg.viewBox.baseVal;
     const r = svg.getBoundingClientRect();

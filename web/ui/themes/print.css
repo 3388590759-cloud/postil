@@ -64,6 +64,8 @@
   .content thead th { position: static !important; }
   .content thead { display: table-header-group; }
   .content tr, .mermaid-block, .math-block, .content blockquote, .content img, .katex-display, .content details { break-inside: avoid; }
+  .mermaid-block.chart-multipage { break-inside: auto; }
+  .chart-multipage .plantuml-page { break-inside: avoid; }
   .code-block { overflow: visible !important; break-inside: avoid; }
   .content h1, .content h2, .content h3, .content h4, .content h5 { break-after: avoid; }
   .content p { orphans: 3; widows: 3; }

@@ -11,6 +11,17 @@ fn fingerprint(text: &str) -> String {
     format!("{hash:x}")
 }
 
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    let bytes = text.as_bytes();
+    for (i, &ch) in bytes.iter().enumerate() {
+        if ch == b'\n' || (ch == b'\r' && bytes.get(i + 1) != Some(&b'\n')) {
+            starts.push(i + 1);
+        }
+    }
+    starts
+}
+
 pub struct Chart {
     pub start: usize,
     pub end: usize,
@@ -108,13 +119,7 @@ impl Elements {
             return out;
         }
 
-        let mut starts = vec![0];
-        let bytes = text.as_bytes();
-        for (i, &ch) in bytes.iter().enumerate() {
-            if ch == b'\n' || (ch == b'\r' && bytes.get(i + 1) != Some(&b'\n')) {
-                starts.push(i + 1);
-            }
-        }
+        let starts = line_starts(text);
         let line = |byte| starts.partition_point(|&s| s <= byte);
         let mut events = Parser::new_ext(
             text,
@@ -306,6 +311,132 @@ impl Elements {
     }
 }
 
+pub(crate) struct TextBlock {
+    line: usize,
+    heading: String,
+    text: String,
+    hash: String,
+}
+
+fn joins_cjk(left: &str, right: &str) -> bool {
+    // 与 render.js 的 cjkSoftBreak 规则一致。
+    let cjk = |ch| matches!(ch,
+        '\u{2e80}'..='\u{312f}' | '\u{3200}'..='\u{faff}'
+        | '\u{fe30}'..='\u{fe4f}' | '\u{ff00}'..='\u{ffef}'
+    );
+    left.chars().next_back().is_some_and(cjk) && right.chars().next().is_some_and(cjk)
+}
+
+/// 预览不可用时，按 Markdown 顶层块的可见文字建立索引。
+pub(crate) fn text_blocks(text: &str) -> Vec<TextBlock> {
+    let starts = line_starts(text);
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    let mut blocks = Vec::new();
+    let mut depth = 0;
+    let mut block = None;
+    let mut heading = String::new();
+    let mut soft_break = false;
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        match event {
+            Event::Start(tag) => {
+                if depth == 0 && !matches!(tag, Tag::HtmlBlock | Tag::MetadataBlock(_)) {
+                    block = Some((
+                        starts.partition_point(|&start| start <= range.start),
+                        matches!(tag, Tag::Heading { .. }),
+                        String::new(),
+                    ));
+                }
+                depth += 1;
+            }
+            Event::End(tag) => {
+                depth -= 1;
+                if depth == 0 {
+                    soft_break = false;
+                    if let Some((line, is_heading, visible)) = block.take() {
+                        let visible = visible.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if visible.is_empty() { continue; }
+                        if is_heading { heading.clone_from(&visible); }
+                        blocks.push(TextBlock { line, heading: heading.clone(), hash: fingerprint(&visible), text: visible });
+                    }
+                } else if matches!(tag, TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::CodeBlock | TagEnd::TableCell) {
+                    soft_break = false;
+                    if let Some((_, _, visible)) = &mut block { visible.push(' '); }
+                }
+            }
+            Event::Text(text) | Event::Code(text) => {
+                if let Some((_, _, visible)) = &mut block {
+                    if soft_break && !joins_cjk(visible, &text) {
+                        visible.push(' ');
+                    }
+                    soft_break = false;
+                    visible.push_str(&text);
+                }
+            }
+            Event::SoftBreak => {
+                soft_break = true;
+            }
+            Event::HardBreak => {
+                soft_break = false;
+                if let Some((_, _, visible)) = &mut block { visible.push(' '); }
+            }
+            _ => {}
+        }
+    }
+    blocks
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BlockMatch {
+    Line(u32),
+    Ambiguous,
+    Missing,
+}
+
+fn closest_block<'a>(
+    anchor: &Value,
+    positions: impl Iterator<Item = (usize, &'a str, &'a str, &'a str)>,
+) -> BlockMatch {
+    let heading = anchor["heading"].as_str();
+    let hash = anchor["blockHash"].as_str();
+    let quote = anchor["quote"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+    let hint = anchor["line"].as_u64().and_then(|n| usize::try_from(n).ok());
+    let mut best = None;
+    let mut tied = false;
+    for (line, title, text, key) in positions {
+        let same_hash = hash == Some(key);
+        if !same_hash && (quote.is_empty() || !text.starts_with(&quote)) { continue; }
+        let rank = (!same_hash, heading.is_some_and(|h| h != title), hint.map_or(0, |h| h.abs_diff(line)));
+        match best {
+            None => best = Some((rank, line)),
+            Some((old, _)) if rank < old => { best = Some((rank, line)); tied = false; }
+            Some((old, _)) if rank == old => tied = true,
+            _ => {}
+        }
+    }
+    if tied {
+        return BlockMatch::Ambiguous;
+    }
+    best.and_then(|(_, line)| u32::try_from(line).ok())
+        .map_or(BlockMatch::Missing, BlockMatch::Line)
+}
+
+pub(crate) fn text_block_line(blocks: &[TextBlock], anchor: &Value) -> BlockMatch {
+    closest_block(anchor, blocks.iter().map(|b| (b.line, b.heading.as_str(), b.text.as_str(), b.hash.as_str())))
+}
+
+impl Elements {
+    pub(crate) fn chart_block_line(&self, anchor: &Value) -> Option<u32> {
+        let hit = closest_block(anchor, self.charts.iter().map(|c| {
+            let quote = c.code.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+            (c.start, c.heading.as_str(), quote, c.hash.as_str())
+        }));
+        match hit {
+            BlockMatch::Line(line) => Some(line),
+            BlockMatch::Ambiguous | BlockMatch::Missing => None,
+        }
+    }
+}
+
 /// 仅在需要离线元素位置时解析一次，同一份文档的 CLI/MCP 请求共享索引。
 pub fn locate(cache: &OnceCell<Elements>, text: &str, doc: &std::path::Path, c: &Map<String, Value>) -> Option<Loc> {
     let a = c.get("anchor")?;
@@ -371,5 +502,36 @@ mod tests {
             (loc.line, loc.quote.as_deref(), loc.changed),
             (Some(5), Some("4"), true)
         );
+    }
+}
+
+#[cfg(test)]
+mod source_block_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn marked_up_multiline_block_matches_as_visible_text() {
+        let source = "# Review\n\nRich **source** [block](https://example.com)\nacross two lines.\n\nRich source block across two lines.\n";
+        let blocks = text_blocks(source);
+        let anchor = json!({"quote":"Rich source block across two lines.", "heading":"Review", "line":3,
+            "blockHash":fingerprint("Rich source block across two lines.")});
+        assert_eq!(text_block_line(&blocks, &anchor), BlockMatch::Line(3));
+
+        let ambiguous = json!({"quote":"Rich source block across two lines.", "heading":"Review"});
+        assert_eq!(text_block_line(&blocks, &ambiguous), BlockMatch::Ambiguous);
+    }
+
+    #[test]
+    fn source_block_keeps_cjk_folds_and_legacy_html() {
+        let source = "# 标题\n\n甲乙**丙丁**\n戊己。\n\n<div>旧的 HTML 块。</div>\n";
+        let cjk = "甲乙丙丁戊己。";
+        let comments = [
+            json!({"id":"c_cjk", "scope":"block", "anchor":{"quote":cjk, "blockHash":fingerprint(cjk), "line":3}}),
+            json!({"id":"c_raw", "scope":"block", "anchor":{"quote":"旧的 HTML 块。", "line":6}}),
+        ];
+        let lines = crate::review::source_lines(std::path::Path::new("sample.md"), source, &comments);
+        assert_eq!(lines["c_cjk"], 3);
+        assert_eq!(lines["c_raw"], 6);
     }
 }

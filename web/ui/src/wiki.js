@@ -239,7 +239,12 @@ export async function populateWiki(view, sequence, snapshotOnly = false) {
           if (size[2]) { img.height = Number(size[2]); img.style.aspectRatio = size[1] + ' / ' + size[2]; }
         }
         img.alt = size || !alias ? basename(hit.path) : alias;
-        img.src = fileSrc(hit.path) + '?v=' + hit.revision;
+        const src = fileSrc(hit.path) + '?v=' + hit.revision;
+        if (view.hooks.authorizeImages) {
+          await view.hooks.authorizeImages([src]);
+          if (!current()) return;
+        }
+        img.src = src;
         if (node.dataset.srcLine) img.dataset.srcLine = node.dataset.srcLine;
         node.replaceChildren(img);
         continue;
@@ -262,6 +267,10 @@ export async function populateWiki(view, sequence, snapshotOnly = false) {
         if (expandedChars > maxExpandedChars) throw new Error(uiText("wiki.the-total-content-embedded-exceeds-the-maximum"));
         const fragment = fragmentOf(renderMarkdown(text, dirname(hit.path), true), part);
         localize(fragment, hit.path, source);
+        if (view.hooks.authorizeImages) {
+          await view.hooks.authorizeImages([...fragment.querySelectorAll('img[src]')].map(img => img.getAttribute('src')));
+          if (!current()) return;
+        }
         const chain = new Set(ancestors).add(identity);
         const count = occurrences.get(identity) || 0;
         occurrences.set(identity, count + 1);

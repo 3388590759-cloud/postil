@@ -13,7 +13,7 @@ export const menuOpen = () => !!closeFn;
  * @param items [{ label, kbd, action, disabled, checked, note } | { sep: true } | { title }]
  * @param at    锚点元素，或 { x, y }（客户区坐标）
  */
-export function showMenu(items, at, { align = 'left' } = {}) {
+export function showMenu(items, at, { align = 'left', focus = false } = {}) {
   closeMenu();
   const box = document.querySelector('body > #menu');
   const previous = document.activeElement;
@@ -98,5 +98,5 @@ export function showMenu(items, at, { align = 'left' } = {}) {
     closeFn = null;
     if (restore && previous?.isConnected) previous.focus({ preventScroll: true });
   };
-  if (document.activeElement === previous && previous?.matches(':focus-visible')) focusRow(0);
+  if (focus || (document.activeElement === previous && previous?.matches(':focus-visible'))) focusRow(0);
 }

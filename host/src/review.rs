@@ -193,9 +193,18 @@ fn fallback(search: &str, doc: &Path, c: &Map<String, Value>, elements: &std::ce
     loc
 }
 
+fn literal_block_line(text: &str, anchor: &Value) -> Option<u32> {
+    let first = anchor["quote"].as_str()?.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let hint = anchor["line"].as_u64().and_then(|line| u32::try_from(line).ok());
+    find_near(text, first, hint).map(|(line, _)| line)
+}
+
 /// 预览尚未刷新时只从当前源码定位。旧行号仅用于选择近邻，不作为命中结果。
 pub fn source_lines(path: &Path, text: &str, comments: &[Value]) -> HashMap<String, u32> {
+    use crate::element_loc::{self, BlockMatch};
     let elements = std::cell::OnceCell::new();
+    let blocks = std::cell::OnceCell::new();
+    let kind = crate::docs::kind_of(path).0;
     let mut lines = HashMap::new();
     for entry in comments {
         let Some(c) = entry.as_object() else { continue };
@@ -210,10 +219,18 @@ pub fn source_lines(path: &Path, text: &str, comments: &[Value]) -> HashMap<Stri
                 .and_then(|loc| if loc.lost { None } else { loc.line }),
             "block" => {
                 let anchor = &entry["anchor"];
-                let Some(quote) = anchor["quote"].as_str() else { continue };
-                let Some(first) = quote.lines().map(str::trim).find(|line| !line.is_empty()) else { continue };
-                let hint = anchor["line"].as_u64().and_then(|line| u32::try_from(line).ok());
-                find_near(text, first, hint).map(|(line, _)| line)
+                if anchor["blockHash"].as_str().is_some_and(|hash| hash.starts_with("mm-")) {
+                    elements.get_or_init(|| crate::element_loc::Elements::parse(text, kind == "mermaid"))
+                        .chart_block_line(anchor)
+                } else if kind == "markdown" {
+                    match element_loc::text_block_line(blocks.get_or_init(|| element_loc::text_blocks(text)), anchor) {
+                        BlockMatch::Line(line) => Some(line),
+                        BlockMatch::Ambiguous => None,
+                        BlockMatch::Missing => literal_block_line(text, anchor),
+                    }
+                } else {
+                    literal_block_line(text, anchor)
+                }
             }
             _ => None,
         };

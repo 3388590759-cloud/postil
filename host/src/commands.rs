@@ -322,7 +322,15 @@ pub async fn pick_and_open<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<
 }
 
 #[tauri::command]
-pub async fn tab_drop<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, tab: TabState, last: bool, cursor: Option<(i32, i32)>, new_window: Option<bool>) -> Result<wm::DropResult, String> {
+pub fn tab_targets<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>) -> Vec<wm::TabTarget> {
+    wm::tab_targets(&app, window.label())
+}
+
+#[tauri::command]
+pub async fn tab_drop<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, tab: TabState, last: bool, cursor: Option<(i32, i32)>, new_window: Option<bool>, target: Option<String>) -> Result<wm::DropResult, String> {
+    if let Some(target) = target {
+        return wm::move_tab_to(&app, window.label(), &target, tab).await;
+    }
     wm::tab_drop(&app, &window, tab, last, cursor, new_window.unwrap_or(false))
 }
 
@@ -1246,11 +1254,9 @@ pub fn log_js(level: String, msg: String) {
 
 /// 前端响应主进程转发的 MCP 查询（阅读上下文、批注实时定位、WebView 渲染校验）
 #[tauri::command]
-pub fn mcp_reply<R: Runtime>(app: AppHandle<R>, id: String, result: Value) {
+pub fn mcp_reply<R: Runtime>(app: AppHandle<R>, id: String, result: Value) -> bool {
     let tx = core(&app).pending_rpc.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-    if let Some(tx) = tx {
-        let _ = tx.send(result);
-    }
+    tx.is_some_and(|tx| tx.send(result).is_ok())
 }
 
 /// F5-04 检测本机 AI 工具与 Postil MCP 配置状态

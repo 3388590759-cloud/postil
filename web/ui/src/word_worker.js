@@ -2,13 +2,13 @@ import { invoke, fileSrc } from './ipc.js';
 import { dirname, el } from './util.js';
 import { settings } from './settings.js';
 import { setLanguage } from './i18n.js';
-import { forceScheme } from './appearance.js';
+import { applyCustomCss, forceScheme } from './appearance.js';
 import { renderDocument } from './render.js';
 import { populateWiki } from './wiki.js';
 import { renderMermaidBlocks } from './mermaid.js';
 import { buildWordBlocks, exportSnapshot } from './export.js';
 
-async function prepareDocumentShell(content) {
+async function prepareDocumentShell(content, css) {
   const stylesheet = el('link', '', { rel: 'stylesheet', href: 'themes/app.css' });
   const ready = new Promise((resolve, reject) => {
     stylesheet.onload = resolve;
@@ -25,29 +25,33 @@ async function prepareDocumentShell(content) {
   views.append(doc);
   main.append(views);
   forceScheme('light');
+  if (css !== null) applyCustomCss(settings.appearance.customCss, css);
   document.documentElement.classList.add('export-prepare');
   await ready;
 }
 
-try {
-  const { doc, format, output, math, settings: config, language } = await invoke('word_input');
-  Object.assign(settings, config);
-  setLanguage(language);
-  const content=document.querySelector('.content');
-  if (format !== 'docx') await prepareDocumentShell(content);
-  const fragment=renderDocument(doc.text,{...doc,baseDir:dirname(doc.path),fragment:true});
-  const prefix=fileSrc('');
-  const paths=new Set();
-  for (const img of fragment.querySelectorAll('img[src]')) {
-    const src=img.getAttribute('src');
+async function authorizeImages(sources) {
+  const prefix = fileSrc('');
+  const paths = new Set();
+  for (const src of sources) {
     if (src.startsWith(prefix)) {
       try { paths.add(decodeURIComponent(src.slice(prefix.length).split(/[?#]/)[0])); } catch { /* 无效的图片路径 */ }
     }
   }
-  if (paths.size) await invoke('word_images',{paths:[...paths]});
+  if (paths.size) await invoke('word_images', { paths: [...paths] });
+}
+
+try {
+  const { doc, format, output, math, settings: config, language, workspace, custom_css: css } = await invoke('word_input');
+  Object.assign(settings, config);
+  setLanguage(language);
+  const content=document.querySelector('.content');
+  if (format !== 'docx') await prepareDocumentShell(content, css);
+  const fragment=renderDocument(doc.text,{...doc,baseDir:dirname(doc.path),fragment:true});
+  await authorizeImages([...fragment.querySelectorAll('img[src]')].map(img => img.getAttribute('src')));
   content.replaceChildren(fragment);
   await populateWiki({tab:{path:doc.path},content,text:()=>doc.text,renderSeq:1,
-    hooks:{workspace:()=>null,watchEmbeds:async()=>{}}},1,true);
+    hooks:{workspace:()=>workspace,watchEmbeds:async()=>{},authorizeImages}},1,true);
   const theme = document.documentElement.dataset.theme;
   await renderMermaidBlocks([...content.querySelectorAll('.mermaid-block')],theme,'light',true);
   if (format === 'docx') {

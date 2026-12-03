@@ -627,8 +627,8 @@ async function richFragment(v, range, profile, { element = null, withFigureImage
     // Mermaid 图表 → 2 倍白底 PNG
     for (const node of Array.from(box.querySelectorAll('.mermaid-block'))) {
       const l = L(node);
-      const svg = l?.querySelector('.mermaid-svg svg');
-      if (!svg) {
+      const figures = l?.querySelectorAll('.mermaid-svg > svg');
+      if (!figures?.length) {
         if (profile) {
           const pre = document.createElement('pre');
           pre.textContent = l?.querySelector('.mermaid-src')?.textContent || node.textContent;
@@ -639,16 +639,20 @@ async function richFragment(v, range, profile, { element = null, withFigureImage
         if (!node.querySelector('.mermaid-error')) node.remove();
         continue;
       }
-      const { dataUrl, w: natW, h: natH } = await svgToPngDataUrl(svg);
-      const r = svg.getBoundingClientRect();
-      const rawW = r.width > 0 ? r.width : natW;
-      const rawH = r.height > 0 ? r.height : natH;
-      const w = Math.min(RICH_IMG_MAX_W, Math.round(rawW));
-      const h = Math.max(1, Math.round(rawH * (w / Math.max(1, rawW))));
-      const p = document.createElement('p');
-      p.setAttribute('style', 'text-align:center;margin:12px 0');
-      p.innerHTML = `<img src="${dataUrl}" width="${w}" height="${h}" alt="${esc(figureAlt())}">`;
-      node.replaceWith(p);
+      const images = [];
+      for (const svg of figures) {
+        const { dataUrl, w: natW, h: natH } = await svgToPngDataUrl(svg);
+        const r = svg.getBoundingClientRect();
+        const rawW = r.width > 0 ? r.width : natW;
+        const rawH = r.height > 0 ? r.height : natH;
+        const w = Math.min(RICH_IMG_MAX_W, Math.round(rawW));
+        const h = Math.max(1, Math.round(rawH * (w / Math.max(1, rawW))));
+        const p = document.createElement('p');
+        p.setAttribute('style', 'text-align:center;margin:12px 0');
+        p.innerHTML = `<img src="${dataUrl}" width="${w}" height="${h}" alt="${esc(figureAlt())}">`;
+        images.push(p);
+      }
+      node.replaceWith(...images);
     }
     if (profile) {
       for (const svg of box.querySelectorAll('svg')) {
@@ -920,21 +924,23 @@ function creditedFigure({ xml, w, h }) {
 export async function exportFigure(v, node, format, save, revision, hooks = {}) {
   if (!checkExportable(v)) return;
   const table = node.matches('table');
+  const page = node.dataset.chartPage;
+  const block = page ? node.closest('.mermaid-block') : node;
   const label = table ? uiText("anchor.table") : uiText("anchor.diagram");
   const current = () => {
-    if (v.disposed || revision !== v.renderSeq || !v.content.contains(node)) throw new Error(label + uiText("export.changed-re-select"));
+    if (v.disposed || revision !== v.renderSeq || !v.content.contains(block)) throw new Error(label + uiText("export.changed-re-select"));
   };
   busy = true;
   let restore, stage;
   try {
     current();
     const line = node.closest('[data-line]')?.dataset.line;
-    const suffix = '-' + label + (line == null ? '' : '-L' + (Number(line) + 1));
+    const suffix = '-' + label + (line == null ? '' : '-L' + (Number(line) + 1)) + (page ? '-P' + page : '');
     const path = save ? await invoke('export_save_dialog', { kind: 'figure-' + format, path: v.tab.path, suffix }) : null;
     if (save && !path) return;
     current();
     const range = document.createRange();
-    range.selectNode(node);
+    range.selectNode(block);
     restore = await prepareForExport(v, hooks, range);
     current();
     let figure, data;
@@ -958,10 +964,11 @@ export async function exportFigure(v, node, format, save, revision, hooks = {}) 
         figure = await tableFigure(copy, figurePng, format === 'svg');
       }
     } else {
-      const svg = node.matches('svg') ? node : node.querySelector(':scope > .mermaid-svg > svg');
+      const svg = page ? block.querySelector('.plantuml-page[data-chart-page="' + page + '"]') :
+        node.matches('svg') ? node : node.querySelector(':scope > .mermaid-svg > svg');
       if (!svg) throw new Error(uiText("export.charts-have-not-been-drawn-successfully-check"));
-      if (format === 'svg' && node.dataset.chart && node.matches('.mermaid-block')) {
-        figure = standaloneChart(svg, node.dataset.chart);
+      if (format === 'svg' && block.dataset.chart && block.matches('.mermaid-block')) {
+        figure = standaloneChart(svg, block.dataset.chart);
       } else {
         figure = diagramSvg(svg);
         if (format === 'svg' && node.matches('.mermaid-block') && svg.querySelector('foreignObject')) {
@@ -1025,9 +1032,9 @@ const exportScript = () => `(function(){
 var lb=null,s=1,x=0,y=0,d=null;
 function ap(c){c.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
 function close(){if(lb){lb.remove();lb=null;}}
-document.addEventListener('click',function(e){
-  var t=e.target.closest('.mermaid-block,.content img');if(!t||lb||e.target.closest('a'))return;
-  var src=t.tagName==='IMG'?t:t.querySelector('svg');if(!src)return;
+function open(e){
+  var t=e.target.closest('.plantuml-page,.mermaid-block,.content img');if(!t||lb||e.target.closest('a'))return;
+  var src=t.matches('img,.plantuml-page')?t:t.querySelector('svg');if(!src)return;
   var r=src.getBoundingClientRect(),w=r.width,h=r.height;if(!w||!h)return;
   lb=document.createElement('div');lb.className='postil-lightbox';lb.innerHTML='<div class="lb-stage"><div class="lb-content"></div></div><div class="lb-hint"></div>';
   lb.querySelector('.lb-hint').textContent=${JSON.stringify(uiText("export.roller-zoom-drag-horizontal-click-on-space")).replaceAll('<', '\\u003c')};
@@ -1038,8 +1045,9 @@ document.addEventListener('click',function(e){
   st.addEventListener('mousedown',function(ev){d={x:ev.clientX,y:ev.clientY,tx:x,ty:y,m:false};});
   st.addEventListener('mousemove',function(ev){if(!d)return;d.m=true;x=d.tx+ev.clientX-d.x;y=d.ty+ev.clientY-d.y;ap(c);});
   st.addEventListener('mouseup',function(ev){var moved=d&&d.m;d=null;if(!moved&&ev.target===st)close();});
-});
-document.addEventListener('keydown',function(e){if(e.key==='Escape')close();});
+}
+document.addEventListener('click',open);
+document.addEventListener('keydown',function(e){if(e.key==='Escape')close();else if(!lb&&(e.key==='Enter'||e.key===' ')&&e.target.matches('.plantuml-page')){e.preventDefault();open(e);}});
 function sh(w){var m=w.scrollWidth-w.clientWidth;w.classList.toggle('sh-l',w.scrollLeft>1);w.classList.toggle('sh-r',w.scrollLeft<m-1);}
 function mark(){document.querySelectorAll('.content .table-wrap').forEach(function(w){var t=w.querySelector(':scope>table'),wide=!!t&&t.offsetWidth>w.clientWidth+1;w.classList.toggle('scroll',wide);if(wide)sh(w);else w.classList.remove('sh-l','sh-r');});}
 mark();addEventListener('resize',mark);

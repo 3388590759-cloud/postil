@@ -41,7 +41,7 @@ fn selected<R: Runtime>(app: &AppHandle<R>) -> Option<(String, PathBuf)> {
     valid_path(raw).then(|| (raw.to_string(), core.paths.data_dir.join(raw)))
 }
 
-fn read(path: &Path) -> Result<String, String> {
+pub(crate) fn read(path: &Path) -> Result<String, String> {
     let err = |e: io::Error| match e.kind() {
         io::ErrorKind::NotFound => "找不到自定义 CSS 文件".into(),
         _ => format!("无法读取自定义 CSS：{e}"),

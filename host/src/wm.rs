@@ -865,6 +865,52 @@ pub struct DropResult {
     pub target: Option<String>,
 }
 
+#[derive(Serialize)]
+pub struct TabTarget {
+    label: String,
+    title: Option<String>,
+    number: usize,
+}
+
+pub fn tab_targets<R: Runtime>(app: &AppHandle<R>, source: &str) -> Vec<TabTarget> {
+    let core = core(app);
+    let state = core.lock();
+    state.windows.iter().enumerate()
+        .filter(|(_, w)| w.ready && w.label != source)
+        .map(|(i, w)| TabTarget {
+            label: w.label.clone(),
+            title: w.active.and_then(|i| w.tabs.get(i)).and_then(|t| t.path.as_deref())
+                .and_then(|path| std::path::Path::new(path).file_name())
+                .map(|name| name.to_string_lossy().into_owned()),
+            number: i + 1,
+        })
+        .collect()
+}
+
+/// 显式选择窗口时等待对方接收并上报状态。超时、拒绝或关窗会保留源标签。
+pub async fn move_tab_to<R: Runtime>(app: &AppHandle<R>, source: &str, target: &str, mut tab: TabState) -> Result<DropResult, String> {
+    tab.sanitize();
+    if !crate::backup::valid_id(&tab.id) || tab.path.is_none() {
+        return Err("没有可移动的文档标签".into());
+    }
+    if source == target || !core(app).lock().win(target).is_some_and(|w| w.ready) {
+        return Err("目标窗口已关闭，请重新选择".into());
+    }
+    if app.get_webview_window(target).is_none() {
+        return Err("目标窗口已关闭，请重新选择".into());
+    }
+    let r = mcp_rpc(app, target, json!({ "kind": "adoptTab", "tab": tab }), std::time::Duration::from_secs(8)).await?;
+    if r.as_str() == Some("duplicate") {
+        return Err("目标窗口已打开此文件，原标签已保留".into());
+    }
+    if r.as_str() != Some("moved") {
+        return Err("目标窗口未能接收标签，原标签已保留".into());
+    }
+    let window = app.get_webview_window(target).ok_or("目标窗口已关闭，请重新选择")?;
+    platform::bring_to_front(&window);
+    Ok(DropResult { action: "moved", target: Some(target.to_owned()) })
+}
+
 /// 标签拖到窗口外松开
 pub fn tab_drop<R: Runtime>(app: &AppHandle<R>, source: &WebviewWindow<R>, mut tab: TabState, last: bool, cursor: Option<(i32, i32)>, new_window: bool) -> Result<DropResult, String> {
     tab.sanitize();

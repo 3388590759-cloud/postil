@@ -1,6 +1,7 @@
 import { t as uiText } from './i18n.js';
 import { ask, answerDialog } from './dialog.js';
 import { shortcutGroups, shortcutHint } from './shortcuts.js';
+import { onSettings } from './settings.js';
 import { el } from './util.js';
 
 export async function commandPalette(run, available) {
@@ -11,9 +12,6 @@ export async function commandPalette(run, available) {
   const list = el('div', 'palette-results', { id: 'palette-results', role: 'listbox', 'aria-label': uiText("palette.command") });
   const status = el('p', 'f13-muted', { role: 'status' });
   body.append(input, list, status);
-  const all = shortcutGroups.flatMap(group => group.commands.map(command => ({
-    ...command, group: group.label, enabled: available(command.id),
-  })));
   let shown = [], active = -1, chosen = null;
 
   function select(index) {
@@ -30,13 +28,18 @@ export async function commandPalette(run, available) {
   }
 
   function execute(index) {
-    if (!shown[index]?.enabled) return;
-    chosen = shown[index].id;
+    const entry = shown[index];
+    if (!entry?.enabled || !available(entry.id)) return;
+    chosen = entry.id;
     answerDialog('run');
   }
 
-  function render() {
+  function render(keepSelection = false) {
+    const previous = keepSelection ? shown[active]?.id : null;
     const parts = input.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    const all = shortcutGroups.flatMap(group => group.commands.map(command => ({
+      id: command.id, title: command.title, group: group.label, enabled: available(command.id),
+    })));
     shown = all.filter(entry => {
       const text = `${entry.title} ${entry.group} ${entry.id} ${shortcutHint(entry.id)}`.toLowerCase();
       return parts.every(part => text.includes(part));
@@ -56,7 +59,8 @@ export async function commandPalette(run, available) {
     status.textContent = shown.length ? '' : uiText("palette.no-matching-commands");
     active = -1;
     list.scrollTop = 0;
-    select(shown.findIndex(entry => entry.enabled));
+    const retained = previous ? shown.findIndex(entry => entry.id === previous && entry.enabled) : -1;
+    select(retained >= 0 ? retained : shown.findIndex(entry => entry.enabled));
   }
 
   function onKey(e) {
@@ -70,9 +74,26 @@ export async function commandPalette(run, available) {
     return true;
   }
 
-  input.addEventListener('input', render);
+  input.addEventListener('input', () => render());
   render();
-  const r = await ask({ title: uiText("palette.command-palette"), kind: 'palette', body, wide: true, focus: '.f13-search', onKey, cancel: 'close',
-    buttons: [{ id: 'close', label: uiText("ai_cli.close") }] });
+  const off = onSettings(() => {
+    const dialog = body.closest('.dlg-palette');
+    if (!dialog) return;
+    const title = uiText('palette.command-palette');
+    dialog.setAttribute('aria-label', title);
+    dialog.querySelector('.dlg-title').textContent = title;
+    dialog.querySelector('[data-id="close"]').textContent = uiText('ai_cli.close');
+    input.placeholder = uiText('palette.search-commands');
+    input.setAttribute('aria-label', uiText('palette.search-commands-2'));
+    list.setAttribute('aria-label', uiText('palette.command'));
+    render(true);
+  });
+  let r;
+  try {
+    r = await ask({ get title() { return uiText('palette.command-palette'); }, kind: 'palette', body, wide: true,
+      focus: '.f13-search', onKey, cancel: 'close', buttons: [{ id: 'close', get label() { return uiText('ai_cli.close'); } }] });
+  } finally {
+    off();
+  }
   if (r.id === 'run' && chosen) return run(chosen);
 }

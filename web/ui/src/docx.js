@@ -184,9 +184,10 @@ export async function wordBlocks(content, mathMode, media, welcome = false) {
         flush(); blocks.push(para([text((n.querySelector('pre')||n).textContent)],'Code'));
       } else if (n.matches('.mermaid-block')) {
         flush();
-        const svg=live.get(n).querySelector(':scope > .mermaid-svg svg');
-        if (svg) blocks.push({...para([await media.chart(svg)]),center:true});
-        else blocks.push(para([text(live.get(n).querySelector(':scope > .mermaid-src')?.textContent || n.textContent)],'Code'));
+        const pages=live.get(n).querySelectorAll(':scope > .mermaid-svg > svg');
+        if (pages.length) {
+          for (const svg of pages) blocks.push({...para([await media.chart(svg)]),center:true});
+        } else blocks.push(para([text(live.get(n).querySelector(':scope > .mermaid-src')?.textContent || n.textContent)],'Code'));
       } else if (n.matches('table')) {
         flush();
         blocks.push({type:'table',header:!!n.tHead,rows:await tableRows(n,props)});

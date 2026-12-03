@@ -1,9 +1,11 @@
 // F4-07. 扩展引擎的 SVG 始终留在隔离图片内。命中层仅使用本程序创建的几何图形。
 import { mermaidId } from './anchor.js';
+import { hash } from './util.js';
 
 const SVG = 'http://www.w3.org/2000/svg';
 const specs = new WeakMap();
 const legacyIds = new WeakMap();
+const plantPageKeys = new WeakMap();
 export const stateTransitions = new WeakMap();
 const nodes = svgName => document.createElementNS(SVG, svgName);
 const norm = value => (value || '').replace(/\s+/g, ' ').trim();
@@ -65,7 +67,9 @@ function addGeometry(group, source, root, edge) {
   }
 }
 
-export function addChartHits(figure, root, kind, data) {
+export function addChartHits(figure, root, kind, data, page) {
+  const pageKey = page == null ? '' : hash([...root.querySelectorAll('text')].map(node => norm(node.textContent)).join('\n'));
+  if (pageKey) plantPageKeys.set(figure, pageKey);
   const layer = nodes('g');
   layer.classList.add('chart-hits');
   layer.setAttribute('fill', 'transparent');
@@ -85,8 +89,9 @@ export function addChartHits(figure, root, kind, data) {
   function add(source, role, key, text, oldKey = key) {
     if (!key || source.closest(ignored)) return;
     covered.add(source);
-    const id = identifier(counts, role, key);
-    const oldId = oldKey == null ? null : identifier(legacyCounts, role, oldKey);
+    const keyId = identifier(counts, role, key);
+    const id = pageKey ? 'page:' + page + ':' + pageKey + ':' + keyId : keyId;
+    const oldId = oldKey == null || pageKey ? null : identifier(legacyCounts, role, oldKey);
     const g = nodes('g');
     addGeometry(g, source, root, role === 'edge');
     if (!g.childElementCount) return;
@@ -232,14 +237,45 @@ export function diagramAt(block, target) {
   return null;
 }
 
-export function diagramTargets(block) {
-  const svg = block.querySelector('.mermaid-svg > svg');
+export function diagramTargets(block, svg = block.querySelector('.mermaid-svg > svg')) {
   if (!svg) return [];
   if (!block.dataset.chart) return mermaidIndex(svg).entries.map(entry => ({ ...entry, block }));
   return Array.from(svg.querySelectorAll('.chart-hit'), el => diagramAt(block, el)).filter(Boolean);
 }
 
+// Older paged IDs have only the ordinal. Single-page IDs have neither prefix.
+const plantPage = /^page:(\d+):(?:([0-9a-f]+):)?/;
+
+function plantumlTarget(block, spec, result) {
+  const prefix = plantPage.exec(spec.id);
+  const key = spec.id.slice(prefix?.[0].length || 0);
+  const figures = [...block.querySelectorAll('.mermaid-svg > svg')];
+  const onPage = figure => diagramTargets(block, figure).filter(({ element }) => element.type === spec.type);
+  const match = candidates => {
+    const identified = candidates.filter(({ el, element }) => element.id.replace(plantPage, '') === key ||
+      legacyIds.get(el) === key);
+    if (identified.length === 1) return identified[0];
+    if (identified.length > 1 || !spec.text) return null;
+    const labeled = candidates.filter(({ element }) => element.text === spec.text);
+    return labeled.length === 1 ? labeled[0] : null;
+  };
+
+  let hit;
+  if (result.exact) {
+    const figure = figures[Number(prefix?.[1] || 1) - 1];
+    if (figure && (!prefix?.[2] || plantPageKeys.get(figure) === prefix[2])) hit = match(onPage(figure));
+  }
+  if (!hit && prefix?.[2]) {
+    const same = figures.filter(figure => plantPageKeys.get(figure) === prefix[2]);
+    if (same.length === 1) hit = match(onPage(same[0]));
+  }
+  if (!hit) hit = match(figures.flatMap(onPage));
+  if (!hit || (spec.text && hit.element.text !== spec.text)) result.exact = false;
+  return hit?.el || null;
+}
+
 export function findDiagramTarget(block, spec, result) {
+  if (block.dataset.chart === 'plantuml') return plantumlTarget(block, spec, result);
   const svg = block.querySelector('.mermaid-svg > svg');
   if (!svg) return null;
   const entries = block.dataset.chart ? [...svg.querySelectorAll('.chart-hit')].map(el => ({ el, element: specs.get(el), legacy: legacyIds.get(el) })) :

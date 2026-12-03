@@ -10,6 +10,8 @@ const translatedGroups = () => [
     ['reopen', uiText("main.reopen-closed-tab"), 'Ctrl+Shift+T'],
     ['nextTab', uiText("shortcuts.next-tab"), 'Ctrl+Tab Ctrl+PageDown'],
     ['prevTab', uiText("shortcuts.previous-tab"), 'Ctrl+Shift+Tab Ctrl+PageUp'],
+    ['moveTabLeft', uiText('tabs.move-left')], ['moveTabRight', uiText('tabs.move-right')],
+    ['moveTabToWindow', uiText('tabs.move-existing')],
     ...Array.from({ length: 9 }, (_, i) => [
       'tab' + (i + 1), i === 8 ? uiText("shortcuts.last-tab") : uiText("shortcuts.switch-to-tab-1", i + 1), 'Ctrl+' + (i + 1),
     ]),
@@ -66,6 +68,7 @@ const translatedGroups = () => [
     ['deleteComment', uiText("shortcuts.delete-comment"), 'Delete', 'card'], ['submitComment', uiText("shortcuts.submit-comment-or-reply"), 'Ctrl+Enter', 'compose'],
     ['showResolved', uiText("main.show-resolved-comments")], ['resolveAll', uiText("comments.solve-all")],
     ['deleteResolved', uiText("shortcuts.remove-all-resolved-comments")], ['commentStorage', uiText("commentlist.storage-mode")],
+    ['exportComments', uiText('comment-report.export-all')],
     ['commentHistory', uiText("shortcuts.inline-comment-history")], ['author', uiText("main.author-name")], ['copyPrompt', uiText("commentlist.copy-as-prompt"), 'Ctrl+Shift+C'],
     ['writeReview', uiText("shortcuts.create-or-update-review-file")], ['openReview', uiText("handoff.open-review-file")],
     ['runAi', uiText("main.run-ai-tool")], ['aiTemplates', uiText("main.ai-command-line-template")], ['aiSetup', uiText("main.set-up-ai-tools-mcp")],
@@ -76,6 +79,7 @@ const translatedGroups = () => [
     ['copyLongImage', uiText("main.copy-document-as-long-image"), 'Ctrl+Shift+I'], ['copyPlatform', uiText("main.copy-to-platform")],
     ['exportHtml', uiText("main.export-html")], ['exportDocx', uiText("main.export-word-document")],
     ['exportPdf', uiText("main.export-pdf")], ['exportPng', uiText("shortcuts.export-long-image")], ['print', uiText("main.print"), 'Ctrl+P'],
+    ['pdfSettings', uiText('export-layout.pdf-export-settings')], ['wordTemplate', uiText('settings-panel.select-word-template')],
     ['lightboxFit', uiText("shortcuts.fit-image-to-window"), '0 Numpad0', 'lightbox'], ['lightboxActual', uiText("shortcuts.actual-image-size"), '1 Numpad1', 'lightbox'],
     ['lightboxZoomIn', uiText("shortcuts.magnify-pictures"), '= Shift+= NumpadAdd', 'lightbox'], ['lightboxZoomOut', uiText("shortcuts.zoom-out-pictures"), '- Shift+- NumpadSubtract', 'lightbox'],
     ['lightboxSource', uiText("shortcuts.go-to-image-source"), 'S Shift+S', 'lightbox'],
@@ -86,6 +90,7 @@ const translatedGroups = () => [
   [uiText("shortcuts.settings-help"), [
     ['openSettings', uiText("main.settings"), 'Ctrl+,'], ['openSettingsFile', uiText("shortcuts.open-settings-file-settings-json"), 'Ctrl+Shift+,'],
     ['keySettings', uiText("shortcuts.customize-shortcuts")], ['appearance', uiText("main.appearance")], ['palette', uiText("main.command-palette"), 'Ctrl+Shift+P'],
+    ['customCss', uiText('shortcuts.choose-custom-css')],
     ['fileTypes', uiText("help.set-as-default-app")], ['plantuml', uiText("main.plantuml-render")],
     ['help', uiText("main.help")], ['shortcuts', uiText("help.keyboard-shortcuts"), 'F1'], ['welcome', uiText("shortcuts.open-welcome-guide")],
     ['resetWelcome', uiText("help.reset-welcome-guide")], ['openDataDir', uiText("help.open-data-folder")], ['log', uiText("settings-panel.open-log")],

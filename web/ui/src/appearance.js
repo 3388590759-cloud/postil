@@ -82,6 +82,10 @@ export async function refreshCustomCss() {
     catch (e) { error = String(e); }
   }
   if (request !== cssRequest || path !== settings.appearance.customCss) return;
+  applyCustomCss(path, text, error);
+}
+
+export function applyCustomCss(path, text, error = '') {
   const reportError = error && (path !== cssStatus.path || error !== cssStatus.error);
   cssStatus = { path, text, error };
   applyAppearance();

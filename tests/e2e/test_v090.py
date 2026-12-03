@@ -293,6 +293,102 @@ def footer_and_credit(app, page, work, source):
     print("PASS F8-12 HTML、DOCX、单图 PNG/SVG 的署名开关")
 
 
+
+def workspace_and_css_exports(app, page, work):
+    project = work / "workspace"
+    notes = project / "notes"
+    refs = project / "references"
+    notes.mkdir(parents=True)
+    refs.mkdir()
+    pixels = [(54, 148, 86), (58, 88, 202)]
+    for folder, name, color in [(refs, "wiki.png", pixels[0]), (refs, "inside.png", pixels[1])]:
+        Image.new("RGB", (90, 60), color).save(folder / name)
+    (refs / "details.md").write_text("ImportedWorkspaceNote\n\n![inside](inside.png)\n", encoding="utf-8")
+    (work / ".git").mkdir()
+    (work / "outside.md").write_text("OutsideWorkspaceMarker\n", encoding="utf-8")
+    source = notes / "main.md"
+    source.write_text("# Workspace\n\nNormal text\n\n![[details.md]]\n\n![[../references/details.md]]\n\n"
+                      "![[wiki.png]]\n\n![[../../outside.md]]\n", encoding="utf-8")
+    original = source.read_bytes()
+    css = work / "workspace.css"
+    css_color = (219, 42, 84)
+    css.write_text('.content > p:first-of-type::after {content: " WorkspaceCssMarker";'
+                   'display:inline-block; background:rgb(219,42,84)}', encoding="utf-8")
+    assert app.send(str(source))[0] == 0
+    Postil.wait_loaded(page, source.name)
+    page.evaluate("path => __postil.setWorkspace(path)", str(project))
+    wait_for(lambda: page.locator(".doc.active .wiki-note").count() == 2, what="桌面工作区嵌入")
+    wait_for(lambda: (app.data_dir / "session.json").exists() and
+             any(w.get("workspace") and Path(w["workspace"]) == project
+                 for w in json.loads((app.data_dir / "session.json").read_text(encoding="utf-8"))["windows"]),
+             what="工作区写入会话")
+    settings(page, {"appearance": {"customCss": str(css)}, "export": {"imageSegmentHeight": 8000}})
+    wait_for(lambda: page.evaluate("""() =>
+      getComputedStyle(document.querySelector('.doc.active .content p'), '::after').content.includes('WorkspaceCssMarker')
+    """), what="桌面 CSS 生效")
+    gui_pdf = work / "workspace-gui.pdf"
+    gui_png = work / "workspace-gui.png"
+    assert page.evaluate("path => __postil.exportPdf(path)", str(gui_pdf))
+    assert page.evaluate("path => __postil.exportLongImage({scope:'all', dest:'file', path})", str(gui_png))
+    outputs = {fmt: cli(app, source, fmt, work / f"workspace-cli.{fmt}") for fmt in ("html", "pdf", "png", "docx")}
+    html = outputs["html"].read_text(encoding="utf-8")
+    assert html.count("ImportedWorkspaceNote") == 2 and "OutsideWorkspaceMarker" not in html
+    assert html.count("data:image/png;base64,") == 3 and "WorkspaceCssMarker" not in html
+    for path in (gui_pdf, outputs["pdf"]):
+        with pymupdf.open(path) as pdf:
+            text = "\n".join(p.get_text() for p in pdf)
+            assert text.count("ImportedWorkspaceNote") == 2 and "OutsideWorkspaceMarker" not in text
+            assert "WorkspaceCssMarker" in text
+            assert sum(len(p.get_images()) for p in pdf) >= 2
+    for path in (gui_png, outputs["png"]):
+        with Image.open(path) as image:
+            rgb = image.convert("RGB")
+            colors = {color for count, color in rgb.getcolors(rgb.width * rgb.height) if count >= 10}
+            assert set([*pixels, css_color]).issubset(colors)
+    with zipfile.ZipFile(outputs["docx"]) as word:
+        contents = word.read("word/document.xml")
+        assert contents.count(b"ImportedWorkspaceNote") == 2 and b"OutsideWorkspaceMarker" not in contents
+        assert sum(name.startswith("word/media/") for name in word.namelist()) >= 2
+    css.write_bytes(b"\xff")
+    invalid = cli(app, source, "pdf", work / "workspace-invalid-css.pdf")
+    assert "WorkspaceCssMarker" not in pdf_text(invalid)
+    settings(page, {"appearance": {"customCss": ""}})
+    disabled = cli(app, source, "pdf", work / "workspace-disabled-css.pdf")
+    assert "WorkspaceCssMarker" not in pdf_text(disabled)
+    assert source.read_bytes() == original
+    print("PASS Review 0.9-01/03 跨目录文本和图片进入四种终端成品，PDF/PNG 的 CSS 与桌面一致")
+
+
+def source_block_marker(app, page, docs):
+    source = docs / "整块批注.md"
+    original = "# Review\n\nRich **source** [block](https://example.com)\nacross two lines.\n\nRich source block across two lines.\n"
+    source.write_text(original, encoding="utf-8")
+    assert app.send(str(source))[0] == 0
+    Postil.wait_loaded(page, source.name)
+    anchor = page.evaluate("""async () => {
+      const cm = __postil.cm();
+      const anchor = cm.anchorForBlock(cm.v.content.querySelector('p'));
+      const id = await cm.add({scope:'block', anchor, body:'Only the formatted paragraph'});
+      if (!id) throw Error('Could not save block comment');
+      __postil.setMode('source');
+      return anchor;
+    }""")
+    assert anchor["line"] == 3 and anchor["quote"] == "Rich source block across two lines."
+    page.locator(".doc.active .cm-comment-mark").first.wait_for()
+    page.evaluate("""() => {
+      const v = __postil.mgr.active().view, ed = v.editor;
+      const set = ed.setCommentMarkers.bind(ed);
+      ed.setCommentMarkers = rows => { window.reviewRows = rows; set(rows); };
+      ed.replaceText(v.text() + '\\n' + 'Unrelated filler for the source view.\\n'.repeat(14000));
+      ed.setCursor(0, 0);
+    }""")
+    wait_for(lambda: page.evaluate("() => __postil.mgr.active().view.stale"), what="源码预览延迟")
+    rows = wait_for(lambda: page.evaluate("() => window.reviewRows"), what="源码标记刷新")
+    assert len(rows) == 1 and rows[0][0] == 3 and "Only the formatted paragraph" in rows[0][1][0], rows
+    assert source.read_text(encoding="utf-8") == original
+    print("PASS Review 0.9-02 源码按加粗、链接及折行后的块定位，重复纯文本不会抢占原行")
+
+
 def run(exe, work):
     work.mkdir(parents=True, exist_ok=True)
     docs = work / "docs"
@@ -325,6 +421,8 @@ def run(exe, work):
         assert folder.is_dir() and len(list(folder.glob("segmented-*.png"))) > 2
         assert not list(work.glob(".postil-image-*"))
         print("PASS §8.6 界面关闭与运行中四格式、中文路径、本地图、失败保护、分段 PNG")
+        source_block_marker(app, page, docs)
+        workspace_and_css_exports(app, page, work)
     finally:
         app.kill()
 

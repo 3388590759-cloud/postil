@@ -966,13 +966,14 @@ export class DocView {
   }
 
   /**
-   * 输入引起的预览刷新：停止输入后连同渲染在 REFRESH_MS 内完成（PRD §8：100KB 文档 ≤ 300ms），
-   * 等待时间按上一次刷新的完整耗时（放宽 25%）扣减，最少等 80ms，连续输入时不逐字渲染
+   * 按最近一次刷新耗时调整等待。分屏还要同步滚动和重算布局，留足其耗时波动的余量。
+   * 80 ms 的静默窗口仍会合并连续输入。
    */
   editRefresh() {
     this.refreshSoon.cancel();
     clearTimeout(this.editTimer);
-    const wait = Math.max(80, REFRESH_MS - Math.ceil((this.refreshCost || 0) * 1.25) - 50);
+    const wait = this.tab.mode === 'split' ? 80 :
+      Math.max(80, REFRESH_MS - Math.ceil((this.refreshCost || 0) * 1.25) - 50);
     this.editTimer = setTimeout(() => { this.editTimer = 0; this.update(); }, wait);
   }
 
@@ -1283,7 +1284,7 @@ export class DocView {
     try { b = await invoke('backup_find', { id: this.tab.id, path: this.tab.path, from: from || null }); } catch { /* 没有 */ }
     if (!b || this.disposed || this.backupEpoch !== epoch) return;
     // 标签从别的窗口拖过来：随它转来的未保存内容直接接上
-    if (from && b.id === from) { await this.applyBackup(b); return; }
+    if (from && b.id === from) return this.applyBackup(b);
     this.pendingBackup = b;
     this.showBanner(this.data
       ? uiText("docview.this-file-has-unsaved-changes-1-at", fmtTime(b.at))
@@ -1339,6 +1340,7 @@ export class DocView {
     this.backupVer = null;
     this.writeBackup();
     this.hooks.status(this);
+    return true;
   }
 
   showBanner(msg, acts, kind = 'backup') {
@@ -1643,11 +1645,14 @@ export class DocView {
   }
 
   onReaderKey(e) {
-    if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey || !['Enter', ' '].includes(e.key)) return;
+    if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    const menu = e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10');
+    if (!menu && e.key !== 'Enter' && e.key !== ' ') return;
     const figure = e.target;
-    if (!figure.matches('img, .mermaid-block, table') || !this.content.contains(figure)) return;
+    if (!figure.matches('img, .mermaid-block, .plantuml-page, table') || !this.content.contains(figure)) return;
     e.preventDefault();
-    if (figure.matches('table')) {
+    e.stopPropagation();
+    if (menu || figure.matches('table')) {
       const bounds = figure.getBoundingClientRect();
       figure.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: bounds.left, clientY: bounds.top }));
       return;
@@ -1715,7 +1720,7 @@ export class DocView {
       return;
     }
     // 看大图（F2-05）：稍等一下再打开，双击（跳源码）时不打开
-    const zoomable = e.target.closest('img, .mermaid-block');
+    const zoomable = e.target.closest('.plantuml-page, img, .mermaid-block');
     if (zoomable && this.content.contains(zoomable) && !e.target.closest('.mermaid-error')) {
       if (!window.getSelection()?.isCollapsed) return;
       clearTimeout(this.lbTimer);

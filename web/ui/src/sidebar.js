@@ -382,9 +382,16 @@ export class Sidebar {
     const v = this.view;
     const seq = v ? v.renderSeq : -1;
     if (seq !== this.seq || !v) {
+      const previous = this.seq < 0 ? [] : this.items;
       this.seq = seq;
       this.collect();
-      this.renderList();
+      const sameRows = this.items.length > 0 && this.items.length === previous.length &&
+        this.items.every((item, i) => {
+          const old = previous[i];
+          return item.el === old.el && item.text === old.text && item.key === old.key &&
+            item.depth === old.depth && item.parent === old.parent && item.kids === old.kids;
+        });
+      if (!sameRows) this.renderList();
     }
     this.updateCurrent();
   }
@@ -400,7 +407,6 @@ export class Sidebar {
     const v = this.view;
     this.items = [];
     this.epoch = -1;
-    this.cur = -1;
     if (!v || !v.data || v.gated) return;
     let hs = Array.from(v.content.querySelectorAll(HEADINGS)).filter((h) => Number(h.tagName[1]) <= MAX_LEVEL);
     // 开头唯一的一级标题是文档标题，不进目录（与 MdReader 一致）
@@ -472,8 +478,9 @@ export class Sidebar {
       const item = this.items[i];
       const read = !!readSections?.has(readSectionKeys?.get(item.el));
       row.classList.toggle('toc-visited', read);
-      row.setAttribute('aria-label', read ? uiText("sidebar.1-read", item.text) : item.text);
-      row.title = read ? uiText("sidebar.1-read", item.text) : item.text;
+      const label = read ? uiText("sidebar.1-read", item.text) : item.text;
+      if (row.getAttribute('aria-label') !== label) row.setAttribute('aria-label', label);
+      if (row.title !== label) row.title = label;
     }
   }
 
@@ -563,14 +570,16 @@ export class Sidebar {
     }
     const p = v.read;
     if (this.epoch !== v.map.epoch) {
-      this.tops = items.map((it) => v.map.top(it.el));
+      // 同一版布局按需缓存二分访问到的标题，预览刷新时不必测量整份目录。
+      this.tops = [];
       this.epoch = v.map.epoch;
     }
     const atEnd = p.scrollTop + p.clientHeight >= p.scrollHeight - 4;
     const y = p.scrollTop + p.clientHeight * (atEnd ? 0.6 : 1 / 3);
     while (lo < hi) {
       const m = (lo + hi) >> 1;
-      if (this.tops[m] <= y) lo = m + 1; else hi = m;
+      const top = this.tops[m] ??= v.map.top(items[m].el);
+      if (top <= y) lo = m + 1; else hi = m;
     }
     return lo - 1;
   }

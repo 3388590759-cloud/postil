@@ -397,6 +397,7 @@ export class Comments {
   }
 
   async currentLines(list, refresh = false) {
+    if (!list.some(c => c.scope !== 'document')) return {};
     const v = this.v;
     const domCurrent = !v.stale && !v.editTimer && !v.refreshSoon.pending();
     const locs = refresh || domCurrent ? this.aiLocs({ all: true }) : {};

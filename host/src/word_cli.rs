@@ -13,6 +13,8 @@ struct Input {
     format: ExportFormat,
     output: String,
     math: String,
+    workspace: Option<String>,
+    custom_css: Option<String>,
     settings: serde_json::Value,
     language: &'static str,
 }
@@ -38,7 +40,7 @@ fn word_images(
 ) -> Result<(), String> {
     let canonical_root = root.canonicalize().map_err(|e| e.to_string())?;
     for path in paths {
-        if !crate::wiki::is_image(&path) || !path.starts_with(root.inner()) {
+        if !path.is_absolute() || !crate::wiki::is_image(&path) {
             continue;
         }
         let Ok(real) = path.canonicalize() else {
@@ -76,7 +78,7 @@ async fn render_plantuml(
     source: String,
     mode: String,
     target: String,
-) -> Result<String, String> {
+) -> Result<Vec<String>, String> {
     crate::plantuml::render(&state, source, mode, target).await
 }
 
@@ -103,32 +105,48 @@ fn export(
     let output = output.unwrap_or_else(|| crate::cli::path_string(&source.with_extension(format.extension())));
     crate::export::check_export_target(&path, Path::new(&output))?;
     let dir = source.parent().ok_or("文档目录无效")?.to_owned();
-    let project = dir
-        .ancestors()
-        .find(|p| p.join(".git").exists())
-        .map(Path::to_owned)
-        .or_else(|| {
-            let bytes = std::fs::read(paths.session_file()).ok()?;
-            let session: crate::model::Session = serde_json::from_slice(&bytes).ok()?;
-            session
-                .windows
-                .into_iter()
-                .filter_map(|window| window.workspace.map(PathBuf::from))
-                .filter(|p| p.parent().is_some() && dir.starts_with(p))
+    let canonical_dir = dir.canonicalize().ok();
+    let project_root = |path: &Path| {
+        let root = path.canonicalize().ok()?;
+        if root.parent().is_some() && canonical_dir.as_ref()?.starts_with(&root) {
+            Some(root)
+        } else {
+            None
+        }
+    };
+    // An explicit workspace is also the desktop's boundary for wiki lookup.
+    let workspace = std::fs::read(paths.session_file()).ok()
+        .and_then(|bytes| serde_json::from_slice::<crate::model::Session>(&bytes).ok())
+        .and_then(|session| {
+            session.windows.into_iter()
+                .filter_map(|window| project_root(Path::new(window.workspace.as_deref()?)))
                 .max_by_key(|p| p.components().count())
         })
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .filter(|p| p.parent().is_some() && dir.starts_with(p))
-        })
-        .unwrap_or_else(|| dir.clone());
+        .or_else(|| dir.ancestors().find(|p| p.join(".git").exists()).map(Path::to_owned))
+        .or_else(|| project_root(&std::env::current_dir().ok()?));
+    let project = workspace.clone().unwrap_or_else(|| dir.clone());
+    let css_path = settings["appearance"]["customCss"].as_str().unwrap_or_default();
+    let custom_css = if matches!(format, ExportFormat::Pdf | ExportFormat::Png)
+        && crate::custom_css::valid_path(css_path)
+    {
+        match crate::custom_css::read(&paths.data_dir.join(css_path)) {
+            Ok(css) => Some(css),
+            Err(error) => {
+                platform::print(&format!("警告：{error}\n"), true);
+                None
+            }
+        }
+    } else {
+        None
+    };
     let plantuml = settings["plantuml"].clone();
     let input = Input {
         doc,
         format,
         output: output.clone(),
         math: math.unwrap_or_else(|| word["wordMath"].as_str().unwrap_or("image").into()),
+        workspace: workspace.as_deref().map(crate::cli::path_string),
+        custom_css,
         language: crate::locale::resolve(&settings),
         settings,
     };

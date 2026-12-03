@@ -281,7 +281,8 @@ export class Composer {
     this.hideTools();
     this.blockBtn.hidden = true;
     window.getSelection()?.removeAllRanges();
-    this.cur = { view: v, target, kind, priority: settings.comments.defaultPriority || null, at, baseHash: v.baseHash };
+    this.cur = { view: v, target, kind, priority: settings.comments.defaultPriority || null, at, baseHash: v.baseHash,
+      returnFocus: v.content.contains(document.activeElement) ? document.activeElement : null };
     drafts.view = v;
     drafts.range = target.range || null;
     drafts.el = target.el || null;
@@ -420,6 +421,7 @@ export class Composer {
   /** 收起输入框（不提交） */
   close() {
     const c = this.cur;
+    const restore = this.box.contains(document.activeElement);
     this.cur = null;
     this.box.hidden = true;
     if (drafts.view) {
@@ -429,7 +431,10 @@ export class Composer {
       drafts.el = null;
       if (!v.disposed) v.cmts.rail.update();
     }
-    if (c && !c.view.disposed && this.box.contains(document.activeElement)) (c.view.tab.mode === 'source' && c.view.editor ? c.view.editor : c.view.read).focus({ preventScroll: true });
+    if (c && !c.view.disposed && restore) {
+      const fallback = c.view.tab.mode === 'source' && c.view.editor ? c.view.editor : c.view.read;
+      (c.returnFocus?.isConnected && c.view.visible() ? c.returnFocus : fallback).focus({ preventScroll: true });
+    }
   }
 
   /** 切换了标签：收起属于别的标签的工具栏和输入框 */

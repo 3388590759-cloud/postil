@@ -242,6 +242,7 @@ html.freeze-col .content .table-wrap.frozen.sh-l::before { opacity: 0; }
 .mermaid-block .mermaid-src { display: none; }
 /* 宽度是图的自然宽度（mermaid.js 按 viewBox 写进 width 属性），容器不够宽时 max-width 等比缩小 */
 .mermaid-block svg { display: block; margin: 0 auto; height: auto; max-width: 100%; }
+.plantuml-page + .plantuml-page { margin-top: 16px; }
 .mermaid-block:not([data-rendered]) .mermaid-svg::before { content: var(--copy-diagram-loading, ""); display: block; text-align: center; color: var(--muted); font-size: 13px; padding: 24px 0; }
 /* 显示高度超过阅读区 70%、或缩得太小的图（docview.markDiagrams）：右上角提示点击看大图（占自己的一行，不压住图），滚动时贴在顶部 */
 .mermaid-block.mm-tall::before {

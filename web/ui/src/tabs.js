@@ -7,6 +7,7 @@ import { el, basename, toast } from './util.js';
 import { DocView } from './docview.js';
 import { StartPage } from './startpage.js';
 import { showMenu } from './menu.js';
+import { choose } from './dialog.js';
 import { confirmClose } from './save.js';
 
 const KNOWN = new Set(['id', 'path', 'mode', 'line', 'zoom', 'encoding', 'logPage', 'jump', 'seen', 'mcpHeading', 'mcpCommentId']);
@@ -214,7 +215,7 @@ export class TabManager {
    */
   async close(id, { record = true, ask = true } = {}) {
     let t = this.tabs.find((x) => x.id === id);
-    if (!t) return false;
+    if (!t || (ask && t.moving)) return false;
     if (ask && t.view && (t.view.dirty || t.view.pendingPaste || t.view.cmts.pendingReopen.length)) {
       this.activate(t.id);
       if (!(await confirmClose([t.view]))) return false;
@@ -225,6 +226,8 @@ export class TabManager {
       invoke('push_closed', { tab: this.serialize(t), index: i }).catch(() => {});
     }
     const wasActive = t.id === this.activeId;
+    const focus = document.activeElement;
+    const restoreFocus = t.el.contains(focus) || t.view?.el.contains(focus);
     this.tabs.splice(i, 1);
     t.el.remove();
     if (t.view) t.view.dispose();
@@ -234,6 +237,7 @@ export class TabManager {
       if (next) this.activate(next.id);
       else this.showStart();
     }
+    if (restoreFocus) (this.active()?.el || document.getElementById('tab-new'))?.focus({ preventScroll: true });
     this.changed(true);
     this.reportDirty();
     return true;
@@ -269,7 +273,7 @@ export class TabManager {
     this.reportDirty();
   }
 
-  anyDirty() { return this.tabs.some((t) => t.view && (t.view.dirty || t.view.pendingPaste || t.view.cmts.pendingReopen.length)); }
+  anyDirty() { return this.tabs.some((t) => t.moving || (t.view && (t.view.dirty || t.view.pendingPaste || t.view.cmts.pendingReopen.length))); }
 
   /** 告诉 Rust 本窗口有没有未保存的修改：有的话关窗时先拦下来交给页面询问 */
   reportDirty() {
@@ -281,6 +285,7 @@ export class TabManager {
 
   /** Rust 拦下了关窗（有未保存的修改）：询问后再关 */
   async confirmCloseWindow() {
+    if (this.tabs.some(t => t.moving)) { toast(uiText('tabs.move-in-progress')); return false; }
     const dirty = this.tabs.filter((t) => t.view && t.view.dirty);
     if (dirty.length === 1) this.activate(dirty[0].id);
     // 全部交进去：选“保存”后，保存期间在其他标签里的新输入也要存完再关
@@ -309,6 +314,19 @@ export class TabManager {
     this.tabsEl.replaceChildren(...this.tabs.map((x) => x.el));
     this.changed(true);
   }
+
+  canShiftTab(t, by) {
+    const i = this.tabs.indexOf(t);
+    return i >= 0 && !t.moving && i + by >= 0 && i + by < this.tabs.length;
+  }
+
+  shiftTab(t, by, focus = true) {
+    if (!this.canShiftTab(t, by)) return;
+    this.move(t.id, this.tabs.indexOf(t) + by);
+    if (focus) t.el.focus({ preventScroll: true });
+  }
+
+  canMoveToWindow(t) { return !!t?.path && !t.moving && this.tabs.includes(t); }
 
   // ---------- 切换 ----------
   activate(id) {
@@ -399,6 +417,43 @@ export class TabManager {
     this.add([tab], { index: i });
   }
 
+  async acceptTab(tab, reply) {
+    if (this.byPath(tab.path) || this.tabs.some(t => t.id === tab.id)) return reply('duplicate');
+    const comments = tab.moveComments;
+    delete tab.moveComments;
+    const added = this.add([tab]);
+    const v = added.view;
+    let accepted = false;
+    added.moving = true;
+    v.el.inert = true;
+    this.reportDirty();
+    try {
+      await v.ensureLoaded();
+      const restored = await v.checkingBackup;
+      if (!v.data || v.disposed || (tab.draftFrom && !restored)) return await reply('failed');
+      if (comments) {
+        v.cmts.pendingReopen = comments.pending;
+        v.stagedReopens = comments.staged;
+        v.updateDirty();
+      }
+      await this.reportNow(true);
+      accepted = await reply('moved');
+    } catch {
+      await reply('failed').catch(() => {});
+    } finally {
+      added.moving = false;
+      v.el.inert = false;
+      if (accepted) {
+        if (this.active() === added) added.el.focus({ preventScroll: true });
+      } else {
+        await v.writingBackup?.catch(() => {});
+        await v.discard({ keepComments: true });
+        await this.close(added.id, { record: false, ask: false });
+      }
+      this.reportDirty();
+    }
+  }
+
   setWorkspace(ws, how = 'set') {
     const previous = this.workspace;
     this.workspace = ws || null;
@@ -477,14 +532,17 @@ export class TabManager {
   }
 
   tabKey(e) {
-    if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey || !e.target.matches('.tab')) return;
-    const index = this.tabs.findIndex(t => t.id === e.target.dataset.id);
+    if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    const tab = e.target.closest('.tab');
+    if (!tab) return;
+    const index = this.tabs.findIndex(t => t.id === tab.dataset.id);
     if (index < 0) return;
     if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
       e.preventDefault();
       this.tabMenu(this.tabs[index], null);
       return;
     }
+    if (e.target !== tab) return;
     let next = index;
     if (e.key === 'ArrowRight') next = (index + 1) % this.tabs.length;
     else if (e.key === 'ArrowLeft') next = (index + this.tabs.length - 1) % this.tabs.length;
@@ -503,16 +561,91 @@ export class TabManager {
       { label: uiText("tabs.close-other-tabs"), disabled: this.tabs.length < 2, action: () => this.closeOthers(t.id) },
       { label: uiText("tabs.close-right-tab"), disabled: i === this.tabs.length - 1, action: () => this.closeRight(t.id) },
       { sep: true },
-      { label: uiText("tabs.move-to-new-window"), disabled: this.tabs.length < 2, action: () => this.toNewWindow(t) },
+      { label: uiText('tabs.move-left'), disabled: !this.canShiftTab(t, -1), action: () => this.shiftTab(t, -1, !ev) },
+      { label: uiText('tabs.move-right'), disabled: !this.canShiftTab(t, 1), action: () => this.shiftTab(t, 1, !ev) },
+      { label: uiText('tabs.move-existing'), disabled: !this.canMoveToWindow(t), action: () => this.chooseTabWindow(t) },
+      { label: uiText("tabs.move-to-new-window"), disabled: this.tabs.length < 2 || t.moving, action: () => this.toNewWindow(t) },
       { sep: true },
       { label: uiText("filetree.copy-path"), disabled: !t.path, action: () => navigator.clipboard.writeText(t.path).then(() => toast(uiText("format-preview.copied-path"))) },
       { label: uiText("filetree.show-in-resource-manager"), disabled: !t.path, action: () => invoke('reveal_path', { path: t.path }).catch((e) => toast(String(e), { error: true })) },
-    ], ev ? { x: ev.clientX, y: ev.clientY } : t.el);
+    ], ev ? { x: ev.clientX, y: ev.clientY } : t.el, { focus: !ev });
   }
 
   async toNewWindow(t) {
     if (this.tabs.length < 2) return;
     await this.detach(t, null, true);
+  }
+
+  async chooseTabWindow(t) {
+    if (!this.canMoveToWindow(t)) return;
+    try {
+      const targets = await invoke('tab_targets');
+      if (!this.canMoveToWindow(t)) return;
+      if (!targets.length) { toast(uiText('tabs.no-target-window')); return; }
+      const title = uiText('tabs.move-existing');
+      const select = el('select', 'setting-input', { 'aria-label': title });
+      for (const target of targets) {
+        const number = uiText('tabs.window-number', target.number);
+        select.append(el('option', '', { value: target.label, text: target.title ? `${target.title} · ${number}` : number }));
+      }
+      const action = await choose({ title, kind: 'move-tab', body: select, focus: 'select', cancel: 'cancel',
+        buttons: [{ id: 'cancel', label: uiText('ai_cli.cancel') }, { id: 'move', label: uiText('tabs.confirm-move'), primary: true }] });
+      if (action === 'move') await this.moveToWindow(t, select.value);
+    } catch (error) {
+      toast(String(error), { error: true });
+    }
+  }
+
+  async moveToWindow(t, target) {
+    const v = t.view;
+    if (!v || t.moving || !this.tabs.includes(t)) return;
+    t.moving = true;
+    const inert = v.el.inert;
+    v.el.inert = true;
+    this.reportDirty();
+    let draftId, handedOff = false;
+    try {
+      while (v.pendingPaste) await v.pendingPaste;
+      await v.ensureLoaded();
+      await v.checkingBackup;
+      if (v.saving || v.pendingBackup) throw new Error(uiText('tabs.finish-saving-before-moving'));
+      const state = this.serialize(t);
+      state.id = crypto.randomUUID();
+      const version = v.editor?.version;
+      const eol = v.eolOverride;
+      const dirty = v.dirty;
+      if (dirty) {
+        const err = await v.writeBackup();
+        if (err) throw new Error(err);
+        draftId = state.draftFrom = state.id;
+        await invoke('backup_write', { backup: { ...v.backupData(), id: draftId } });
+      }
+      state.moveComments = { pending: v.cmts.pendingReopen, staged: v.stagedReopens };
+      const result = await invoke('tab_drop', { tab: state, last: this.tabs.length === 1, target });
+      if (result.action !== 'moved') return;
+      handedOff = true;
+      // 若已有保存或外部重载与交接交错，源窗口的新内容仍有自己的标签和备份。
+      if (!this.tabs.includes(t) || t.path !== state.path || (version != null && v.editor?.version !== version) ||
+          v.eolOverride !== eol || (!dirty && v.dirty)) {
+        toast(uiText('tabs.source-changed-during-move'));
+        return;
+      }
+      await this.finishDetach(t);
+    } catch (error) {
+      toast(String(error), { error: true });
+    } finally {
+      t.moving = false;
+      v.el.inert = inert;
+      if (draftId && !handedOff) await invoke('backup_remove', { id: draftId }).catch(() => {});
+      if (this.active() === t && document.activeElement === document.body) t.el.focus({ preventScroll: true });
+      this.reportDirty();
+    }
+  }
+
+  async finishDetach(t) {
+    if (t.view) await t.view.discard({ keepComments: true });
+    await this.close(t.id, { record: false, ask: false });
+    if (!this.tabs.length) invoke('close_window', { merged: true });
   }
 
   // ---------- 拖动 ----------
@@ -585,6 +718,7 @@ export class TabManager {
    * @param cursor [x, y] 屏幕物理像素；不传时 Rust 读取当前光标位置
    */
   async detach(t, cursor = null, forceNew = false) {
+    if (t.moving) return { action: 'none' };
     if (!t.path) { if (this.tabs.length > 1) this.close(t.id, { record: false }); return { action: 'none' }; }
     while (t.view?.pendingPaste) await t.view.pendingPaste;
     const last = this.tabs.length === 1;
@@ -610,9 +744,8 @@ export class TabManager {
     }
     if (r.action === 'moved') {
       // 备份已经交给新标签，这里不删；修改并未放弃，不重开已应用的建议
-      if (t.view) { t.view.hasBackup = false; t.view.discard({ keepComments: true }); }
-      await this.close(t.id, { record: false, ask: false });
-      if (!this.tabs.length) invoke('close_window', { merged: true });
+      if (t.view) t.view.hasBackup = false;
+      await this.finishDetach(t);
     }
     return r;
   }

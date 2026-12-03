@@ -1003,7 +1003,10 @@ function runCommand(name) {
     case 'openSettings': return settingsPanel(runCommand, { portable: init?.portable });
     case 'openSettingsFile': return openSettingsFile();
     case 'keySettings': return settingsPanel(runCommand, { group: 'keys', portable: init?.portable });
-    case 'palette': return commandPalette(runCommand, commandAvailable);
+    case 'palette': {
+      const origin = document.activeElement;
+      return commandPalette(runCommand, command => commandAvailable(command, false, origin));
+    }
     case 'openDataDir': return openDataDir();
     case 'log': return openLog();
     case 'checkUpdate': return checkForUpdate();
@@ -1060,6 +1063,7 @@ function runCommand(name) {
     case 'showResolved': return setStatus(cmtUi.status === 'open' ? 'all' : 'open');
     case 'resolveAll': return activeView()?.cmts.resolveAll();
     case 'deleteResolved': return activeView()?.cmts.deleteResolved();
+    case 'exportComments': return activeView()?.cmts.exportAll();
     case 'nextComment': return activeView()?.cmts.step(1);
     case 'prevComment': return activeView()?.cmts.step(-1);
     case 'undoComment': return activeView()?.cmts.undo();
@@ -1078,6 +1082,9 @@ function runCommand(name) {
     case 'pdfSettings': return layoutOptions('pdf', { settingsOnly: true });
     case 'nextTab': return mgr.step(1);
     case 'prevTab': return mgr.step(-1);
+    case 'moveTabLeft': return mgr.shiftTab(mgr.active(), -1);
+    case 'moveTabRight': return mgr.shiftTab(mgr.active(), 1);
+    case 'moveTabToWindow': return mgr.chooseTabWindow(mgr.active());
     case 'toggleSource': return setMode(activeView()?.tab.mode === 'read' ? 'source' : 'read');
     case 'sourceMode': return setMode('source');
     case 'readMode': return setMode('read');
@@ -1130,7 +1137,7 @@ const documentCommands = new Set([
 ]);
 const localScopes = new Set(['present', 'reading', 'lightbox', 'merge']);
 const commandScopes = new Map(commands.map(command => [command.id, command.scope]));
-function commandAvailable(name, ignoreLightbox = false) {
+function commandAvailable(name, ignoreLightbox = false, focus = document.activeElement) {
   const v = activeView();
   if (documentCommands.has(name) && (!v?.data || (v.data.paged && ['newComment', 'print', 'exportHtml', 'exportDocx', 'exportPdf', 'exportPng', 'copyLongImage'].includes(name)))) return false;
   const scope = commandScopes.get(name);
@@ -1138,15 +1145,19 @@ function commandAvailable(name, ignoreLightbox = false) {
   if (reading.mode) return scope === 'reading' || (reading.mode === 'present' && scope === 'present') || ['present', 'focus'].includes(name);
   if (mergeOpen()) return scope === 'merge';
   if (localScopes.has(scope) || name === 'palette') return false;
-  if (scope === 'card') return !!document.activeElement?.closest('.cmt-card');
-  if (scope === 'compose') return composer.isOpen() || !!document.activeElement?.closest('.cmt-editor');
+  if (scope === 'card') return !!focus?.closest('.cmt-card');
+  if (scope === 'compose') return composer.isOpen() || !!focus?.closest('.cmt-editor');
   if (scope === 'findText') return find.isOpen();
   if (scope === 'replaceText') return find.isOpen() && find.replaceOn;
   if (scope === 'editor' && (!v?.editor || v.tab.mode === 'read' || (v.isReadonly() && !['selectOccurrence', 'tabFocus'].includes(name)))) return false;
   if (scope === 'find' && !find.isOpen()) return false;
   if (['copyPrompt', 'runAi', 'resolveAll'].includes(name)) return !!v?.cmts.counts().open;
   if (name === 'deleteResolved') return !!v?.cmts.counts().resolved;
+  if (name === 'exportComments') return !!v?.cmts.counts().total;
   if (name === 'closeWorkspace') return !!mgr.workspace;
+  if (name === 'moveTabLeft') return mgr.canShiftTab(mgr.active(), -1);
+  if (name === 'moveTabRight') return mgr.canShiftTab(mgr.active(), 1);
+  if (name === 'moveTabToWindow') return mgr.canMoveToWindow(mgr.active());
   if (name === 'devtools') return !!settings.advanced.devtools;
   if (name === 'present' || name === 'focus') return readingAvailable(v);
   if (name === 'speech' || name === 'speechSelection') return readingAvailable(v) && v.tab.mode !== 'source' && (name === 'speech' || !!readingSelection(v));
@@ -1215,7 +1226,7 @@ function mainMenu() {
     { label: uiText("main.show-resolved-comments"), checked: cmtUi.status !== 'open', action: () => setStatus(cmtUi.status === 'open' ? 'all' : 'open') },
     { label: uiText("main.resolve-all-1", n && n.open ? `（${n.open}）` : ''), disabled: !n || !n.open, action: () => v.cmts.resolveAll() },
     { label: uiText("main.remove-all-settled-comments-1", n && n.resolved ? `（${n.resolved}）` : ''), disabled: !n || !n.resolved, action: () => v.cmts.deleteResolved() },
-    { label: uiText('comment-report.export-all'), disabled: !n?.total, action: () => v.cmts.exportAll() },
+    { label: uiText('comment-report.export-all'), disabled: !n?.total, action: () => runCommand('exportComments') },
     {
       label: uiText("commentlist.storage-mode"),
       note: doc ? (v.cmts.storage === 'inline' ? uiText("commentlist.inline-comments") : uiText("commentlist.sidecar-file")) : ((settings.comments && settings.comments.storage) === 'inline' ? uiText("main.default-original-comment") : uiText("main.default-sideline-file")),
@@ -1428,11 +1439,12 @@ function editorMenu(v, e) {
 window.addEventListener('contextmenu', (e) => {
   if (e.target.closest('input, textarea')) return;
   e.preventDefault();
-  if (reading.mode) return;
+  if (reading.mode || e.target.closest('#menu')) return;
   const v = activeView();
   if (v && v.editor && v.src.contains(e.target) && e.target.closest('.cm-editor')) { editorMenu(v, e); return; }
   const sel = String(window.getSelection() || '');
   const items = [];
+  const keyboard = e.detail === 0 && e.target === document.activeElement;
   const bounds = e.target.getBoundingClientRect();
   const point = e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : { x: bounds.left, y: bounds.bottom };
   if (sel) items.push({ label: uiText("ai_setup.copy"), kbd: 'Ctrl+C', action: () => navigator.clipboard.writeText(sel) });
@@ -1444,7 +1456,8 @@ window.addEventListener('contextmenu', (e) => {
     items.push({ label: uiText("main.copy-to-platform"), action: () => platformMenu(v, scope, point) });
     let svg = e.target.closest('svg:not(.katex svg)');
     for (let outer = svg?.parentElement?.closest('svg'); outer; outer = svg.parentElement?.closest('svg')) svg = outer;
-    const figure = e.target.closest('.mermaid-block') || svg || e.target.closest('table');
+    const page = e.target.closest('.plantuml-page');
+    const figure = page || e.target.closest('.mermaid-block') || svg || e.target.closest('table');
     if (figure) {
       const table = figure.matches('table');
       const subject = table ? uiText("anchor.table") : uiText("anchor.diagram");
@@ -1457,11 +1470,11 @@ window.addEventListener('contextmenu', (e) => {
       if (table) items.push({ label: uiText("main.copy-table-as-tsv"), action: () => output('tsv') });
       const diagram = figure.closest('.mermaid-block');
       const targets = table ? [...figure.querySelectorAll('td,th')].map(cell => elementAt(v, cell)).filter(Boolean)
-        : diagram ? diagramTargets(diagram) : [];
+        : diagram ? diagramTargets(diagram, page || undefined) : [];
       if (targets.length) items.push({ label: uiText("main.select-comment-object"), action: () => showMenu(targets.map((target, i) => ({
         label: target.element?.text || target.el.textContent.trim() || uiText("main.elements-1", i + 1),
         action: () => compose(v, { element: target }),
-      })), point) });
+      })), point, { focus: keyboard }) });
     }
   }
   const blk = inDoc && e.target.closest('[data-line]');
@@ -1496,7 +1509,7 @@ window.addEventListener('contextmenu', (e) => {
   }
   if (v && v.data) items.push({ sep: true }, { label: uiText("main.find"), kbd: shortcutHint('find'), action: () => runCommand('find') });
   if (!items.length) return;
-  showMenu(items, point);
+  showMenu(items, point, { focus: keyboard });
 });
 
 /** 右键所在的顶层块（可以整块批注的） */
@@ -1589,6 +1602,10 @@ async function boot() {
     on('postil://tree-changed', async (p) => { await ready; sidebar.ftree.onChanged(p?.dirs, p?.limits?.[label]); }),
     on('postil://mcp-request', async (p) => {
       await ready;
+      if (p.kind === 'adoptTab') {
+        await mgr.acceptTab(p.tab, result => invoke('mcp_reply', { id: p.id, result }));
+        return;
+      }
       if (p.kind !== 'prepareUpdate') {
         handleMcpRequest(p, { mgr, activeView });
         return;
@@ -1596,7 +1613,7 @@ async function boot() {
       let accepted = false;
       if (p.attempt > cancelledUpdate && p.attempt > frozenUpdate &&
           !mergeOpen() && !dialogOpen() && !composer.isOpen() && !document.querySelector('.cmt-editor') &&
-          !mgr.tabs.some(t => t.view?.dirty || t.view?.saving || t.view?.pendingBackup)) {
+          !mgr.tabs.some(t => t.moving || t.view?.dirty || t.view?.saving || t.view?.pendingBackup)) {
         frozenUpdate = p.attempt;
         document.body.inert = true;
         try {

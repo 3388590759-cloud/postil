@@ -14,16 +14,16 @@ export function clearPlantImages() {
   plantCacheSize = 0;
 }
 
-function rememberPlant(code, svg) {
-  const size = code.length + svg.length;
+function rememberPlant(cacheKey, pages) {
+  const size = cacheKey.length + pages.reduce((total, svg) => total + svg.length, 0);
   const limit = 8 * 1024 * 1024;
   if (size > limit) return;
   while (plantImages.size >= 32 || plantCacheSize + size > limit) {
     const [key, value] = plantImages.entries().next().value;
-    plantCacheSize -= key.length + value.length;
+    plantCacheSize -= value.size;
     plantImages.delete(key);
   }
-  plantImages.set(code, svg);
+  plantImages.set(cacheKey, { pages, size });
   plantCacheSize += size;
 }
 let worker;
@@ -52,7 +52,7 @@ function offline(kind, code, scheme) {
 
 // Never attach renderer-supplied markup to the application or exported HTML.
 // SVG image mode isolates scripts, external resources, links and duplicate IDs.
-function asFigure(text, kind, items) {
+function asFigure(text, kind, items, page = null) {
   const root = new DOMParser().parseFromString(text, 'image/svg+xml').documentElement;
   if (root.localName !== 'svg' || root.namespaceURI !== SVG) throw new Error(uiText("charts.renderer-not-returned-valid-svg"));
   const vb = root.viewBox.baseVal;
@@ -99,7 +99,7 @@ function asFigure(text, kind, items) {
   }
   image.setAttribute('href', 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(text));
   figure.append(image);
-  addChartHits(figure, root, kind, items);
+  addChartHits(figure, root, kind, items, page);
   return figure;
 }
 
@@ -109,7 +109,7 @@ function fallback(message, code, retry) {
   const title = document.createElement('div');
   title.textContent = message;
   const pre = document.createElement('pre');
-  pre.textContent = code.trimEnd();
+  pre.textContent = code;
   panel.append(title, pre);
   if (retry) {
     const button = document.createElement('button');
@@ -120,24 +120,6 @@ function fallback(message, code, retry) {
     panel.append(button);
   }
   return panel;
-}
-
-// 多行说明里的 “newpage” 是标签正文。仅对独立分页命令回退。
-function hasPageBreak(code) {
-  if (!/^\s*newpage(?:\s|$)/im.test(code)) return false;
-  let endText = '';
-  for (const raw of code.replace(/\/'[\s\S]*?'\//g, '').split('\n')) {
-    const line = raw.trim().toLowerCase();
-    if (endText) {
-      if (line === 'end ' + endText || line === 'end' + endText) endText = '';
-      continue;
-    }
-    const note = /^(?:[hr]?note)\b/.exec(line);
-    if (note && !line.includes(':') && !line.includes('"')) endText = note[0];
-    else if (/^(?:title|legend|header|footer)$/.test(line)) endText = line;
-    else if (/^newpage(?:\s|$)/.test(line)) return true;
-  }
-  return false;
 }
 
 export async function renderChart(block, key, scheme, pageKey, retry) {
@@ -158,29 +140,48 @@ export async function renderChart(block, key, scheme, pageKey, retry) {
     if (!code.trim()) throw new Error(uiText("charts.chart-source-is-empty"));
     if (kind === 'plantuml') {
       if (prefs.mode === 'off') throw new Error(uiText("charts.closed-it-can-be-opened-in-the"));
-      if (hasPageBreak(code)) {
-        throw new Error(uiText("charts.the-current-rendering-returns-only-one-page"));
-      }
-      let svg = plantImages.get(code);
-      if (!svg) {
+      const cacheKey = sig + '\n' + code;
+      const cached = plantImages.get(cacheKey);
+      let pages = cached?.pages;
+      if (!pages) {
         const target = prefs.mode === 'local' ? prefs.jar : prefs.server;
         canRetry = true;
-        svg = await invoke('render_plantuml', { mode: prefs.mode, target, source: code });
+        pages = await invoke('render_plantuml', { mode: prefs.mode, target, source: code });
         if (!current()) return false;
       }
-      result = asFigure(svg, kind);
-      if (!plantImages.has(code)) rememberPlant(code, svg);
+      result = pages.map((svg, index) => {
+        const figure = asFigure(svg, kind, null, pages.length > 1 ? index + 1 : null);
+        if (pages.length > 1) {
+          figure.classList.add('plantuml-page');
+          figure.dataset.chartPage = String(index + 1);
+          figure.setAttribute('tabindex', '0');
+          figure.setAttribute('aria-label', uiText("charts.plantuml-page", index + 1, pages.length));
+        }
+        return figure;
+      });
+      if (!cached) rememberPlant(cacheKey, pages);
     } else {
       const { svg, items } = await offline(kind, code, scheme);
-      result = asFigure(svg, kind, items);
+      result = [asFigure(svg, kind, items)];
     }
   } catch (e) {
     const message = e.message || String(e);
-    result = fallback((names[kind] || uiText("anchor.diagram")) + ' · ' + message, code, canRetry ? retry : null);
-    if (canRetry && /请求失败|渲染超时|HTTP (?:408|429|5\d\d)\b/.test(message)) result.classList.add('mermaid-failed');
+    const panel = fallback((names[kind] || uiText("anchor.diagram")) + ' · ' + message, code, canRetry ? retry : null);
+    if (canRetry && /请求失败|渲染超时|request failed|timed out|HTTP (?:408|429|5\d\d)\b/i.test(message)) panel.classList.add('mermaid-failed');
+    result = [panel];
   }
   if (!current()) return false;
-  out.replaceChildren(result);
+  const active = document.activeElement;
+  const page = out.contains(active) ? Number(active.dataset.chartPage) : 0;
+  if (kind === 'plantuml') {
+    block.classList.toggle('chart-multipage', result.length > 1);
+    if (block.hasAttribute('tabindex')) block.tabIndex = result.length > 1 ? -1 : 0;
+  }
+  out.replaceChildren(...result);
+  if (page) {
+    const replacement = result.length > 1 ? result[page - 1] : block;
+    (replacement || block).focus({ preventScroll: true });
+  }
   block.dataset.rendered = key;
   return true;
 }
