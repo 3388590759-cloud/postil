@@ -776,20 +776,21 @@ pub async fn file_types<R: Runtime>(app: AppHandle<R>, action: String) -> Result
     match action.as_str() {
         "register" => {
             crate::assoc::register(&exe).map_err(|e| format!("注册失败：{e}"))?;
-            open_default_apps(&app);
+            open_default_apps(&app, false);
         }
         "unregister" => crate::assoc::unregister(&exe).map_err(|e| format!("取消失败：{e}"))?,
-        "settings" => open_default_apps(&app),
+        "settings" => open_default_apps(&app, crate::assoc::status(&exe).machine),
         _ => {}
     }
     Ok(crate::assoc::status(&exe))
 }
 
-fn open_default_apps<R: Runtime>(app: &AppHandle<R>) {
+fn open_default_apps<R: Runtime>(app: &AppHandle<R>, machine: bool) {
     if std::env::var_os("POSTIL_ASSOC_ROOT").is_some() {
         return;
     }
-    if let Err(e) = app.opener().open_url(crate::assoc::SETTINGS_URI, None::<&str>) {
+    let uri = if machine { crate::assoc::MACHINE_SETTINGS_URI } else { crate::assoc::SETTINGS_URI };
+    if let Err(e) = app.opener().open_url(uri, None::<&str>) {
         crate::log_err!("打开默认应用设置失败：{e}");
     }
 }

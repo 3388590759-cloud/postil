@@ -362,6 +362,10 @@ impl Core {
     }
 
     pub fn save_now(&self) {
+        if let Err(e) = self.save_now_checked() { crate::log_err!("保存应用状态失败：{e}"); }
+    }
+
+    pub fn save_now_checked(&self) -> std::io::Result<()> {
         let _g = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (session, files) = {
             let st = self.lock();
@@ -371,16 +375,9 @@ impl Core {
             }
             (session, st.file_state_file())
         };
-        if let Ok(j) = serde_json::to_vec_pretty(&session) {
-            if let Err(e) = write_atomic(&self.paths.session_file(), &j) {
-                crate::log_err!("保存会话失败：{e}");
-            }
-        }
-        if let Ok(j) = serde_json::to_vec(&files) {
-            if let Err(e) = write_atomic(&self.paths.file_state_file(), &j) {
-                crate::log_err!("保存文件状态失败：{e}");
-            }
-        }
+        let session_result = write_atomic(&self.paths.session_file(), &serde_json::to_vec_pretty(&session)?);
+        let files_result = write_atomic(&self.paths.file_state_file(), &serde_json::to_vec(&files)?);
+        session_result.and(files_result)
     }
 }
 

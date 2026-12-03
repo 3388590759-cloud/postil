@@ -300,12 +300,12 @@ pub fn show<R: Runtime>(app: &AppHandle<R>, label: &str) {
 }
 
 /// 启动：恢复上次的窗口和标签，再处理命令行里的打开请求；首次启动无打开参数时打开内置欢迎文档（F13-01）
-pub fn startup<R: Runtime>(app: &AppHandle<R>, req: OpenRequest) -> Result<(), String> {
+pub fn startup<R: Runtime>(app: &AppHandle<R>, req: OpenRequest, restarted_for_update: bool) -> Result<(), String> {
     let core = core(app);
     let fresh = core.take_fresh_install();
     let settings = core.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let language = crate::locale::resolve(&settings);
-    let session = core.lock().loaded.take().filter(|_| settings["general"]["startup"] != "start");
+    let session = core.lock().loaded.take().filter(|_| restarted_for_update || settings["general"]["startup"] != "start");
     let monitors: Vec<(i32, i32, u32, u32)> = app
         .available_monitors()
         .unwrap_or_default()
@@ -791,6 +791,26 @@ async fn mcp_rpc<R: Runtime>(
             Err("等待 Postil 页面响应超时".into())
         }
     }
+}
+
+/// Freeze editor input and flush the latest tab and scroll states before an installer can close Postil.
+pub async fn prepare_update<R: Runtime>(app: &AppHandle<R>) -> Result<(), ()> {
+    let core = core(app);
+    let labels = {
+        let state = core.lock();
+        if state.windows.iter().any(|w| !w.ready || w.dirty) { return Err(()); }
+        state.windows.iter().map(|w| w.label.clone()).collect::<Vec<_>>()
+    };
+    for label in &labels {
+        let result = mcp_rpc(app, label, json!({ "kind": "prepareUpdate" }), std::time::Duration::from_secs(3)).await;
+        if !result.is_ok_and(|v| v == true) { return Err(()); }
+    }
+    let state = core.lock();
+    if state.quitting || state.windows.len() != labels.len()
+        || state.windows.iter().any(|w| w.dirty || !labels.contains(&w.label)) {
+        return Err(());
+    }
+    Ok(())
 }
 
 /// MCP `get_reader_context`：向当前焦点窗口查询阅读器上下文

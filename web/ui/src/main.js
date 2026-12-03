@@ -31,6 +31,7 @@ import {
   useExportClipboard, usePrint, exportState,
 } from './export.js';
 import { shortcutsDialog, aiSetupDialog, aboutDialog, helpMenu } from './help.js';
+import { checkForUpdate, offerUpdate, showCrashReport } from './updates.js';
 import { agentNamesSig } from './cards.js';
 import { handleMcpRequest, buildReaderContext } from './mcp_bridge.js';
 import { showHealth } from './health.js';
@@ -781,8 +782,10 @@ async function fileTypesMenu(at = $('#menu-btn'), opts = { align: 'right' }) {
     showMenu([
       { title: uiText("main.registered-to-open-with") },
       { label: uiText("main.open-default-apps"), action: () => run('settings', () => uiText("main.please-set-the-md-type-in-the")) },
-      { label: uiText("main.re-registration"), action: () => run('register', () => uiText("main.re-registered")) },
-      { label: uiText("main.remove-file-associations"), action: () => run('unregister', () => uiText("main.file-associations-removed")) },
+      ...(!st.machine ? [
+        { label: uiText("main.re-registration"), action: () => run('register', () => uiText("main.re-registered")) },
+        { label: uiText("main.remove-file-associations"), action: () => run('unregister', () => uiText("main.file-associations-removed")) },
+      ] : []),
     ], at, opts);
   }
 }
@@ -896,6 +899,8 @@ function openHelpMenu(at = $('#menu-btn'), opts = { align: 'right' }) {
     onOpenSettings: () => runCommand('openSettingsFile'),
     onOpenDataDir: () => runCommand('openDataDir'),
     onAbout: () => runCommand('about'),
+    onCheckUpdate: () => runCommand('checkUpdate'),
+    onCrashReport: () => runCommand('crashReport'),
   });
 }
 
@@ -1001,6 +1006,8 @@ function runCommand(name) {
     case 'palette': return commandPalette(runCommand, commandAvailable);
     case 'openDataDir': return openDataDir();
     case 'log': return openLog();
+    case 'checkUpdate': return checkForUpdate();
+    case 'crashReport': return showCrashReport();
     case 'releases': return invoke('open_external', { url: 'https://github.com/3388590759-cloud/postil/releases' }).catch(e => toast(String(e), { error: true }));
     case 'devtools': return invoke('open_devtools').catch(e => toast(String(e), { error: true }));
     case 'help': return openHelpMenu();
@@ -1314,6 +1321,7 @@ const tabSwitchCommands = new Set(['nextTab', 'prevTab', ...Array.from({ length:
 
 // 捕获阶段：应用级快捷键，焦点在哪里都生效。处理过的按键不再交给编辑器
 window.addEventListener('keydown', (e) => {
+  if (document.body.inert) { e.preventDefault(); e.stopPropagation(); return; }
   // 输入法正在组字、对话框或冲突合并视图开着：都不处理
   if (e.isComposing || e.keyCode === 229 || dialogOpen() || e.defaultPrevented) return;
   if (menuOpen() && ['Escape', 'Tab', 'Enter', ' ', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
@@ -1572,7 +1580,27 @@ async function boot() {
     on('postil://comments', async (p) => { await ready; commentsChanged(p); }),
     on('postil://review', async (p) => { await ready; reviewSynced(p); }),
     on('postil://tree-changed', async (p) => { await ready; sidebar.ftree.onChanged(p?.dirs, p?.limits?.[label]); }),
-    on('postil://mcp-request', async (p) => { await ready; handleMcpRequest(p, { mgr, activeView }); }),
+    on('postil://mcp-request', async (p) => {
+      await ready;
+      if (p.kind !== 'prepareUpdate') {
+        handleMcpRequest(p, { mgr, activeView });
+        return;
+      }
+      let accepted = false;
+      if (!mergeOpen() && !dialogOpen() && !composer.isOpen() && !document.querySelector('.cmt-editor') &&
+          !mgr.tabs.some(t => t.view?.dirty || t.view?.saving || t.view?.pendingBackup)) {
+        document.body.inert = true;
+        try {
+          await mgr.reportNow(true);
+          accepted = true;
+        } catch {
+          document.body.inert = false;
+        }
+      }
+      await invoke('mcp_reply', { id: p.id, result: accepted });
+    }),
+    on('postil://update-available', async (offer) => { await ready; await offerUpdate(offer, true); }),
+    on('postil://update-aborted', () => { document.body.inert = false; }),
   ]);
   init = await invoke('init_window');
   speech.platform = init.platform;

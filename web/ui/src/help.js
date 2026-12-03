@@ -80,6 +80,8 @@ export async function aboutDialog({ dataDir = '', portable = false, onOpenDataDi
     uiText("help.full-local-storage-the-document-is-normal"),
     uiText("help.when-a-document-contains-http-or-https"),
     uiText("help.local-resource-security"),
+    uiText('update.privacy'),
+    uiText('update.crash-description'),
   ]) {
     ul.append(el('li', '', { text: line }));
   }
@@ -106,7 +108,7 @@ export async function aboutDialog({ dataDir = '', portable = false, onOpenDataDi
 }
 
 /** 帮助子菜单（主菜单 ⋯ → 帮助…，PRD F13-01） */
-export function helpMenu(at, opts, { portable = false, onWelcome, onResetWelcome, onShortcuts, onAiSetup, onFileTypes, onOpenSettings, onOpenDataDir, onAbout } = {}) {
+export function helpMenu(at, opts, { portable = false, onWelcome, onResetWelcome, onShortcuts, onAiSetup, onFileTypes, onOpenSettings, onOpenDataDir, onAbout, onCheckUpdate, onCrashReport } = {}) {
   showMenu([
     { title: uiText("help.introduction-and-guidance") },
     { label: uiText("help.welcome-guide"), note: uiText("help.function-presentation"), action: onWelcome },
@@ -120,6 +122,8 @@ export function helpMenu(at, opts, { portable = false, onWelcome, onResetWelcome
     { label: uiText("help.open-settings-file"), kbd: shortcutHint('openSettingsFile'), note: 'settings.json', action: onOpenSettings },
     { label: uiText("help.open-data-folder"), note: portable ? uiText("help.portable-mode") : '', action: onOpenDataDir },
     { sep: true },
+    { label: uiText('update.check'), action: onCheckUpdate },
+    { label: uiText('update.crash-report'), action: onCrashReport },
     { label: uiText("help.about-postil-and-the-privacy-note"), note: `v${VERSION}`, action: onAbout },
   ], at, opts);
 }

@@ -8,6 +8,7 @@ mod backup;
 mod cli;
 mod commands;
 mod comments;
+mod crash;
 mod docs;
 mod log_view;
 mod editor_image;
@@ -33,6 +34,7 @@ mod settings;
 mod custom_css;
 mod store;
 mod tree;
+mod updates;
 mod util;
 mod locale;
 mod validate;
@@ -45,11 +47,13 @@ use std::sync::Arc;
 use tauri::{Manager, RunEvent};
 
 fn main() {
+    let restarted_for_update = std::env::args_os().skip(1).eq([std::ffi::OsString::from("--postil-updated")]);
     if std::env::args_os().skip(1).eq([std::ffi::OsString::from("--postil-render-stdio")]) {
         std::process::exit(headless::worker());
     }
+    if let Some(code) = assoc::installer_command() { std::process::exit(code); }
     let cwd = std::env::current_dir().unwrap_or_default();
-    let cmd = match cli::parse(std::env::args_os().skip(1), &cwd) {
+    let cmd = match cli::parse(std::env::args_os().skip(if restarted_for_update { 2 } else { 1 }), &cwd) {
         Ok(c) => c,
         Err(e) => {
             let first = std::env::args_os().nth(1);
@@ -105,7 +109,7 @@ fn main() {
         },
     };
     util::init_log(paths.log_file());
-    run(paths, key, lock, req);
+    run(paths, key, lock, req, restarted_for_update);
 }
 
 /// `postil review <文件>`（PRD §8.6）：不启动界面，直接读写批注文件和审阅文件。
@@ -190,7 +194,9 @@ fn run_mcp() -> i32 {
     }
 }
 
-fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest) {
+fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest, restarted_for_update: bool) {
+    let crash = crash::Run::start(&paths);
+    let on_exit = crash.clone();
     let core = store::Core::load(paths);
     let core_exit = Arc::clone(&core);
     let app = tauri::Builder::default()
@@ -198,6 +204,7 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
         .plugin(tauri_plugin_opener::init())
         .manage(Arc::clone(&core))
         .manage(ai_cli::Runs::default())
+        .manage(updates::Updates::default())
         .invoke_handler(tauri::generate_handler![
             commands::init_window,
             commands::show_window,
@@ -289,6 +296,9 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             ai_cli::ai_cli_start,
             ai_cli::ai_cli_stop,
             commands::debug_state,
+            crash::crash_report,
+            updates::check_update,
+            updates::install_update,
         ])
         .on_window_event(wm::on_window_event)
         .setup(move |app| {
@@ -397,10 +407,12 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
                 Some(doc.hash)
             }));
             ipc::serve(handle.clone(), key.clone());
-            if let Err(e) = wm::startup(&handle, req.clone()) {
+            if let Err(e) = wm::startup(&handle, req.clone(), restarted_for_update) {
                 log_err!("启动失败：{e}");
                 return Err(e.into());
             }
+            crash.ready();
+            updates::schedule(handle);
             Ok(())
         })
         .build(app_context())
@@ -413,6 +425,7 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
     app.run(move |_handle, ev| {
         if let RunEvent::Exit = ev {
             core_exit.save_now();
+            on_exit.clean_exit();
         }
     });
 }

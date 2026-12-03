@@ -14,6 +14,11 @@ function settingGroups(portable) {
     ['general', uiText("settings-panel.general"), [
       field('general.language', uiText("settings-panel.display-language"), 'select', choices(['system', uiText("appearance.follow-system")], ['zh-CN', uiText("settings-panel.label")], ['en', 'English'])),
       field('general.startup', uiText("settings-panel.on-startup"), 'select', choices(['restore', uiText("settings-panel.restore-last-session")], ['start', uiText("settings-panel.show-start-page")])),
+      field('general.updateCheck', uiText('update.preference'), 'select',
+        choices(['automatic', uiText('update.automatic')], ['manual', uiText('update.manual')], ['off', uiText('update.off')])),
+      field('general.updateGitHubLogin', uiText('update.github-login-setting'), 'check', null, uiText('update.github-login-detail')),
+      field('general.updateGiteeMirror', uiText('update.gitee-mirror'), 'text', null, uiText('update.gitee-mirror-detail')),
+      action('checkUpdate', uiText('update.check')),
       action('fileTypes', uiText("help.set-as-default-app")), action('releases', uiText("settings-panel.view-releases")),
     ]],
     ['appearance', uiText("settings-panel.appearance"), [
@@ -75,6 +80,7 @@ function settingGroups(portable) {
     ['advanced', uiText("settings-panel.advanced"), [
       { id: 'portable', title: uiText("help.run-mode"), kind: 'value', detail: portable ? uiText("settings-panel.portable-mode-data-stored-next-to-the") : uiText("settings-panel.standard-mode-data-stored-in-the-user") },
       action('openDataDir', uiText("help.open-data-folder")), action('log', uiText("settings-panel.open-log")),
+      action('crashReport', uiText('update.crash-report')),
       field('advanced.devtools', uiText("settings-panel.enable-developer-tools"), 'check'), action('devtools', uiText("settings-panel.open-developer-tools")),
     ]],
   ];

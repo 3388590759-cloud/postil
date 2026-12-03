@@ -7,7 +7,10 @@ pub fn defaults() -> Value {
     json!({
         "general": {
             "language": "system",
-            "startup": "restore"
+            "startup": "restore",
+            "updateCheck": "automatic",
+            "updateGitHubLogin": false,
+            "updateGiteeMirror": ""
         },
         "editor": {
             // 自动换行（F3-02）
@@ -103,6 +106,11 @@ pub const TEMPLATE_MAX: usize = 20_000;
 
 /// 修改设置前检查：超长的提示词模板直接拒绝（不写盘），不能像读文件时那样静默改回默认值
 pub fn check_patch(patch: &Value) -> Result<(), String> {
+    if let Some(mirror) = patch.pointer("/general/updateGiteeMirror") {
+        if !mirror.as_str().is_some_and(|s| s.trim().is_empty() || crate::updates::valid_mirror(s.trim())) {
+            return Err("Gitee 镜像请填写 owner/repo 或留空".into());
+        }
+    }
     if let Some(css) = patch.pointer("/appearance/customCss") {
         if !css.as_str().is_some_and(|s| s.trim().is_empty() || crate::custom_css::valid_path(s.trim())) {
             return Err("请选择 .css 文件或清空路径".into());
@@ -202,6 +210,15 @@ pub fn sanitize(v: &mut Value) {
     if !matches!(gen.get("startup").and_then(Value::as_str), Some("restore" | "start")) {
         gen.insert("startup".into(), def["general"]["startup"].clone());
     }
+    if !matches!(gen.get("updateCheck").and_then(Value::as_str), Some("automatic" | "manual" | "off")) {
+        gen.insert("updateCheck".into(), def["general"]["updateCheck"].clone());
+    }
+    if !gen.get("updateGitHubLogin").is_some_and(Value::is_boolean) {
+        gen.insert("updateGitHubLogin".into(), Value::Bool(false));
+    }
+    let mirror = gen.get("updateGiteeMirror").and_then(Value::as_str).unwrap_or_default().trim();
+    let mirror = if crate::updates::valid_mirror(mirror) { mirror.to_owned() } else { String::new() };
+    gen.insert("updateGiteeMirror".into(), mirror.into());
     if !out["editor"].is_object() {
         out["editor"] = def["editor"].clone();
     }

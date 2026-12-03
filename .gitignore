@@ -1,4 +1,4 @@
-# ===== 通用：交付物不入库（当前版本放 release/，历史版本在工程外的发布库）=====
+# ===== 通用：交付物不入库（当前版本放 release/，历史版本见对应 tag 的远程 Release）=====
 release/
 Thumbs.db
 desktop.ini

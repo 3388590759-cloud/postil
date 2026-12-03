@@ -89,7 +89,8 @@ const translatedGroups = () => [
     ['fileTypes', uiText("help.set-as-default-app")], ['plantuml', uiText("main.plantuml-render")],
     ['help', uiText("main.help")], ['shortcuts', uiText("help.keyboard-shortcuts"), 'F1'], ['welcome', uiText("shortcuts.open-welcome-guide")],
     ['resetWelcome', uiText("help.reset-welcome-guide")], ['openDataDir', uiText("help.open-data-folder")], ['log', uiText("settings-panel.open-log")],
-    ['releases', uiText("settings-panel.view-releases")], ['devtools', uiText("settings-panel.open-developer-tools")], ['about', uiText("help.about-postil")],
+    ['checkUpdate', uiText('update.check')], ['releases', uiText("settings-panel.view-releases")],
+    ['crashReport', uiText('update.crash-report')], ['devtools', uiText("settings-panel.open-developer-tools")], ['about', uiText("help.about-postil")],
   ]],
 ];
 

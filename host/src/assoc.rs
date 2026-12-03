@@ -29,6 +29,7 @@ pub const FILE_TYPES: &[(&str, &str, &str)] = &[
 
 pub const APP_NAME: &str = "Postil";
 pub const SETTINGS_URI: &str = "ms-settings:defaultapps?registeredAppUser=Postil";
+pub const MACHINE_SETTINGS_URI: &str = "ms-settings:defaultapps?registeredAppMachine=Postil";
 
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +38,7 @@ pub struct Status {
     pub registered: bool,
     /// 已注册，但命令指向的不是当前这个 exe（例如便携版换了位置）
     pub stale: bool,
+    pub machine: bool,
     pub exe: String,
 }
 
@@ -48,7 +50,7 @@ fn root() -> String {
 mod imp {
     use super::*;
     use std::io;
-    use winreg::enums::{RegType, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+    use winreg::enums::{RegType, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
     use winreg::{RegKey, RegValue};
 
     fn command(exe: &Path) -> String {
@@ -68,8 +70,16 @@ mod imp {
     }
 
     pub fn register(exe: &Path) -> io::Result<()> {
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let root = root();
+        register_in(exe, false)
+    }
+
+    fn registry(machine: bool) -> (RegKey, String) {
+        if machine { (RegKey::predef(HKEY_LOCAL_MACHINE), "Software".into()) }
+        else { (RegKey::predef(HKEY_CURRENT_USER), root()) }
+    }
+
+    fn register_in(exe: &Path, machine: bool) -> io::Result<()> {
+        let (registry, root) = registry(machine);
         let classes = format!("{root}\\Classes");
         let cmd = command(exe);
         let ico = icon(exe);
@@ -81,7 +91,7 @@ mod imp {
             }
         }
         for (id, desc) in &progids {
-            let (k, _) = hkcu.create_subkey(format!("{classes}\\{id}"))?;
+            let (k, _) = registry.create_subkey(format!("{classes}\\{id}"))?;
             k.set_value("", &desc.to_string())?;
             k.set_value("FriendlyTypeName", &desc.to_string())?;
             let (di, _) = k.create_subkey("DefaultIcon")?;
@@ -90,10 +100,10 @@ mod imp {
             c.set_value("", &cmd)?;
         }
         for (ext, id, _) in FILE_TYPES {
-            let (k, _) = hkcu.create_subkey(format!("{classes}\\{ext}\\OpenWithProgids"))?;
+            let (k, _) = registry.create_subkey(format!("{classes}\\{ext}\\OpenWithProgids"))?;
             k.set_raw_value(id, &empty_none())?;
         }
-        let (app, _) = hkcu.create_subkey(format!("{classes}\\Applications\\{}", exe_name(exe)))?;
+        let (app, _) = registry.create_subkey(format!("{classes}\\Applications\\{}", exe_name(exe)))?;
         app.set_value("FriendlyAppName", &APP_NAME.to_string())?;
         let (c, _) = app.create_subkey("shell\\open\\command")?;
         c.set_value("", &cmd)?;
@@ -105,7 +115,7 @@ mod imp {
         }
 
         let caps_path = format!("{root}\\Postil\\Capabilities");
-        let (caps, _) = hkcu.create_subkey(&caps_path)?;
+        let (caps, _) = registry.create_subkey(&caps_path)?;
         caps.set_value("ApplicationName", &APP_NAME.to_string())?;
         caps.set_value("ApplicationDescription", &"Markdown 阅读、页边批注与 AI 协作".to_string())?;
         caps.set_value("ApplicationIcon", &ico)?;
@@ -113,36 +123,39 @@ mod imp {
         for (ext, id, _) in FILE_TYPES {
             fa.set_value(ext, &id.to_string())?;
         }
-        let (ra, _) = hkcu.create_subkey(format!("{root}\\RegisteredApplications"))?;
+        let (ra, _) = registry.create_subkey(format!("{root}\\RegisteredApplications"))?;
         ra.set_value(APP_NAME, &caps_path)?;
         notify();
         Ok(())
     }
 
     pub fn unregister(exe: &Path) -> io::Result<()> {
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let root = root();
+        unregister_in(exe, false)
+    }
+
+    fn unregister_in(exe: &Path, machine: bool) -> io::Result<()> {
+        let (registry, root) = registry(machine);
         let classes = format!("{root}\\Classes");
         let mut seen = Vec::new();
         for (ext, id, _) in FILE_TYPES {
             if !seen.contains(id) {
                 seen.push(*id);
-                let _ = hkcu.delete_subkey_all(format!("{classes}\\{id}"));
+                let _ = registry.delete_subkey_all(format!("{classes}\\{id}"));
             }
-            if let Ok(k) = hkcu.open_subkey_with_flags(format!("{classes}\\{ext}\\OpenWithProgids"), KEY_READ | KEY_WRITE) {
+            if let Ok(k) = registry.open_subkey_with_flags(format!("{classes}\\{ext}\\OpenWithProgids"), KEY_READ | KEY_WRITE) {
                 let _ = k.delete_value(id);
             }
         }
-        let _ = hkcu.delete_subkey_all(format!("{classes}\\Applications\\{}", exe_name(exe)));
-        let _ = hkcu.delete_subkey_all(format!("{root}\\Postil\\Capabilities"));
+        let _ = registry.delete_subkey_all(format!("{classes}\\Applications\\{}", exe_name(exe)));
+        let _ = registry.delete_subkey_all(format!("{root}\\Postil\\Capabilities"));
         // Software\Postil 下没有别的内容时一并删掉
-        if let Ok(k) = hkcu.open_subkey(format!("{root}\\Postil")) {
+        if let Ok(k) = registry.open_subkey(format!("{root}\\Postil")) {
             if k.enum_keys().next().is_none() && k.enum_values().next().is_none() {
                 drop(k);
-                let _ = hkcu.delete_subkey(format!("{root}\\Postil"));
+                let _ = registry.delete_subkey(format!("{root}\\Postil"));
             }
         }
-        if let Ok(k) = hkcu.open_subkey_with_flags(format!("{root}\\RegisteredApplications"), KEY_READ | KEY_WRITE) {
+        if let Ok(k) = registry.open_subkey_with_flags(format!("{root}\\RegisteredApplications"), KEY_READ | KEY_WRITE) {
             let _ = k.delete_value(APP_NAME);
         }
         notify();
@@ -150,17 +163,39 @@ mod imp {
     }
 
     pub fn status(exe: &Path) -> Status {
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let root = root();
-        let registered = hkcu
+        let user = status_in(exe, false);
+        if user.registered || std::env::var_os("POSTIL_ASSOC_ROOT").is_some() { user }
+        else { status_in(exe, true) }
+    }
+
+    fn status_in(exe: &Path, machine: bool) -> Status {
+        let (registry, root) = registry(machine);
+        let registered = registry
             .open_subkey(format!("{root}\\RegisteredApplications"))
             .and_then(|k| k.get_value::<String, _>(APP_NAME))
             .is_ok();
-        let cmd: Option<String> = hkcu
+        let cmd: Option<String> = registry
             .open_subkey(format!("{root}\\Classes\\Postil.Markdown\\shell\\open\\command"))
             .and_then(|k| k.get_value("")).ok();
         let stale = registered && cmd.as_deref().map(|c| !c.eq_ignore_ascii_case(&command(exe))).unwrap_or(true);
-        Status { supported: true, registered, stale, exe: exe.display().to_string() }
+        Status { supported: true, registered, stale, machine: registered && machine, exe: exe.display().to_string() }
+    }
+
+    pub fn installer_command() -> Option<i32> {
+        let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+        let [op, scope] = args.as_slice() else { return None; };
+        let machine = match scope.to_str()? { "machine" => true, "user" => false, _ => return None };
+        let remove = match op.to_str()? {
+            "--postil-install-associations" => false,
+            "--postil-uninstall-associations" => true,
+            _ => return None,
+        };
+        let result = std::env::current_exe().and_then(|exe| {
+            if !remove { return register_in(&exe, machine); }
+            let status = status_in(&exe, machine);
+            if status.registered && !status.stale { unregister_in(&exe, machine) } else { Ok(()) }
+        });
+        Some(i32::from(result.is_err()))
     }
 
     fn notify() {
@@ -182,11 +217,12 @@ mod imp {
         Ok(())
     }
     pub fn status(exe: &Path) -> Status {
-        Status { supported: false, registered: false, stale: false, exe: exe.display().to_string() }
+        Status { supported: false, registered: false, stale: false, machine: false, exe: exe.display().to_string() }
     }
+    pub fn installer_command() -> Option<i32> { None }
 }
 
-pub use imp::{register, status, unregister};
+pub use imp::{installer_command, register, status, unregister};
 
 #[cfg(all(test, windows))]
 mod tests {

@@ -1,6 +1,6 @@
 [package]
 name = "postil"
-version = "0.7.28"
+version = "0.8.0"
 description = "Postil：Markdown 阅读、页边批注与 AI 协作"
 license = "GPL-3.0-only"
 edition = "2021"
@@ -40,6 +40,9 @@ pulldown-cmark = { version = "0.13", default-features = false }
 zip = { version = "4.6", default-features = false, features = ["deflate"] }
 roxmltree = "0.21"
 same-file = "1"
+semver = "1"
+sha2 = "0.10"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

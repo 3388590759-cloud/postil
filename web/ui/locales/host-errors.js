@@ -1,4 +1,5 @@
 export const exact = {
+  "Gitee 镜像请填写 owner/repo 或留空": "update.gitee-mirror-detail",
   "请填写工具名称和可执行程序": "ai_cli.please-fill-in-the-name-of-the",
   "程序请填写绝对路径或 PATH 中的名称": "host.please-fill-in-the-absolute-path-or",
   "npm 工具需要 node.exe": "host.npm-tool-needs-node-exe",

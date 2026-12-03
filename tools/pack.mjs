@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// 打包便携版：release/Postil-Portable_V<版本>.zip（需要先运行 node tools/build.mjs）
+// Windows 交付打包（需要先运行 node tools/build.mjs）
 // zip 里是一个 Postil/ 文件夹：postil.exe、portable 标记（数据写在 exe 旁的 data\）、
-// 许可证 LICENSE.txt、第三方许可证 THIRD-PARTY-NOTICES.txt、README.txt（zip 里的文件名都用 ASCII，避免解压后乱码）
+// 许可证 LICENSE.txt、第三方许可证 THIRD-PARTY-NOTICES.txt、README.txt（zip 里的文件名都用 ASCII，避免解压后乱码）。
+// NSIS 安装包使用同一个 EXE 和同一份许可证，并在需要时运行 Microsoft WebView2 引导程序。
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -16,7 +17,7 @@ for (const line of fs.readFileSync(path.join(root, 'VERSION'), 'utf8').split(/\r
 }
 const version = kv.version;
 const product = kv.product || 'Postil';
-if (process.platform !== 'win32') throw new Error('目前只打包 Windows 便携版');
+if (process.platform !== 'win32') throw new Error('目前只打包 Windows x64');
 
 const exe = path.join(root, 'host', 'target', 'release', 'postil.exe');
 if (!fs.existsSync(exe)) throw new Error('找不到 host/target/release/postil.exe，先运行 node tools/build.mjs');
@@ -36,6 +37,8 @@ fs.writeFileSync(path.join(dir, 'README.txt'), '\uFEFF' + [
   '',
   '运行：双击 postil.exe。需要 Microsoft Edge WebView2 Runtime（Windows 11 自带；Windows 10 若打不开，请从微软官网安装）。',
   '数据：会话、阅读记录、设置和未保存内容的备份保存在本文件夹的 data\\ 里。删掉 portable 文件后改存到 %APPDATA%\\Postil。',
+  '更新：帮助 → 检查更新。手动更新请退出 Postil，解压新版文件覆盖原目录，保留 portable 标记和 data\\。',
+  '如出现 Windows SmartScreen 提示，从正式发布页核对包的 SHA-256 后，选择「更多信息 → 仍要运行」。',
   '打开方式：菜单 ⋯ → 设为默认打开方式；或在命令行运行 postil.exe --register-file-types。移动文件夹后需要重新注册。',
   '命令行：postil.exe --help',
   '',
@@ -46,12 +49,56 @@ fs.writeFileSync(path.join(dir, 'README.txt'), '\uFEFF' + [
 const rel = path.join(root, 'release');
 fs.mkdirSync(rel, { recursive: true });
 const zip = path.join(rel, `${product}-Portable_V${version}.zip`);
-fs.rmSync(zip, { force: true });
-// 用 Windows 10 起自带的 bsdtar 生成 zip（Git Bash 里的 tar 是 GNU tar，不支持 zip）
-const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
-execFileSync(tar, ['-a', '-c', '-f', zip, '-C', stage, product], { stdio: 'inherit' });
-fs.rmSync(stage, { recursive: true, force: true });
-console.log(`${path.relative(root, zip)}（${(fs.statSync(zip).size / 1024 / 1024).toFixed(1)} MB）`);
+const setup = path.join(rel, `${product}-Setup_V${version}.exe`);
+try {
+  const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+  execFileSync(tar, ['-a', '-c', '-f', zip, '-C', stage, product], { stdio: 'inherit' });
+  buildInstaller(setup, dir);
+} finally {
+  fs.rmSync(stage, { recursive: true, force: true });
+}
+for (const file of [zip, setup]) {
+  console.log(`${path.relative(root, file)}（${(fs.statSync(file).size / 1024 / 1024).toFixed(1)} MiB）`);
+}
+
+function buildInstaller(output, payload) {
+  const bootstrapper = path.join(root, 'host', 'target', 'installer', 'MicrosoftEdgeWebView2Setup.exe');
+  fs.mkdirSync(path.dirname(bootstrapper), { recursive: true });
+  const prepare = `
+    $ErrorActionPreference = 'Stop'
+    $bootstrapper = $env:POSTIL_BUNDLE_BOOTSTRAPPER
+    if (!(Test-Path -LiteralPath $bootstrapper)) {
+      $download = $bootstrapper + '.download.exe'
+      Invoke-WebRequest -UseBasicParsing -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $download
+      Move-Item -LiteralPath $download -Destination $bootstrapper
+    }
+    $sig = Get-AuthenticodeSignature -LiteralPath $bootstrapper
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '^CN=Microsoft Corporation(?:,|$)') {
+      throw 'WebView2 bootstrapper Authenticode validation failed.'
+    }
+  `;
+  const windowsPowerShell = path.join(process.env.SystemRoot || 'C:\\Windows',
+    'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const shellEnv = { ...process.env, POSTIL_BUNDLE_BOOTSTRAPPER: bootstrapper };
+  // Let Windows PowerShell load its own security module when launched from PowerShell 7.
+  for (const name of Object.keys(shellEnv)) {
+    if (name.toLowerCase() === 'psmodulepath') delete shellEnv[name];
+  }
+  execFileSync(windowsPowerShell, ['-NoProfile', '-NonInteractive', '-Command', prepare], {
+    env: shellEnv,
+    stdio: 'inherit',
+  });
+  const systemNsis = path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'NSIS', 'makensis.exe');
+  const makensis = process.env.NSIS_PATH ? path.join(process.env.NSIS_PATH, 'makensis.exe') :
+    fs.existsSync(systemNsis) ? systemNsis : 'makensis.exe';
+  execFileSync(makensis, [
+    '/INPUTCHARSET', 'UTF8',
+    `/DPOSTIL_VERSION=${version}`, `/DPOSTIL_OUTPUT=${output}`,
+    `/DPOSTIL_ICON=${path.join(root, 'host', 'icons', 'icon.ico')}`,
+    `/DPOSTIL_PAYLOAD=${payload}`, `/DWEBVIEW_SETUP=${bootstrapper}`,
+    path.join(root, 'tools', 'postil-setup.nsi'),
+  ], { stdio: 'inherit' });
+}
 
 /** 运行时用到的全部第三方组件（前端 npm 包 + Rust crate）的许可证全文 */
 function thirdPartyNotices() {
