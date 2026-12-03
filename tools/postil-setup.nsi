@@ -16,9 +16,16 @@ VIAddVersionKey "LegalCopyright" "Postil contributors"
 !include "FileFunc.nsh"
 !include "nsDialogs.nsh"
 !include "x64.nsh"
+!include "Win\WinError.nsh"
 
 !define INSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Postil"
 !define WEBVIEW_KEY "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+!if ${NSIS_PTR_SIZE} == 4
+  !define SHELL_EXECUTE_INFO_SIZE 60
+!else
+  !define SHELL_EXECUTE_INFO_SIZE 112
+!endif
+!define /math SHELL_EXECUTE_PROCESS_OFFSET ${SHELL_EXECUTE_INFO_SIZE} - ${NSIS_PTR_SIZE}
 
 Var Params
 Var Scope
@@ -57,6 +64,8 @@ LangString Failed ${LANG_ENGLISH} "Postil setup could not finish. Close other Po
 LangString Failed ${LANG_SIMPCHINESE} "无法完成安装。请关闭其他 Postil 进程并检查文件夹权限。"
 LangString NoX64 ${LANG_ENGLISH} "This Postil package requires 64-bit Windows."
 LangString NoX64 ${LANG_SIMPCHINESE} "此版本需要 64 位 Windows。"
+LangString WrongUninstaller ${LANG_ENGLISH} "Open the uninstaller from its registered Postil installation folder."
+LangString WrongUninstaller ${LANG_SIMPCHINESE} "请从 Windows 中登记的 Postil 安装目录打开卸载器。"
 
 Function .onInit
   ${IfNot} ${RunningX64}
@@ -120,16 +129,41 @@ Function .onInit
         SetErrorLevel 2
         Quit
       ${EndIf}
-      ClearErrors
-      ExecShellWait "runas" "$EXEPATH" "/ALLUSERS /UPDATE /S" SW_SHOWNORMAL $0
-      ${If} ${Errors}
-      ${OrIf} $0 != 0
+      Call RunElevatedUpdate
+      ${If} $0 != 0
+      ${AndIf} $0 != ${ERROR_CANCELLED}
         MessageBox MB_OK|MB_ICONEXCLAMATION "$(Failed)" /SD IDOK
       ${EndIf}
+      SetErrorLevel $0
       Call RestartPostil
       Quit
     ${EndIf}
     SetSilent silent
+  ${EndIf}
+FunctionEnd
+
+Function RunElevatedUpdate
+  ; SHELLEXECUTEINFOW. Request a process handle and wait for the launch to complete.
+  System::Call '*(i ${SHELL_EXECUTE_INFO_SIZE}, i 0x540, p 0, w "runas", w "$EXEPATH", w "/ALLUSERS /UPDATE /S", w "$SYSDIR", &i${NSIS_PTR_SIZE} 1, p 0, p 0, p 0, p 0, &i${NSIS_PTR_SIZE} 0, p 0, p 0) p.r1'
+  System::Call 'shell32::ShellExecuteExW(p r1) i.r2 ?e'
+  Pop $0
+  ${If} $2 == 0
+    System::Free $1
+    Return
+  ${EndIf}
+  IntPtrOp $2 $1 + ${SHELL_EXECUTE_PROCESS_OFFSET}
+  System::Call '*$2(p.r2)'
+  System::Free $1
+  StrCpy $0 2
+  ${If} $2 != 0
+    System::Call 'kernel32::WaitForSingleObject(p r2, i -1) i.r3'
+    ${If} $3 == 0
+      System::Call 'kernel32::GetExitCodeProcess(p r2, *i .r0) i.r3'
+      ${If} $3 == 0
+        StrCpy $0 2
+      ${EndIf}
+    ${EndIf}
+    System::Call 'kernel32::CloseHandle(p r2)'
   ${EndIf}
 FunctionEnd
 
@@ -287,15 +321,22 @@ FunctionEnd
 
 Function un.onInit
   SetRegView 64
-  StrCpy $Scope "user"
-  StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Postil"
-  ${GetParameters} $Params
-  ClearErrors
-  ${GetOptions} $Params "/ALLUSERS" $0
-  ${IfNot} ${Errors}
+  ; NSIS preserves the original uninstaller directory in $INSTDIR after copying to TEMP.
+  SetShellVarContext current
+  ${If} $INSTDIR == "$LOCALAPPDATA\Programs\Postil"
+    StrCpy $Scope "user"
+  ${ElseIf} $INSTDIR == "$PROGRAMFILES64\Postil"
     SetShellVarContext all
-    StrCpy $INSTDIR "$PROGRAMFILES64\Postil"
     StrCpy $Scope "machine"
+  ${EndIf}
+  ReadRegStr $0 SHCTX "${INSTALL_KEY}" "InstallLocation"
+  ${If} $Scope == ""
+  ${OrIf} $0 != $INSTDIR
+    MessageBox MB_OK|MB_ICONSTOP "$(WrongUninstaller)" /SD IDOK
+    SetErrorLevel 2
+    Quit
+  ${EndIf}
+  ${If} $Scope == "machine"
     System::Call 'shell32::IsUserAnAdmin() i.r0'
     ${If} $0 == 0
       ClearErrors

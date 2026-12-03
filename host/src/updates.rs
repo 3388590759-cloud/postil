@@ -5,6 +5,8 @@ use reqwest::{Client, Url};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::Mutex;
@@ -192,10 +194,14 @@ impl Candidate {
 }
 
 #[derive(Default)]
-pub struct Updates(Mutex<Option<Candidate>>);
+pub struct Updates {
+    pending: Mutex<Option<Candidate>>,
+    attempt: AtomicU64,
+}
 
 struct Channels {
     github_login: bool,
+    github_cli: Option<PathBuf>,
     mirror: String,
 }
 
@@ -206,12 +212,25 @@ impl Channels {
         let general = &settings["general"];
         Self {
             github_login: general["updateGitHubLogin"].as_bool().unwrap_or(false),
+            github_cli: general["updateGitHubCliPath"]
+                .as_str()
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from),
             mirror: general["updateGiteeMirror"]
                 .as_str()
                 .unwrap_or_default()
                 .into(),
         }
     }
+}
+
+pub fn valid_github_cli(value: &str) -> bool {
+    let path = Path::new(value);
+    path.is_absolute()
+        && !value.contains('\0')
+        && path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("gh.exe"))
 }
 
 pub fn valid_mirror(value: &str) -> bool {
@@ -274,7 +293,7 @@ pub async fn check_update<R: Runtime>(app: AppHandle<R>) -> Result<Option<Offer>
 
 async fn refresh<R: Runtime>(app: &AppHandle<R>) -> Result<Option<Offer>, UpdateError> {
     let state = app.state::<Updates>();
-    let mut pending = state.0.try_lock().map_err(|_| UpdateError::Busy)?;
+    let mut pending = state.pending.try_lock().map_err(|_| UpdateError::Busy)?;
     *pending = None;
     let current = Version::parse(crate::commands::VERSION).map_err(|_| UpdateError::Unsupported)?;
     let key = decode_hex::<32>(include_str!("../assets/update-key.hex").trim())
@@ -299,7 +318,14 @@ async fn with_fallback<T>(
         Ok(result) => Ok(result),
         Err(primary_error) => match mirror.await {
             Ok(Some(result)) => Ok(Some(result)),
-            Ok(None) if primary_error == UpdateError::Network => Ok(None),
+            Ok(None)
+                if matches!(
+                    primary_error,
+                    UpdateError::Network | UpdateError::GitHubLogin
+                ) =>
+            {
+                Ok(None)
+            }
             _ => Err(primary_error),
         },
     }
@@ -311,6 +337,7 @@ async fn releases(source: Source, channels: &Channels) -> Result<Vec<Release>, U
     let bytes = match source {
         Source::GitHub if channels.github_login => {
             github_api(
+                channels.github_cli.as_deref(),
                 &format!("repos/{GITHUB}/releases?per_page=15"),
                 false,
                 limit,
@@ -351,33 +378,17 @@ async fn find_update(
     channels: &Channels,
 ) -> Result<Option<Candidate>, UpdateError> {
     let listing = releases(source, channels).await?;
-    let Some((version, mut release)) = listing
-        .into_iter()
-        .filter_map(|release| {
-            if release.draft {
-                return None;
-            }
-            let version = Version::parse(release.tag_name.strip_prefix('v')?).ok()?;
-            if !version.cmp_precedence(current).is_gt() {
-                return None;
-            }
-            if source == Source::GitHub {
-                release.asset(&format!("Postil-Update_V{version}.json"))?;
-            }
-            Some((version, release))
-        })
-        .max_by(|a, b| a.0.cmp_precedence(&b.0))
-    else {
-        return Ok(None);
+    let Some((version, mut release)) = select_release(listing, source, current) else {
+        return match source {
+            Source::GitHub => Ok(None),
+            Source::Gitee => Err(UpdateError::Network),
+        };
     };
-    let version = version.to_string();
     let manifest_name = format!("Postil-Update_V{version}.json");
     if source == Source::Gitee && release.asset(&manifest_name).is_none() {
         release.gitee_attachments(channels).await?;
     }
-    let Some(asset) = release.asset(&manifest_name) else {
-        return Ok(None);
-    };
+    let asset = release.asset(&manifest_name).ok_or(UpdateError::Network)?;
     let bytes = download_asset(
         source,
         asset,
@@ -386,13 +397,54 @@ async fn find_update(
         Duration::from_secs(15),
     )
     .await?;
-    let manifest = verify_manifest(&bytes, &version, key)?;
+    verified_candidate(&release, source, &version, current, &bytes, key)
+}
+
+fn select_release(
+    listing: Vec<Release>,
+    source: Source,
+    current: &Version,
+) -> Option<(Version, Release)> {
+    listing
+        .into_iter()
+        .filter_map(|release| {
+            if release.draft {
+                return None;
+            }
+            let version = Version::parse(release.tag_name.strip_prefix('v')?).ok()?;
+            let age = version.cmp_precedence(current);
+            if age.is_lt() || (age.is_eq() && source == Source::GitHub) {
+                return None;
+            }
+            if source == Source::GitHub {
+                release.asset(&format!("Postil-Update_V{version}.json"))?;
+            }
+            Some((version, release))
+        })
+        .max_by(|a, b| a.0.cmp_precedence(&b.0))
+}
+
+fn verified_candidate(
+    release: &Release,
+    source: Source,
+    version: &Version,
+    current: &Version,
+    bytes: &[u8],
+    key: &VerifyingKey,
+) -> Result<Option<Candidate>, UpdateError> {
+    let manifest = verify_manifest(bytes, &version.to_string(), key)?;
+    if version.cmp_precedence(current).is_eq() {
+        return Ok(None);
+    }
     let asset = release
         .asset(&manifest.setup.name)
         .ok_or(UpdateError::InvalidPackage)?
         .clone();
     Ok(Some(Candidate {
-        offer: Offer { version, source },
+        offer: Offer {
+            version: manifest.version,
+            source,
+        },
         setup: manifest.setup,
         asset,
     }))
@@ -408,6 +460,7 @@ async fn download_asset(
     if source == Source::GitHub && channels.github_login {
         let id = asset.id.ok_or(UpdateError::InvalidPackage)?;
         return github_api(
+            channels.github_cli.as_deref(),
             &format!("repos/{GITHUB}/releases/assets/{id}"),
             true,
             limit,
@@ -420,18 +473,22 @@ async fn download_asset(
 
 #[cfg(windows)]
 async fn github_api(
+    cli: Option<&Path>,
     endpoint: &str,
     binary: bool,
     limit: usize,
     timeout: Duration,
 ) -> Result<Vec<u8>, UpdateError> {
     use std::os::windows::process::CommandExt;
-    use std::path::PathBuf;
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
-    let cli = std::env::var_os("ProgramFiles")
-        .map(PathBuf::from)
-        .map(|programs| programs.join(r"GitHub CLI\gh.exe"))
+    let cli = cli
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            std::env::var_os("ProgramFiles")
+                .map(PathBuf::from)
+                .map(|programs| programs.join(r"GitHub CLI\gh.exe"))
+        })
         .ok_or(UpdateError::GitHubLogin)?;
     let format = if binary {
         "application/octet-stream"
@@ -484,7 +541,13 @@ async fn github_api(
 }
 
 #[cfg(not(windows))]
-async fn github_api(_: &str, _: bool, _: usize, _: Duration) -> Result<Vec<u8>, UpdateError> {
+async fn github_api(
+    _: Option<&Path>,
+    _: &str,
+    _: bool,
+    _: usize,
+    _: Duration,
+) -> Result<Vec<u8>, UpdateError> {
     Err(UpdateError::Unsupported)
 }
 
@@ -582,7 +645,7 @@ pub async fn install_update<R: Runtime>(
         return Err(UpdateError::Disabled);
     }
     let state = app.state::<Updates>();
-    let pending = state.0.try_lock().map_err(|_| UpdateError::Busy)?;
+    let pending = state.pending.try_lock().map_err(|_| UpdateError::Busy)?;
     let candidate = pending
         .as_ref()
         .filter(|c| c.offer.version == version)
@@ -591,8 +654,9 @@ pub async fn install_update<R: Runtime>(
     if mode(&app) == "off" {
         return Err(UpdateError::Disabled);
     }
-    if crate::wm::prepare_update(&app).await.is_err() {
-        thaw(&app);
+    let attempt = state.attempt.fetch_add(1, Ordering::Relaxed) + 1;
+    if crate::wm::prepare_update(&app, attempt).await.is_err() {
+        thaw(&app, attempt);
         return Err(UpdateError::SaveFirst);
     }
     let core = crate::wm::core(&app);
@@ -601,7 +665,7 @@ pub async fn install_update<R: Runtime>(
         .and_then(|_| launch(&core.paths.data_dir, &bytes))
         .is_err()
     {
-        thaw(&app);
+        thaw(&app, attempt);
         return Err(UpdateError::InstallFailed);
     }
     core.lock().quitting = true;
@@ -609,8 +673,8 @@ pub async fn install_update<R: Runtime>(
     Ok(())
 }
 
-fn thaw<R: Runtime>(app: &AppHandle<R>) {
-    crate::wm::broadcast(app, "postil://update-aborted", (), None);
+fn thaw<R: Runtime>(app: &AppHandle<R>, attempt: u64) {
+    crate::wm::broadcast(app, "postil://update-aborted", attempt, None);
 }
 
 fn clean_cache(path: &std::path::Path) {
@@ -697,29 +761,80 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
+    fn payload_for(version: &str) -> Vec<u8> {
+        let digest = format!("{:x}", Sha256::digest(b"setup"));
+        serde_json::to_vec(&serde_json::json!({
+            "schema": 1, "version": version,
+            "setup": {"name":format!("Postil-Setup_V{version}.exe"),"size":5,"sha256":digest},
+            "portable": {"name":format!("Postil-Portable_V{version}.zip"),"size":5,"sha256":digest}
+        }))
+        .unwrap()
+    }
+
+    fn envelope(payload: &[u8], signature: &Signature) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "payload": STANDARD.encode(payload), "signature": STANDARD.encode(signature.to_bytes()),
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn manifest_binds_version_asset_names_sizes_and_bytes() {
         let key = SigningKey::from_bytes(&[5; 32]);
-        let digest = format!("{:x}", Sha256::digest(b"setup"));
-        let payload = serde_json::to_vec(&serde_json::json!({
-            "schema": 1, "version": "0.8.1",
-            "setup": {"name":"Postil-Setup_V0.8.1.exe","size":5,"sha256":digest},
-            "portable": {"name":"Postil-Portable_V0.8.1.zip","size":5,"sha256":digest}
-        }))
-        .unwrap();
-        let signature = STANDARD.encode(key.sign(&payload).to_bytes());
-        let envelope = |payload: &[u8]| {
-            serde_json::to_vec(&serde_json::json!({
-                "payload": STANDARD.encode(payload), "signature": signature,
-            }))
-            .unwrap()
-        };
-        let manifest = verify_manifest(&envelope(&payload), "0.8.1", &key.verifying_key()).unwrap();
+        let payload = payload_for("0.8.1");
+        let signature = key.sign(&payload);
+        let bytes = envelope(&payload, &signature);
+        let manifest = verify_manifest(&bytes, "0.8.1", &key.verifying_key()).unwrap();
         assert!(manifest.setup.matches(b"setup"));
         assert!(!manifest.setup.matches(b"other"));
         assert!(!manifest.setup.matches(b"setup!"));
-        assert!(verify_manifest(&envelope(&payload), "0.8.2", &key.verifying_key()).is_err());
-        assert!(verify_manifest(&envelope(b"tampered"), "0.8.1", &key.verifying_key()).is_err());
+        assert!(verify_manifest(&bytes, "0.8.2", &key.verifying_key()).is_err());
+        let tampered = envelope(b"tampered", &signature);
+        assert!(verify_manifest(&tampered, "0.8.1", &key.verifying_key()).is_err());
+    }
+
+    #[test]
+    fn mirror_must_verify_a_current_or_newer_release() {
+        let release = |version| Release {
+            id: Some(1),
+            tag_name: format!("v{version}"),
+            draft: false,
+            assets: vec![Asset {
+                name: format!("Postil-Setup_V{version}.exe"),
+                browser_download_url: "https://gitee.com/test/setup".into(),
+                id: None,
+            }],
+        };
+        let source = Source::Gitee;
+        let current = Version::parse("0.8.1").unwrap();
+        assert!(select_release(vec![release("0.8.0")], source, &current).is_none());
+        let (same, same_release) =
+            select_release(vec![release("0.8.1")], source, &current).unwrap();
+
+        let key = SigningKey::from_bytes(&[5; 32]);
+        let verify = key.verifying_key();
+        let payload = payload_for("0.8.1");
+        let signature = key.sign(&payload);
+        assert!(matches!(
+            verified_candidate(&same_release, source, &same, &current, b"", &verify),
+            Err(UpdateError::InvalidSignature)
+        ));
+        let bytes = envelope(&payload, &signature);
+        assert!(
+            verified_candidate(&same_release, source, &same, &current, &bytes, &verify)
+                .unwrap()
+                .is_none()
+        );
+
+        let (next, next_release) =
+            select_release(vec![release("0.8.1"), release("0.8.2")], source, &current).unwrap();
+        let payload = payload_for("0.8.2");
+        let bytes = envelope(&payload, &key.sign(&payload));
+        let candidate = verified_candidate(&next_release, source, &next, &current, &bytes, &verify)
+            .unwrap()
+            .unwrap();
+        assert_eq!(candidate.offer.version, "0.8.2");
+        assert!(candidate.setup.matches(b"setup"));
     }
 
     #[tokio::test]
@@ -730,6 +845,17 @@ mod tests {
         );
         assert_eq!(
             with_fallback(async { Ok(None) }, async { Ok(Some(42)) }).await,
+            Ok(None)
+        );
+        assert_eq!(
+            with_fallback::<i32>(async { Err(UpdateError::Network) }, async {
+                Err(UpdateError::Network)
+            })
+            .await,
+            Err(UpdateError::Network)
+        );
+        assert_eq!(
+            with_fallback::<i32>(async { Err(UpdateError::GitHubLogin) }, async { Ok(None) }).await,
             Ok(None)
         );
         assert_eq!(

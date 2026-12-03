@@ -1553,6 +1553,12 @@ function docSaved({ path }) {
 
 async function boot() {
   const t0 = performance.now();
+  let cancelledUpdate = 0;
+  let frozenUpdate = 0;
+  function unfreezeUpdate() {
+    frozenUpdate = 0;
+    document.body.inert = false;
+  }
   // 先注册监听再领取初始状态，避免漏掉就绪前后的打开请求
   await Promise.all([
     on('postil://open', async (p) => { await ready; mgr.handleOpen(p); }),
@@ -1587,20 +1593,25 @@ async function boot() {
         return;
       }
       let accepted = false;
-      if (!mergeOpen() && !dialogOpen() && !composer.isOpen() && !document.querySelector('.cmt-editor') &&
+      if (p.attempt > cancelledUpdate && p.attempt > frozenUpdate &&
+          !mergeOpen() && !dialogOpen() && !composer.isOpen() && !document.querySelector('.cmt-editor') &&
           !mgr.tabs.some(t => t.view?.dirty || t.view?.saving || t.view?.pendingBackup)) {
+        frozenUpdate = p.attempt;
         document.body.inert = true;
         try {
           await mgr.reportNow(true);
-          accepted = true;
+          accepted = frozenUpdate === p.attempt;
         } catch {
-          document.body.inert = false;
+          if (frozenUpdate === p.attempt) unfreezeUpdate();
         }
       }
       await invoke('mcp_reply', { id: p.id, result: accepted });
     }),
     on('postil://update-available', async (offer) => { await ready; await offerUpdate(offer, true); }),
-    on('postil://update-aborted', () => { document.body.inert = false; }),
+    on('postil://update-aborted', (attempt) => {
+      cancelledUpdate = Math.max(cancelledUpdate, attempt);
+      if (frozenUpdate && frozenUpdate <= cancelledUpdate) unfreezeUpdate();
+    }),
   ]);
   init = await invoke('init_window');
   speech.platform = init.platform;

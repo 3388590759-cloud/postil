@@ -4,7 +4,7 @@ import { invoke } from './ipc.js';
 import { setLanguage } from './i18n.js';
 
 export const settings = {
-  general: { language: 'system', startup: 'restore', updateCheck: 'automatic', updateGitHubLogin: false, updateGiteeMirror: '' },
+  general: { language: 'system', startup: 'restore', updateCheck: 'automatic', updateGitHubLogin: false, updateGitHubCliPath: '', updateGiteeMirror: '' },
   plantuml: { mode: 'off', jar: '', server: '', approvedServer: '' },
   editor: { wordWrap: true, autoSave: 'off', autoSaveDelay: 1000, formatToolbar: false, vim: false, imageDirectory: './assets', indentSize: 2, indentStyle: 'spaces' },
   comments: { storage: 'sidecar', author: '', promptTemplate: '', defaultPriority: '' },

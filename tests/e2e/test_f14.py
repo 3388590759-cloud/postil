@@ -15,11 +15,59 @@ def invoke(page, name: str, args=None):
     return page.evaluate("([name, args]) => window.__TAURI__.core.invoke(name, args)", [name, args])
 
 
+def check_update_prepare_timeout(page, filename):
+    page.add_init_script("""
+        (() => {
+            const fetch = window.fetch.bind(window);
+            const gate = new Promise(resolve => { window.finishSettingsRead = resolve; });
+            window.updateTestReplies = 0;
+            window.fetch = async (url, options) => {
+                if (String(url).endsWith('/get_settings')) {
+                    window.settingsReadPaused = true;
+                    await gate;
+                }
+                if (String(url).endsWith('/mcp_reply')) window.updateTestReplies++;
+                return fetch(url, options);
+            };
+        })();
+    """)
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_function("() => window.settingsReadPaused")
+    page.evaluate("""async () => {
+        const win = window.__TAURI__.webviewWindow.getCurrentWebviewWindow();
+        const target = {kind: 'WebviewWindow', label: win.label};
+        window.updateTestEvents = 0;
+        for (const event of ['postil://mcp-request', 'postil://update-aborted']) {
+            await win.listen(event, () => { window.updateTestEvents++; });
+        }
+        window.testPrepare = (attempt) => win.emitTo(target, 'postil://mcp-request',
+            {kind: 'prepareUpdate', attempt, id: 'update-test-' + attempt});
+        window.testAbort = (attempt) => win.emitTo(target, 'postil://update-aborted', attempt);
+    }""")
+    page.evaluate("() => window.testPrepare(1)")
+    page.wait_for_function("() => window.updateTestEvents === 1")
+    page.evaluate("() => window.testAbort(1)")
+    page.wait_for_function("() => window.updateTestEvents === 2")
+    page.evaluate("() => window.finishSettingsRead()")
+    page.wait_for_function("() => window.updateTestReplies === 1")
+    assert page.evaluate("() => document.body.inert") is False
+    Postil.wait_loaded(page, filename)
+
+    page.evaluate("() => window.testPrepare(2)")
+    page.wait_for_function("() => window.updateTestReplies === 2 && document.body.inert")
+    page.evaluate("() => window.testAbort(1)")
+    page.wait_for_function("() => window.updateTestEvents === 4")
+    assert page.evaluate("() => document.body.inert")
+    page.evaluate("() => window.testAbort(2)")
+    page.wait_for_function("() => !document.body.inert")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, default=ROOT / "host/target/release/postil.exe")
     parser.add_argument("--work", type=Path)
     parser.add_argument("--github", action="store_true", help="Also check the real private feed using an existing gh login.")
+    parser.add_argument("--github-cli", type=Path, help="Also check the real feed with an explicit gh.exe path.")
     args = parser.parse_args()
     if args.work:
         args.work.mkdir(parents=True, exist_ok=True)
@@ -44,6 +92,11 @@ def main():
         assert preference.locator("option").evaluate_all("(nodes) => nodes.map(n => n.value)") == ["automatic", "manual", "off"]
         preference.select_option("off")
         wait_for(lambda: invoke(page, "get_settings")["general"]["updateCheck"] == "off", what="停用更新保存")
+        if args.github_cli:
+            field = page.locator("#setting-general-updateGitHubCliPath")
+            field.fill(str(args.github_cli.resolve()))
+            field.press("Tab")
+            wait_for(lambda: invoke(page, "get_settings")["general"]["updateGitHubCliPath"] == str(args.github_cli.resolve()), what="自定义 CLI 路径保存")
         page.locator('.dlg-settings [data-id="close"]').click()
         open_help_menu(page)
         open_menu_item(page, "检查更新")
@@ -51,10 +104,26 @@ def main():
         print("通过：更新设置、帮助入口和关闭开关")
 
         if args.github:
-            invoke(page, "set_settings", {"patch": {"general": {"updateCheck": "manual", "updateGitHubLogin": True}}})
+            invoke(page, "set_settings", {"patch": {"general": {
+                "updateCheck": "manual", "updateGitHubLogin": True, "updateGitHubCliPath": "",
+            }}})
             result = invoke(page, "check_update")
             assert result is None or result["source"] == "github", result
             print("通过：GitHub CLI 登录检查真实私有发布")
+        if args.github_cli:
+            invoke(page, "set_settings", {"patch": {"general": {
+                "updateCheck": "manual", "updateGitHubLogin": True,
+                "updateGitHubCliPath": str(work / "missing" / "gh.exe"),
+            }}})
+            error = page.evaluate("() => window.__TAURI__.core.invoke('check_update').catch(error => ({error}))")
+            assert error == {"error": "gitHubLogin"}, error
+            invoke(page, "set_settings", {"patch": {"general": {"updateGitHubCliPath": str(args.github_cli.resolve())}}})
+            result = invoke(page, "check_update")
+            assert result is None or result["source"] == "github", result
+            print("通过：显式 GitHub CLI 路径、缺失文件及非默认位置查询")
+
+        check_update_prepare_timeout(page, private_title)
+        print("通过：慢启动时忽略过期准备，旧取消不会解冻新请求")
 
         assert invoke(page, "crash_report") is None
         invoke(page, "log_js", {"level": "error", "msg": f"{private_log} {doc} {private_text}"})

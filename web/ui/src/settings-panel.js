@@ -17,6 +17,7 @@ function settingGroups(portable) {
       field('general.updateCheck', uiText('update.preference'), 'select',
         choices(['automatic', uiText('update.automatic')], ['manual', uiText('update.manual')], ['off', uiText('update.off')])),
       field('general.updateGitHubLogin', uiText('update.github-login-setting'), 'check', null, uiText('update.github-login-detail')),
+      field('general.updateGitHubCliPath', uiText('update.github-cli-path'), 'text', null, uiText('update.github-cli-path-detail')),
       field('general.updateGiteeMirror', uiText('update.gitee-mirror'), 'text', null, uiText('update.gitee-mirror-detail')),
       action('checkUpdate', uiText('update.check')),
       action('fileTypes', uiText("help.set-as-default-app")), action('releases', uiText("settings-panel.view-releases")),

@@ -10,6 +10,7 @@ pub fn defaults() -> Value {
             "startup": "restore",
             "updateCheck": "automatic",
             "updateGitHubLogin": false,
+            "updateGitHubCliPath": "",
             "updateGiteeMirror": ""
         },
         "editor": {
@@ -104,8 +105,13 @@ pub fn scheme(v: &Value) -> String {
 /// 提示词模板最多这么多字
 pub const TEMPLATE_MAX: usize = 20_000;
 
-/// 修改设置前检查：超长的提示词模板直接拒绝（不写盘），不能像读文件时那样静默改回默认值
+/// 修改设置前拒绝无效的输入，读文件时则回退到默认值。
 pub fn check_patch(patch: &Value) -> Result<(), String> {
+    if let Some(cli) = patch.pointer("/general/updateGitHubCliPath") {
+        if !cli.as_str().is_some_and(|s| s.trim().is_empty() || crate::updates::valid_github_cli(s.trim())) {
+            return Err("请填写 gh.exe 的绝对路径或留空".into());
+        }
+    }
     if let Some(mirror) = patch.pointer("/general/updateGiteeMirror") {
         if !mirror.as_str().is_some_and(|s| s.trim().is_empty() || crate::updates::valid_mirror(s.trim())) {
             return Err("Gitee 镜像请填写 owner/repo 或留空".into());
@@ -216,6 +222,9 @@ pub fn sanitize(v: &mut Value) {
     if !gen.get("updateGitHubLogin").is_some_and(Value::is_boolean) {
         gen.insert("updateGitHubLogin".into(), Value::Bool(false));
     }
+    let cli = gen.get("updateGitHubCliPath").and_then(Value::as_str).unwrap_or_default().trim();
+    let cli = if crate::updates::valid_github_cli(cli) { cli.to_owned() } else { String::new() };
+    gen.insert("updateGitHubCliPath".into(), cli.into());
     let mirror = gen.get("updateGiteeMirror").and_then(Value::as_str).unwrap_or_default().trim();
     let mirror = if crate::updates::valid_mirror(mirror) { mirror.to_owned() } else { String::new() };
     gen.insert("updateGiteeMirror".into(), mirror.into());
@@ -632,6 +641,7 @@ mod tests {
         let mut v = json!({ "general": { "language": "en" } });
         sanitize(&mut v);
         assert_eq!(v["general"]["language"], json!("en"));
+        assert_eq!(v["general"]["updateGitHubCliPath"], json!(""));
         let mut bad = json!({ "general": { "language": "fr-FR" } });
         sanitize(&mut bad);
         assert_eq!(bad["general"]["language"], json!("system"));
@@ -669,6 +679,24 @@ mod tests {
         assert!(load_strict(&f).unwrap_err().contains("JSON 对象"));
 
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn update_github_cli_path_requires_an_absolute_gh_executable() {
+        let patch = |cli| json!({ "general": { "updateGitHubCliPath": cli } });
+        let path = r"C:\工具 程序\GH.EXE";
+        let mut value = patch(path);
+        assert!(check_patch(&value).is_ok());
+        sanitize(&mut value);
+        assert_eq!(value["general"]["updateGitHubCliPath"], path);
+
+        for invalid in ["gh.exe", r"C:gh.exe", r"C:\工具\git.exe"] {
+            let mut value = patch(invalid);
+            assert!(check_patch(&value).is_err());
+            sanitize(&mut value);
+            assert_eq!(value["general"]["updateGitHubCliPath"], "");
+        }
     }
 
     #[test]

@@ -794,7 +794,7 @@ async fn mcp_rpc<R: Runtime>(
 }
 
 /// Freeze editor input and flush the latest tab and scroll states before an installer can close Postil.
-pub async fn prepare_update<R: Runtime>(app: &AppHandle<R>) -> Result<(), ()> {
+pub async fn prepare_update<R: Runtime>(app: &AppHandle<R>, attempt: u64) -> Result<(), ()> {
     let core = core(app);
     let labels = {
         let state = core.lock();
@@ -802,7 +802,9 @@ pub async fn prepare_update<R: Runtime>(app: &AppHandle<R>) -> Result<(), ()> {
         state.windows.iter().map(|w| w.label.clone()).collect::<Vec<_>>()
     };
     for label in &labels {
-        let result = mcp_rpc(app, label, json!({ "kind": "prepareUpdate" }), std::time::Duration::from_secs(3)).await;
+        let result = mcp_rpc(
+            app, label, json!({ "kind": "prepareUpdate", "attempt": attempt }), std::time::Duration::from_secs(3),
+        ).await;
         if !result.is_ok_and(|v| v == true) { return Err(()); }
     }
     let state = core.lock();
