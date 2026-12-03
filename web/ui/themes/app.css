@@ -2,6 +2,7 @@
    Postil 应用外壳：标签栏、文档视图（阅读 / 源码 / 分屏）、状态栏、起始页、拖放提示
    ========================================================================== */
 :root { --chrome-bg: var(--toc-bg); --tabbar-h: 38px; --status-h: 26px; --on-accent: #fff; }
+html { --ui-scale: 1; }
 /* 暗色下强调色较浅，上面的文字用深色才看得清 */
 html[data-scheme="dark"] { --on-accent: #0d1117; }
 
@@ -40,6 +41,7 @@ body.tab-detaching .tab.dragging { opacity: .35; }
   color: var(--muted); display: inline-flex; align-items: center; justify-content: center; opacity: 0;
 }
 .tab:hover .tab-close, .tab.active .tab-close { opacity: 1; }
+.tab:focus-within .tab-close { opacity: 1; }
 .tab-close:hover { background: var(--hover); color: var(--fg); }
 .tab-close svg { width: 13px; height: 13px; stroke: currentColor; stroke-width: 2; fill: none; stroke-linecap: round; }
 #tab-new { flex: none; align-self: center; margin-left: 2px; }
@@ -70,6 +72,7 @@ body.tab-detaching, body.tab-detaching * { cursor: grabbing !important; }
 .doc[data-mode="read"] .pane-source, .doc[data-mode="source"] .pane-read { display: none; }
 .doc[data-mode="split"] .pane-source { border-right: 1px solid var(--border); }
 .pane-read > .content { zoom: var(--zoom, 1); }
+.pane-read:focus-visible { outline-offset: -2px; }
 
 /* 阅读辅助（F11） */
 .reading-progress {
@@ -870,7 +873,7 @@ body:has(> #ai-output) { grid-template-rows: var(--tabbar-h) minmax(0, 1fr) auto
 .cli-state { flex: 1; color: var(--muted); }
 .cli-scroll { height: clamp(85px, 22vh, 240px); padding: 6px 12px; overflow: auto; user-select: text; }
 .cli-log, .cli-result pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.45 Consolas, monospace; }
-.cli-log.trimmed::before { content: '[仅显示最近输出]\\a'; color: var(--muted); }
+.cli-log.trimmed::before { content: var(--copy-cli-recent, "") "\a"; color: var(--muted); }
 .cli-stderr, .cli-warning { color: var(--c-danger); }
 .cli-info, .cli-cwd { color: var(--muted); }
 .cli-result { color: var(--fg); }
@@ -1199,6 +1202,7 @@ html.export-prepare .cmt-ins,
 html.export-prepare #views > .doc.is-welcome .welcome-actions { display: none !important; }
 html.export-prepare .doc.export-target .pane-read { display: block !important; }
 html.export-prepare .doc.export-target .pane-read > .content { zoom: 1 !important; margin-right: 0 !important; }
+html.export-prepare .doc.export-target :focus-visible { outline: none !important; }
 html.export-prepare .content ::selection { background: transparent !important; }
 html.export-prepare .content .cursor-block { background: none !important; outline: none !important; }
 html.export-prepare .content .postil-flash { animation: none !important; background: none !important; box-shadow: none !important; }

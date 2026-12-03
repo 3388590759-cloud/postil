@@ -10,6 +10,8 @@
 // - 侧栏开着、文件面板用过时，Rust 监视根和展开着的文件夹（tree_watch），有变化时（postil://tree-changed）
 //   重新列出；切到这个面板、窗口回到前台、展开文件夹时也重新列出
 // - 右键：打开、在新窗口中打开、设为工作区、在资源管理器中显示、复制路径、复制相对路径；根还有关闭工作区、全部折叠等
+import { t as uiText } from './i18n.js';
+import { shortcutHint } from './shortcuts.js';
 import { invoke } from './ipc.js';
 import { el, basename, dirname, pathKey, isUnder, relPath, toast } from './util.js';
 import { showMenu } from './menu.js';
@@ -22,11 +24,11 @@ const ICON = {
   more: '<svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="18" cy="12" r="1.2"/></svg>',
 };
 const MD = /\.(md|markdown|mdown|mkd|mkdn|mdx)$/i;
-const MARK_TEXT = { new: '新', mod: '改' };
+const MARK_TEXT = { get new() { return uiText("filetree.new"); }, get mod() { return uiText("filetree.change"); } };
 const MARK_TITLE = {
-  new: '新增：这个窗口打开之后出现的（打开后清除）',
-  mod: '已修改：上次看过之后被修改过（打开后清除）',
-  inner: '里面有新增或修改的文件',
+  get new() { return uiText("filetree.add-when-this-window-is-opened-cleaned"); },
+  get mod() { return uiText("filetree.modified-modified-since-last-read-cleaned-after"); },
+  get inner() { return uiText("filetree.there-are-new-or-modified-files"); },
 };
 
 /** 上一级文件夹；盘符根保留反斜杠（“D:” 是盘上的当前目录，不是根） */
@@ -91,7 +93,7 @@ export class FileTree {
     this.badge = -1;
 
     this.head = el('div', 'ft-head');
-    this.list = el('div', 'ft-list', { role: 'tree', 'aria-label': '文件夹树', tabindex: '0' });
+    this.list = el('div', 'ft-list', { role: 'tree', 'aria-label': uiText("filetree.folder-tree"), tabindex: '0' });
     box.append(this.head, this.list);
     this.list.addEventListener('click', (e) => this.onClick(e));
     this.list.addEventListener('auxclick', (e) => {
@@ -374,7 +376,7 @@ export class FileTree {
     };
     try {
       await Promise.all(Array.from({ length: Math.min(4, pending.length) }, worker));
-      if (failures) toast('部分目录读取失败，仍保留待确认标记', { error: true });
+      if (failures) toast(uiText("filetree.partial-directory-reading-failed-still-remaining-to"), { error: true });
     } finally {
       this.clearing = false;
       this.render();
@@ -407,7 +409,7 @@ export class FileTree {
       }
       if (c?.error) return c.error;
       if (!c?.entries?.some((e) => e.key === k)) {
-        return c?.more ? '此目录仅显示前 2000 项，当前文件未列出' : '当前文件未在目录列表中显示';
+        return c?.more ? uiText("filetree.this-directory-shows-only-the-previous-2000") : uiText("filetree.the-current-file-is-not-shown-in");
       }
       if (k === pathKey(ap)) break;
       opened.push(k);
@@ -453,7 +455,7 @@ export class FileTree {
   /** 定位当前文件：不在当前的根下面时先切到它所在的文件夹 */
   async locate() {
     const ap = this.o.getActive();
-    if (!ap) { toast('当前没有打开的文件'); return; }
+    if (!ap) { toast(uiText("filetree.no-file-currently-open")); return; }
     if (this.root && !isUnder(ap, this.root.path)) this.scope = 'file';
     const reason = await this.sync({ reveal: true });
     if (reason) toast(reason);
@@ -479,10 +481,10 @@ export class FileTree {
       this.list.removeAttribute('aria-activedescendant');
       const box = el('div', 'ft-empty');
       box.append(
-        el('p', '', { text: '还没有工作区，也没有打开文档。' }),
-        el('p', '', { text: '打开文件夹（Ctrl+Shift+O）或把文件夹拖进窗口，就把它设为工作区，这里显示其中的文件；打开文档时，这里显示它所在的文件夹。' }),
+        el('p', '', { text: uiText("filetree.no-workspace-no-document-opened") }),
+        el('p', '', { text: uiText("filetree.opens-the-folder-ctrl-shift-o-or") }),
       );
-      const b = el('button', 'cl-btn ft-open', { type: 'button', text: '打开文件夹…', 'data-act': 'open-folder' });
+      const b = el('button', 'cl-btn ft-open', { type: 'button', text: uiText("filetree.open-folder"), 'data-act': 'open-folder' });
       box.append(b);
       this.list.replaceChildren(box);
       this.updateBadge();
@@ -503,9 +505,9 @@ export class FileTree {
     let touched = 0;
     const walk = (k, depth) => {
       const c = this.cache.get(k);
-      if (!c) { frag.append(this.note('正在读取…', depth)); return; }
-      if (c.error) { frag.append(this.note(`无法读取：${c.error}`, depth, 'err')); return; }
-      if (!c.entries.length) frag.append(this.note('没有受支持的文件', depth));
+      if (!c) { frag.append(this.note(uiText("filetree.reading"), depth)); return; }
+      if (c.error) { frag.append(this.note(uiText("filetree.could-not-read-1", c.error), depth, 'err')); return; }
+      if (!c.entries.length) frag.append(this.note(uiText("filetree.no-supported-file"), depth));
       for (const e of c.entries) {
         const open = e.dir && this.expanded.has(e.key);
         // 折叠着的文件夹：里面有标记，或者上次列出（没列过就是起点）之后里面有增删改名
@@ -516,9 +518,9 @@ export class FileTree {
         flat.push({ e, depth, parent: k, mark });
         if (open) walk(e.key, depth + 1);
       }
-      if (c.more) frag.append(this.note(`还有 ${c.more} 项没有列出`, depth));
+      if (c.more) frag.append(this.note(uiText("filetree.and-1-items-are-not-listed", c.more), depth));
     };
-    if (this.limited) frag.append(this.note(`有 ${this.limited} 个目录需手动刷新`, 0));
+    if (this.limited) frag.append(this.note(uiText("filetree.there-are-1-directories-that-need-to", this.limited), 0));
     walk(r.key, 0);
     this.flat = flat;
     this.list.replaceChildren(frag);
@@ -546,12 +548,12 @@ export class FileTree {
     const row = el('div', 'ft-root', { title: r.path });
     const ico = el('span', 'ft-ico');
     ico.innerHTML = ICON.folder;
-    const more = el('button', 'icon-btn ft-more', { type: 'button', title: '更多', 'aria-label': '更多', 'data-act': 'root-menu' });
+    const more = el('button', 'icon-btn ft-more', { type: 'button', title: uiText("cards.more"), 'aria-label': uiText("cards.more"), 'data-act': 'root-menu' });
     more.innerHTML = ICON.more;
     row.append(
       ico,
       el('span', 'ft-root-name', { text: basename(r.path.replace(/[\\/]+$/, '')) || r.path }),
-      el('span', 'ft-chip', { text: r.kind === 'workspace' ? '工作区' : '所在文件夹' }),
+      el('span', 'ft-chip', { text: r.kind === 'workspace' ? uiText("filetree.workspace") : uiText("filetree.synchronising-folder") }),
       el('span', 'side-fill'),
       more,
     );
@@ -560,8 +562,8 @@ export class FileTree {
     const ws = this.o.getWorkspace();
     const ap = this.o.getActive();
     if (ws && ap && !isUnder(ap, ws)) {
-      const seg = el('div', 'seg ft-scope', { role: 'group', 'aria-label': '文件夹树显示' });
-      for (const [id, label, title] of [['workspace', '工作区', ws], ['file', '当前文件所在', parentDir(ap)]]) {
+      const seg = el('div', 'seg ft-scope', { role: 'group', 'aria-label': uiText("filetree.show-folder-tree") });
+      for (const [id, label, title] of [['workspace', uiText("filetree.workspace"), ws], ['file', uiText("filetree.current-file-location"), parentDir(ap)]]) {
         const b = el('button', r.kind === id ? 'on' : '', { type: 'button', 'data-scope': id, text: label, title });
         seg.append(b);
       }
@@ -688,22 +690,22 @@ export class FileTree {
     const items = [];
     if (e.dir) {
       items.push(
-        { label: this.expanded.has(e.key) ? '折叠' : '展开', action: () => this.toggle(e) },
-        { label: '设为工作区', disabled: wsKey === e.key, action: () => this.setWorkspace(e.path) },
+        { label: this.expanded.has(e.key) ? uiText("filetree.collapse") : uiText("filetree.expand"), action: () => this.toggle(e) },
+        { label: uiText("filetree.set-as-workspace"), disabled: wsKey === e.key, action: () => this.setWorkspace(e.path) },
       );
     } else {
       const dir = parentDir(e.path);
       items.push(
-        { label: '打开', action: () => this.open(e) },
-        { label: '在新窗口中打开', note: '鼠标中键', action: () => this.o.openWindow(e.path) },
-        { label: '把所在文件夹设为工作区', disabled: wsKey === pathKey(dir), action: () => this.setWorkspace(dir) },
+        { label: uiText("filetree.open"), action: () => this.open(e) },
+        { label: uiText("filetree.open-in-new-window"), note: uiText("filetree.middle-mouse"), action: () => this.o.openWindow(e.path) },
+        { label: uiText("filetree.set-the-folder-to-workspace"), disabled: wsKey === pathKey(dir), action: () => this.setWorkspace(dir) },
       );
     }
     items.push(
       { sep: true },
-      { label: '在资源管理器中显示', action: () => this.revealPath(e.path) },
-      { label: '复制路径', action: () => this.copy(e.path, '路径') },
-      { label: '复制相对路径', disabled: !rel, action: () => this.copy(rel, '相对路径') },
+      { label: uiText("filetree.show-in-resource-manager"), action: () => this.revealPath(e.path) },
+      { label: uiText("filetree.copy-path"), action: () => this.copy(e.path, uiText("filetree.path")) },
+      { label: uiText("filetree.copy-relative-path"), disabled: !rel, action: () => this.copy(rel, uiText("filetree.relative-path")) },
     );
     showMenu(items, at);
   }
@@ -714,19 +716,19 @@ export class FileTree {
     const n = this.badge > 0 ? this.badge : 0;
     const up = parentDir(r.path.replace(/[\\/]+$/, ''));
     const items = [];
-    if (r.kind === 'workspace') items.push({ label: '关闭工作区', action: () => this.setWorkspace(null) });
-    else items.push({ label: '设为工作区', action: () => this.setWorkspace(r.path) });
-    if (up && pathKey(up) !== r.key) items.push({ label: '把上一级文件夹设为工作区', note: basename(up.replace(/[\\/]+$/, '')) || up, action: () => this.setWorkspace(up) });
+    if (r.kind === 'workspace') items.push({ label: uiText("filetree.close-workspace"), action: () => this.setWorkspace(null) });
+    else items.push({ label: uiText("filetree.set-as-workspace"), action: () => this.setWorkspace(r.path) });
+    if (up && pathKey(up) !== r.key) items.push({ label: uiText("filetree.set-the-upper-level-folder-to-workspace"), note: basename(up.replace(/[\\/]+$/, '')) || up, action: () => this.setWorkspace(up) });
     items.push(
-      { label: '打开文件夹…', kbd: 'Ctrl+Shift+O', action: () => this.o.openFolder() },
+      { label: uiText("filetree.open-folder"), kbd: shortcutHint('openFolder'), action: () => this.o.openFolder() },
       { sep: true },
-      { label: '定位当前文件', disabled: !ap, action: () => this.locate() },
-      { label: '全部折叠', disabled: !this.expanded.size, action: () => this.collapseAll() },
-      { label: '刷新', action: () => this.refresh() },
-      { label: `全部标为已看${n ? `（${n}）` : ''}`, disabled: !n, action: () => this.clearMarks() },
+      { label: uiText("filetree.reveal-current-file"), disabled: !ap, action: () => this.locate() },
+      { label: uiText("filetree.collapse-all"), disabled: !this.expanded.size, action: () => this.collapseAll() },
+      { label: uiText("filetree.refresh"), action: () => this.refresh() },
+      { label: uiText("filetree.mark-all-as-read-1", n ? `（${n}）` : ''), disabled: !n, action: () => this.clearMarks() },
       { sep: true },
-      { label: '在资源管理器中显示', action: () => this.revealPath(r.path) },
-      { label: '复制路径', action: () => this.copy(r.path, '路径') },
+      { label: uiText("filetree.show-in-resource-manager"), action: () => this.revealPath(r.path) },
+      { label: uiText("filetree.copy-path"), action: () => this.copy(r.path, uiText("filetree.path")) },
     );
     showMenu(items, at);
   }
@@ -743,7 +745,7 @@ export class FileTree {
   }
 
   copy(text, what) {
-    Promise.resolve(writeClip(text)).then(() => toast(`已复制${what}：${text}`, { ms: 2200 }), (e) => toast(`复制失败：${e}`, { error: true }));
+    Promise.resolve(writeClip(text)).then(() => toast(uiText("filetree.copied-1-2", what, text), { ms: 2200 }), (e) => toast(uiText("filetree.copying-failed-1", e), { error: true }));
   }
 
   onKey(ev) {

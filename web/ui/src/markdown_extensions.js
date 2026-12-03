@@ -1,18 +1,20 @@
 // F2-08 / F2-09。在 markdown-it 的块和行内规则中识别标记，保留代码、公式和转义边界。
+import { t as uiText } from './i18n.js';
 import { esc } from './util.js';
 
-const callouts = {
-  note: ['note', '说明'], tip: ['tip', '提示'], important: ['important', '重要'],
-  warning: ['warn', '警告'], caution: ['danger', '注意'], danger: ['danger', '危险'],
-  info: ['note', '信息'], abstract: ['note', '摘要'], todo: ['note', '待办'],
-  success: ['success', '成功'], question: ['tip', '问题'], failure: ['danger', '失败'],
-  bug: ['danger', '缺陷'], example: ['important', '示例'], quote: ['note', '引用'],
-};
+const callouts = () => ({
+  note: ['note', uiText("markdown_extensions.note")], tip: ['tip', uiText("markdown_extensions.tip")], important: ['important', uiText("markdown_extensions.important")],
+  warning: ['warn', uiText("health.warning")], caution: ['danger', uiText("markdown_extensions.caution")], danger: ['danger', uiText("markdown_extensions.danger")],
+  info: ['note', uiText("markdown_extensions.information")], abstract: ['note', uiText("markdown_extensions.summary")], todo: ['note', uiText("markdown_extensions.to-do")],
+  success: ['success', uiText("markdown_extensions.success")], question: ['tip', uiText("markdown_extensions.question")], failure: ['danger', uiText("markdown_extensions.failed")],
+  bug: ['danger', uiText("markdown_extensions.bug")], example: ['important', uiText("markdown_extensions.example")], quote: ['note', uiText("anchor.references")],
+});
 const aliases = { summary: 'abstract', tldr: 'abstract', hint: 'tip', check: 'success', done: 'success',
   help: 'question', faq: 'question', attention: 'warning', fail: 'failure', missing: 'failure', error: 'danger', cite: 'quote' };
 function calloutStyle(type) {
   const key = Object.hasOwn(aliases, type) ? aliases[type] : type;
-  return Object.hasOwn(callouts, key) ? callouts[key] : ['note', type];
+  const styles = callouts();
+  return Object.hasOwn(styles, key) ? styles[key] : ['note', type];
 }
 
 function calloutBlocks(state) {
@@ -201,6 +203,6 @@ export function useExtensions(md) {
   md.core.ruler.after('inline', 'obsidian_block_ids', blockIds);
   md.renderer.rules.callout_type = (tokens, i) => '<span class="ct-en">' + esc(tokens[i].content) + '</span>';
   md.renderer.rules.postil_toc = (tokens, i, options, env) =>
-    '<nav class="md-toc" aria-label="文内目录" data-line="' + tokens[i].map[0] + '">' +
+    uiText("markdown_extensions.nav-class-md-toc-aria-label-table") + tokens[i].map[0] + '">' +
     (env.tocHtml ??= tocHtml(tokens)) + '</nav>\n';
 }

@@ -6,6 +6,7 @@
 // 5. 打印（Ctrl+P）：浅色准备 + 全篇图表渲染 + print.css 分页打印
 // 所有导出默认不包含批注标记、批注栏、查找高亮、光标块及界面元素（PRD F8-11）
 import { invoke, log } from './ipc.js';
+import { getLanguage, t as uiText } from './i18n.js';
 import { el, esc, basename, nextFrame, toast, textWalker } from './util.js';
 import { applyAppearance, enableCustomCss, fontOverridesCss } from './appearance.js';
 import { renderMermaidBlocks, mermaidIdle, renderMermaidVector } from './mermaid.js';
@@ -59,19 +60,19 @@ export function docTitle(v) {
 
 function checkExportable(v) {
   if (!v || !v.data) {
-    toast('没有可导出的文档');
+    toast(uiText("export.no-document-to-export"));
     return false;
   }
   if (v.data.paged) {
-    toast('分块日志仅供查看');
+    toast(uiText("export.segment-logs-for-viewing-only"));
     return false;
   }
   if (v.gated) {
-    toast('这份文档还没有渲染，请先点击“仍然渲染”后再导出', { ms: 3500 });
+    toast(uiText("export.this-document-has-not-yet-been-rendered"), { ms: 3500 });
     return false;
   }
   if (busy) {
-    toast('正在导出，请稍候…', { ms: 1600 });
+    toast(uiText("export.exporting-please-wait"), { ms: 1600 });
     return false;
   }
   return true;
@@ -80,7 +81,7 @@ function checkExportable(v) {
 function revealToast(msg, path) {
   toast(msg, {
     action: {
-      label: '打开所在文件夹',
+      label: uiText("export.synchronising-folder"),
       run: () => invoke('reveal_path', { path }).catch((e) => toast(String(e), { error: true })),
     },
   });
@@ -90,7 +91,7 @@ function blobToDataUrl(blob) {
   return new Promise((resolve, reject) => {
     const fr = new FileReader();
     fr.onload = () => resolve(fr.result);
-    fr.onerror = () => reject(fr.error || new Error('读取数据失败'));
+    fr.onerror = () => reject(fr.error || new Error(uiText("export.failed-to-read-data")));
     fr.readAsDataURL(blob);
   });
 }
@@ -121,7 +122,7 @@ async function urlToDataUrl(url, cache, forceMime = '') {
   const r = await fetch(url);
   if (!r.ok) throw new Error('HTTP ' + r.status);
   let blob = await r.blob();
-  if (!blob.size) throw new Error('资源内容为空');
+  if (!blob.size) throw new Error(uiText("export.resource-content-is-empty"));
   const want = forceMime || mimeFromUrl(url);
   if (want && (!blob.type || blob.type === 'application/octet-stream' || (want === 'font/woff2' && blob.type !== 'font/woff2'))) {
     blob = new Blob([await blob.arrayBuffer()], { type: want });
@@ -133,7 +134,7 @@ async function urlToDataUrl(url, cache, forceMime = '') {
 
 async function fetchText(url) {
   const r = await fetch(url);
-  if (!r.ok) throw new Error(`读取资源失败：${url}（HTTP ${r.status}）`);
+  if (!r.ok) throw new Error(uiText("export.reading-resource-failed-1-http-2", url, r.status));
   return r.text();
 }
 
@@ -189,7 +190,7 @@ function loadImage(url, cors = false) {
     const im = new Image();
     if (cors) im.crossOrigin = 'anonymous';
     im.onload = () => resolve(im);
-    im.onerror = () => reject(new Error('图片加载失败'));
+    im.onerror = () => reject(new Error(uiText("export.failed-to-load-the-picture")));
     im.src = url;
   });
 }
@@ -287,7 +288,7 @@ function katexFontFaceCss() {
 function missingImageEl(img, inline = false) {
   const alt = (img.getAttribute('alt') || '').trim();
   const span = document.createElement('span');
-  span.textContent = alt ? `[图片缺失：${alt}]` : '[图片缺失]';
+  span.textContent = alt ? uiText("export.page-missing-1", alt) : uiText("export.pictures-missing");
   if (inline) {
     span.setAttribute('style', 'display:inline-block;padding:2px 8px;border:1px dashed #c62828;border-radius:4px;color:#c62828;background:#fdeeee;font-size:13px');
   } else {
@@ -499,7 +500,7 @@ async function mathPng(k, fontCss) {
     width, height, pixelRatio:2, fontEmbedCSS:fontCss,
     style:{display:'inline-block',margin:'0'},
   });
-  if (!data?.startsWith('data:image/png;base64,') || data.length<64) throw new Error('公式图像为空');
+  if (!data?.startsWith('data:image/png;base64,') || data.length<64) throw new Error(uiText("export.formula-image-is-empty"));
   return {type:'image',data,width,height,alt:texOf(k)};
 }
 
@@ -517,7 +518,7 @@ export async function buildWordBlocks(content, mode, welcome=false) {
       math: async k => mathPng(k,await katexFontFaceCss()),
       chart: async svg => {
         const {dataUrl,w,h}=await svgToPngDataUrl(svg);
-        return {type:'image',data:dataUrl,width:w,height:h,alt:'图表'};
+        return {type:'image',data:dataUrl,width:w,height:h,alt:uiText("anchor.diagram")};
       },
       image: async img => {
         try {
@@ -561,10 +562,10 @@ export async function exportDocx(v, options=null, hooks={}) {
     if (v.disposed) return null;
     const bytes=await invoke('write_docx',{path,source:v.tab.path,formal:!!opts.formal,template:opts.template||null,blocks});
     lastExport={kind:'docx',path,bytes,at:Date.now()};
-    revealToast('已导出 Word 文档：'+basename(path),path);
+    revealToast(uiText("export.exported-word-document")+basename(path),path);
     return {path,bytes};
   } catch(e) {
-    toast('导出 Word 失败：'+(e.message||e),{error:true,ms:5000});
+    toast(uiText("export.export-word-failed")+(e.message||e),{error:true,ms:5000});
     return null;
   } finally {
     try { if (restore) await restore(); } finally { busy=false; }
@@ -574,7 +575,7 @@ export async function exportDocx(v, options=null, hooks={}) {
 async function richFragment(v, range, profile, { element = null, withFigureImages = false } = {}) {
   const content = v.content;
   if (range && (range.collapsed || !content.contains(range.commonAncestorContainer))) {
-    throw new Error('选区已变化，请重新选择后复制');
+    throw new Error(uiText("export.selection-changed-please-reselect-and-copy"));
   }
   const scope = element || (range ? range.commonAncestorContainer : content);
   const root = scope.nodeType === 1 ? scope : scope.parentElement;
@@ -643,7 +644,7 @@ async function richFragment(v, range, profile, { element = null, withFigureImage
       const h = Math.max(1, Math.round(rawH * (w / Math.max(1, rawW))));
       const p = document.createElement('p');
       p.setAttribute('style', 'text-align:center;margin:12px 0');
-      p.innerHTML = `<img src="${dataUrl}" width="${w}" height="${h}" alt="图表">`;
+      p.innerHTML = `<img src="${dataUrl}" width="${w}" height="${h}" alt="${esc(figureAlt())}">`;
       node.replaceWith(p);
     }
     if (profile) {
@@ -652,7 +653,7 @@ async function richFragment(v, range, profile, { element = null, withFigureImage
         const { dataUrl, w, h } = await svgToPngDataUrl(L(svg));
         const img = document.createElement('img');
         img.src = dataUrl; img.width = Math.round(w); img.height = Math.round(h);
-        img.alt = '图表';
+        img.alt = uiText("anchor.diagram");
         svg.replaceWith(img);
       }
     }
@@ -699,7 +700,7 @@ async function richFragment(v, range, profile, { element = null, withFigureImage
       try {
         let dataUrl = src;
         if (remote) {
-          if (!l?.complete || !l.naturalWidth) throw new Error('图片未加载');
+          if (!l?.complete || !l.naturalWidth) throw new Error(uiText("export.image-not-loaded"));
           if (!imgCache.has(src)) imgCache.set(src, await invoke('export_loaded_image', { url: src }));
           dataUrl = imgCache.get(src);
         } else if (local) {
@@ -778,7 +779,7 @@ async function richFragment(v, range, profile, { element = null, withFigureImage
     holder.querySelectorAll('img').forEach((img) => {
       const alt = img.getAttribute('alt') || '';
       const isMath = img.hasAttribute('data-postil-math');
-      const label = isMath && alt ? `$${alt}$` : alt && alt !== '图表' ? `[图片: ${alt}]` : '[图]';
+      const label = isMath && alt ? `$${alt}$` : alt && alt !== figureAlt() ? uiText("export.photo-1", alt) : uiText("export.chart");
       img.replaceWith(document.createTextNode(label));
     });
     document.body.appendChild(holder);
@@ -834,7 +835,7 @@ export function platformCopyScope(v) {
 
 function checkCopyScope(v, scope) {
   if (!scope) return;
-  const changed = () => new Error('选区或文档已变化，请重新选择后复制');
+  const changed = () => new Error(uiText("export.selection-or-document-has-changed-please-reselect"));
   if (v.disposed || scope.path !== v.tab.path || scope.mode !== v.tab.mode) throw changed();
   if (scope.source && (scope.editor !== v.editor || scope.version !== v.editor.version)) throw changed();
   const range = scope.range;
@@ -876,13 +877,13 @@ export async function copyRich(v, hooks = {}, profile = null, scope = null) {
     }
 
     lastExport = { kind: 'rich', selection, htmlLen: html.length, textLen: text.length, at: Date.now() };
-    toast(profile ? `已复制${selection ? '选中内容' : '全文'}，可粘贴到${platformNames[profile]}` :
-      selection ? '已复制选中内容为富文本' : '已复制全文为富文本，可直接粘贴到 Word / WPS');
+    toast(profile ? uiText("export.copied-1-to-paste-to-2", selection ? uiText("export.selection") : uiText("export.full-text"), platformNames[profile]) :
+      selection ? uiText("export.other-organiser") : uiText("export.copied-full-text-as-rich-text-to"));
     return { html, text, selection };
   } catch (e) {
     const msg = (e && e.message) || String(e);
-    log('error', `复制富文本失败：${msg}`);
-    toast(`复制为富文本失败：${msg}`, { error: true, ms: 4000 });
+    log('error', uiText("export.failed-to-copy-rich-text-1", msg));
+    toast(uiText("export.copying-to-rich-text-failed-1", msg), { error: true, ms: 4000 });
     return null;
   } finally {
     try { await restore?.(); } finally { busy = false; }
@@ -893,9 +894,9 @@ export async function copyRich(v, hooks = {}, profile = null, scope = null) {
 export async function exportFigure(v, node, format, save, revision, hooks = {}) {
   if (!checkExportable(v)) return;
   const table = node.matches('table');
-  const label = table ? '表格' : '图表';
+  const label = table ? uiText("anchor.table") : uiText("anchor.diagram");
   const current = () => {
-    if (v.disposed || revision !== v.renderSeq || !v.content.contains(node)) throw new Error(label + '已变化，请重新选择');
+    if (v.disposed || revision !== v.renderSeq || !v.content.contains(node)) throw new Error(label + uiText("export.changed-re-select"));
   };
   busy = true;
   let restore, stage;
@@ -914,9 +915,9 @@ export async function exportFigure(v, node, format, save, revision, hooks = {}) 
     if (table) {
       const { wrapper } = await richFragment(v, range, 'figure', { element: node, withFigureImages: format !== 'tsv' });
       const copy = wrapper.querySelector('table');
-      if (!copy) throw new Error('表格没有可导出的内容');
+      if (!copy) throw new Error(uiText("export-platform.table-has-no-exportable-contents"));
       for (const img of copy.querySelectorAll('img')) {
-        if (format === 'tsv') img.replaceWith(img.alt || '[图片]');
+        if (format === 'tsv') img.replaceWith(img.alt || uiText("export.pictures"));
         else if (!img.src.startsWith('data:image/')) img.replaceWith(missingImageEl(img, true));
       }
       const width = node.getBoundingClientRect().width;
@@ -932,7 +933,7 @@ export async function exportFigure(v, node, format, save, revision, hooks = {}) 
       }
     } else {
       const svg = node.matches('svg') ? node : node.querySelector(':scope > .mermaid-svg > svg');
-      if (!svg) throw new Error('图表尚未成功绘制，请先检查图表源码或渲染设置');
+      if (!svg) throw new Error(uiText("export.charts-have-not-been-drawn-successfully-check"));
       if (format === 'svg' && node.dataset.chart && node.matches('.mermaid-block')) {
         figure = standaloneChart(svg, node.dataset.chart);
       } else {
@@ -951,10 +952,10 @@ export async function exportFigure(v, node, format, save, revision, hooks = {}) 
     if (!path && clipHook) await clipHook({ kind: format, data });
     else await invoke('export_figure', { source: v.tab.path, path, format, data });
     lastExport = { kind: format, path, at: Date.now() };
-    if (path) revealToast(`已保存${label}：${basename(path)}`, path);
-    else toast(`已复制${label}为 ${format.toUpperCase()}`);
+    if (path) revealToast(uiText("export.saved-1-2", label, basename(path)), path);
+    else toast(uiText("export.copied-1-as-2", label, format.toUpperCase()));
   } catch (e) {
-    toast(`导出${label}失败：${e.message || e}`, { error: true, ms: 4500 });
+    toast(uiText("export.export-of-1-failed-2", label, e.message || e), { error: true, ms: 4500 });
   } finally {
     stage?.remove();
     try { await restore?.(); } finally { busy = false; }
@@ -964,8 +965,8 @@ export async function exportFigure(v, node, format, save, revision, hooks = {}) 
 // =========================================================================
 // 2. 导出单文件 HTML（自带样式、目录、图表与离线看大图）
 // =========================================================================
+// 单文件导出使用类名，避免与正文标题 ID 冲突。
 const EXPORT_HTML_EXTRA_CSS = `
-/* 单文件导出页面：左侧固定目录 + 正文居中 + 点击看大图（外壳全用类名、不设 id，避免与正文标题 ID 冲突） */
 body.exported { display: block; height: auto; overflow: auto; }
 body.exported > .postil-main { margin-left: 0; min-height: 100vh; }
 body.exported > .postil-toc {
@@ -991,7 +992,8 @@ body > .postil-lightbox .lb-content svg, body > .postil-lightbox .lb-content img
 body > .postil-lightbox .lb-hint { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); font-size: 12px; color: var(--muted); background: var(--ui-bg); padding: 4px 12px; border-radius: 20px; pointer-events: none; }
 `.trim();
 
-const EXPORT_SCRIPT = `(function(){
+const figureAlt = () => uiText("anchor.diagram");
+const exportScript = () => `(function(){
 var lb=null,s=1,x=0,y=0,d=null;
 function ap(c){c.style.transform='translate('+x+'px,'+y+'px) scale('+s+')';}
 function close(){if(lb){lb.remove();lb=null;}}
@@ -999,7 +1001,8 @@ document.addEventListener('click',function(e){
   var t=e.target.closest('.mermaid-block,.content img');if(!t||lb||e.target.closest('a'))return;
   var src=t.tagName==='IMG'?t:t.querySelector('svg');if(!src)return;
   var r=src.getBoundingClientRect(),w=r.width,h=r.height;if(!w||!h)return;
-  lb=document.createElement('div');lb.className='postil-lightbox';lb.innerHTML='<div class="lb-stage"><div class="lb-content"></div></div><div class="lb-hint">滚轮缩放 · 拖动平移 · 点击空白或 Esc 关闭</div>';
+  lb=document.createElement('div');lb.className='postil-lightbox';lb.innerHTML='<div class="lb-stage"><div class="lb-content"></div></div><div class="lb-hint"></div>';
+  lb.querySelector('.lb-hint').textContent=${JSON.stringify(uiText("export.roller-zoom-drag-horizontal-click-on-space")).replaceAll('<', '\\u003c')};
   var c=lb.querySelector('.lb-content'),k=src.cloneNode(true);k.removeAttribute('style');k.setAttribute('width',w);k.setAttribute('height',h);c.appendChild(k);
   document.body.appendChild(lb);s=Math.min((innerWidth-80)/w,(innerHeight-80)/h,4);x=(innerWidth-w*s)/2;y=(innerHeight-h*s)/2;ap(c);
   var st=lb.querySelector('.lb-stage');
@@ -1024,7 +1027,7 @@ function staticToc(content) {
   const min = Math.min(...hs.map((h) => Number(h.tagName[1])));
   return hs.map((h) => {
     const lvl = Number(h.tagName[1]);
-    return `<div class="toc-item lvl-${lvl}" style="padding-left:${(lvl - min) * 14 + 4}px"><a href="#${esc(h.id)}">${esc(headingText(h) || '（无标题文字）')}</a></div>`;
+    return `<div class="toc-item lvl-${lvl}" style="padding-left:${(lvl - min) * 14 + 4}px"><a href="#${esc(h.id)}">${esc(headingText(h) || uiText("export-layout.untitled-text"))}</a></div>`;
   }).join('\n');
 }
 
@@ -1050,7 +1053,7 @@ export async function buildExportHtml(v, hooks = {}, output = null) {
     for (const block of clone.querySelectorAll('.mermaid-block')) {
       const result = block.querySelector(':scope > .mermaid-svg');
       if (block.dataset.rendered !== theme + '|light' || !result?.querySelector(':scope > svg, :scope > .mermaid-syntax, :scope > .chart-fallback')) {
-        throw new Error('第 ' + (Number(block.dataset.line || 0) + 1) + ' 行图表尚未绘制完成');
+        throw new Error(uiText("export.i-don-t-think-so") + (Number(block.dataset.line || 0) + 1) + uiText("export.line-chart-not-yet-completed"));
       }
     }
     clone.querySelectorAll('.chart-hits, .code-copy, .mermaid-src, .mermaid-action, .cmt-ins, .doc-gate').forEach((n) => n.remove());
@@ -1073,14 +1076,14 @@ export async function buildExportHtml(v, hooks = {}, output = null) {
     const title = docTitle(v);
     const toc = staticToc(v.content);
     return '<!doctype html>\n' +
-      `<html lang="zh-CN" data-theme="${esc(theme)}" data-scheme="light">\n<head>\n<meta charset="utf-8">\n` +
+      `<html lang="${getLanguage()}" data-theme="${esc(theme)}" data-scheme="light">\n<head>\n<meta charset="utf-8">\n` +
       '<meta name="viewport" content="width=device-width, initial-scale=1">\n' +
       `<meta name="generator" content="Postil">\n<title>${esc(title)}</title>\n` +
       `<style>\n${[katexCss, readingFonts, base, themeCss, fontOverrides, EXPORT_HTML_EXTRA_CSS, printCss].map(safeStyleText).join('\n')}\n</style>\n</head>\n` +
       `<body class="exported${toc ? ' has-toc' : ''}">\n` +
-      (toc ? `<nav class="postil-toc" aria-label="目录"><div class="toc-head">目录</div><div class="toc-body">\n${toc}\n</div></nav>\n` : '') +
+      (toc ? `<nav class="postil-toc" aria-label="${esc(uiText("export-layout.outline"))}"><div class="toc-head">${esc(uiText("export-layout.outline"))}</div><div class="toc-body">\n${toc}\n</div></nav>\n` : '') +
       `<main class="postil-main"><article class="content">\n${clone.innerHTML}\n</article></main>\n` +
-      `<script>${EXPORT_SCRIPT}</script>\n</body>\n</html>\n`;
+      `<script>${exportScript()}</script>\n</body>\n</html>\n`;
   } finally {
     await restore();
   }
@@ -1095,20 +1098,20 @@ export async function exportHtml(v, { path = null } = {}, hooks = {}) {
       target = await invoke('export_save_dialog', { kind: 'html', path: v.tab.path, suffix: '' });
       if (!target || v.disposed) return null;
     }
-    toast('正在导出 HTML…', { ms: 6000 });
+    toast(uiText("export.exporting-html"), { ms: 6000 });
     const html = await buildExportHtml(v, hooks, target);
     if (!html || v.disposed) {
-      if (v.disposed) toast('原文档已关闭，已取消导出 HTML');
+      if (v.disposed) toast(uiText("export.original-document-closed-export-html-canceled"));
       return null;
     }
     const bytes = await invoke('export_write_html', { path: target, html });
     lastExport = { kind: 'html', path: target, bytes, at: Date.now() };
-    revealToast(`已导出 HTML：${basename(target)}`, target);
+    revealToast(uiText("export.exported-html-1", basename(target)), target);
     return { path: target, bytes };
   } catch (e) {
     const msg = (e && e.message) || String(e);
-    log('error', `导出 HTML 失败：${msg}`);
-    toast(`导出 HTML 失败：${msg}`, { error: true, ms: 4500 });
+    log('error', uiText("export.export-html-failed-1", msg));
+    toast(uiText("export.export-html-failed-1", msg), { error: true, ms: 4500 });
     return null;
   } finally {
     busy = false;
@@ -1133,7 +1136,7 @@ export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', pa
       target = await invoke('export_save_dialog', {
         kind: 'png',
         path: v.tab.path,
-        suffix: scope === 'section' ? '-章节' : '',
+        suffix: scope === 'section' ? uiText("export.the-chapter") : '',
       });
       if (!target || v.disposed) return null;
     }
@@ -1149,12 +1152,12 @@ export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', pa
       sectionRange.setStartBefore(sec.start);
       if (sec.end) sectionRange.setEndBefore(sec.end);
     }
-    toast('正在生成长图…', { ms: 10000 });
+    toast(uiText("export.making-a-growth-map"), { ms: 10000 });
     restore = await prepareForExport(v, hooks, sectionRange);
     if (sec && (!sec.start.isConnected || (sec.end && !sec.end.isConnected))) {
-      throw new Error('章节已变化，请重新导出');
+      throw new Error(uiText("export.chapter-changed-please-re-export"));
     }
-    if (v.disposed) { toast('原文档已关闭，已取消生成长图'); return null; }
+    if (v.disposed) { toast(uiText("export.original-document-closed-raw-growth-map-cancelled")); return null; }
     await invoke('export_capture_begin', { width: 960, height: 1000 });
     metricsSet = true;
     document.documentElement.classList.add('export-capture');
@@ -1163,7 +1166,7 @@ export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', pa
     await nextFrame();
     await document.fonts.ready;
     await nextFrame();
-    if (v.disposed) { toast('原文档已关闭，已取消生成长图'); return null; }
+    if (v.disposed) { toast(uiText("export.original-document-closed-raw-growth-map-cancelled")); return null; }
 
     const content = v.content;
     const cr = content.getBoundingClientRect();
@@ -1203,9 +1206,9 @@ export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', pa
       await restore();
       restore = null;
       const id = await choose({
-        title: '长图需要分段', kind: 'image-segments',
-        message: `这份内容将分成 ${rects.length} 张 PNG。保存后可逐张分享。`,
-        buttons: [{ id: 'cancel', label: '取消' }, { id: 'save', label: '保存分段…', primary: true }],
+        title: uiText("export.long-chart-needs-a-segment"), kind: 'image-segments',
+        message: uiText("export.this-content-will-be-divided-into-1", rects.length),
+        buttons: [{ id: 'cancel', label: uiText("ai_cli.cancel") }, { id: 'save', label: uiText("export.save-segments"), primary: true }],
       });
       if (id !== 'save' || v.disposed) return null;
       busy = false;
@@ -1235,7 +1238,7 @@ export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', pa
 
     if (res.parts) {
       lastExport = { kind: 'png', scope, section: sec?.title ?? null, path: res.folder, parts: res.parts, at: Date.now() };
-      revealToast(`已导出 ${res.parts.length} 张长图：${basename(res.folder)}`, res.files[0]);
+      revealToast(uiText("export.exported-1-long-image-2", res.parts.length, basename(res.folder)), res.files[0]);
       return { ...res, path: res.folder, scope, section: sec?.title ?? null };
     }
     if (dest === 'clipboard' && clipHook) {
@@ -1255,16 +1258,16 @@ export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', pa
     };
     const dim = `${res.width} × ${res.height}`;
     if (dest === 'file') {
-      revealToast(`已导出长图（${dim}）：${basename(target)}`, target);
+      revealToast(uiText("export.exported-long-image-1-2", dim, basename(target)), target);
     } else {
-      const label = scope === 'section' && sec ? '当前章节' : '全文';
-      toast(`已复制${label}长图（${dim}），可直接粘贴到微信`);
+      const label = scope === 'section' && sec ? uiText("export.current-chapter") : uiText("export.full-text");
+      toast(uiText("export.copied-1-long-diagram-2-which-can", label, dim));
     }
     return { ...res, path: target, scope, section: sec ? sec.title : null };
   } catch (e) {
     const msg = (e && e.message) || String(e);
-    log('error', `生成长图失败：${msg}`);
-    toast(`生成长图失败：${msg}`, { error: true, ms: 4500 });
+    log('error', uiText("export.1", msg));
+    toast(uiText("export.1", msg), { error: true, ms: 4500 });
     return null;
   } finally {
     if (batchObserver) {
@@ -1294,15 +1297,15 @@ export async function exportPdf(v, { path = null, configure = false } = {}, hook
       target = await invoke('export_save_dialog', { kind: 'pdf', path: v.tab.path, suffix: '' });
       if (!target || v.disposed) return null;
     }
-    toast('正在生成 PDF…', { ms: 10000 });
+    toast(uiText("export.generating-pdf"), { ms: 10000 });
     restore = await prepareForExport(v, hooks);
-    if (v.disposed) { toast('原文档已关闭，已取消导出 PDF'); return null; }
+    if (v.disposed) { toast(uiText("export.original-document-closed-export-of-pdf-canceled")); return null; }
     const meta = coverMetadata(v.content);
     const title = meta.title || docTitle(v);
     document.title = title;
     pdfFrontPages(v.content, prefs, title, meta, headingText, printNodes);
     await nextFrame();
-    if (v.disposed) { toast('原文档已关闭，已取消导出 PDF'); return null; }
+    if (v.disposed) { toast(uiText("export.original-document-closed-export-of-pdf-canceled")); return null; }
     const res = await invoke('export_pdf', { path: target, source: v.tab.path || '', layout: {
       title, header: prefs.pdfHeader, footer: prefs.pdfFooter,
       logo: prefs.pdfLogo, logoPosition: prefs.pdfLogoPosition, attribution: prefs.attribution,
@@ -1311,12 +1314,12 @@ export async function exportPdf(v, { path = null, configure = false } = {}, hook
     await restore();
     restore = null;
     lastExport = { kind: 'pdf', path: target, bytes: res.bytes, outline: res.outline, at: Date.now() };
-    revealToast(`已导出 PDF：${basename(target)}`, target);
+    revealToast(uiText("export.exported-pdf-1", basename(target)), target);
     return { path: target, ...res };
   } catch (e) {
     const msg = (e && e.message) || String(e);
-    log('error', `导出 PDF 失败：${msg}`);
-    toast(`导出 PDF 失败：${msg}`, { error: true, ms: 4500 });
+    log('error', uiText("export.export-of-pdf-failed-1", msg));
+    toast(uiText("export.export-of-pdf-failed-1", msg), { error: true, ms: 4500 });
     return null;
   } finally {
     printNodes.forEach((node) => node.remove());
@@ -1353,8 +1356,8 @@ export async function printDocument(v, hooks = {}) {
     return true;
   } catch (e) {
     const msg = (e && e.message) || String(e);
-    log('error', `打印失败：${msg}`);
-    toast(`打印失败：${msg}`, { error: true, ms: 4000 });
+    log('error', uiText("export.print-failed-1", msg));
+    toast(uiText("export.print-failed-1", msg), { error: true, ms: 4000 });
     return false;
   } finally {
     if (restore) await restore();

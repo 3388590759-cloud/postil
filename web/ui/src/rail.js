@@ -4,6 +4,8 @@
 // - 正文里的标记：文字批注用 CSS Custom Highlight（不改动文档 DOM）；整块、表格单元格、图表元素加类名；
 //   修改建议在原文后面插一个没有文字的占位元素，用 ::after 显示新文字（不进字数统计、查找和复制）
 // - 窗口宽度小于 1100px、或阅读视图太窄（分屏）时批注栏收起，批注改在左侧栏的“批注”面板里看
+import { t as uiText } from './i18n.js';
+import { shortcutHint } from './shortcuts.js';
 import { el } from './util.js';
 import { showMenu } from './menu.js';
 import { ui } from './comments.js';
@@ -33,7 +35,7 @@ export class Rail {
   constructor(cm) {
     this.cm = cm;
     this.v = cm.v;
-    this.el = el('aside', 'rail', { 'aria-label': '批注栏' });
+    this.el = el('aside', 'rail', { 'aria-label': uiText("main.comments-panel") });
     this.head = el('div', 'rail-head');
     // 交给 AI：复制为提示词、审阅文件（F5.1 ①②）
     this.ai = aiBar();
@@ -111,20 +113,20 @@ export class Rail {
     const cm = this.cm;
     const n = cm.counts();
     const parts = [
-      el('span', 'rail-title', { text: '批注' }),
-      el('span', 'rail-count', { text: n.open ? `${n.open} 条待处理` : n.total ? '全部已解决' : '' }),
+      el('span', 'rail-title', { text: uiText("composer.comments") }),
+      el('span', 'rail-count', { text: n.open ? uiText("rail.1-to-be-processed", n.open) : n.total ? uiText("rail.all-solved") : '' }),
     ];
     if (cm.storage === 'inline') {
       parts.push(el('button', 'cmt-storage-chip', {
-        type: 'button', 'data-act': 'storage', text: '原文',
-        title: '当前文档使用原文模式（HTML 注释）：点击切换存储模式',
+        type: 'button', 'data-act': 'storage', text: uiText("commentlist.original"),
+        title: uiText("commentlist.current-document-using-original-language-html-comment"),
       }));
     }
     parts.push(
       el('span', 'rail-fill'),
-      el('button', 'rail-btn', { type: 'button', 'data-act': 'doc-add', text: '＋ 全文意见', title: '添加针对全文的意见' }),
-      el('button', 'rail-btn icon', { type: 'button', 'data-act': 'menu', title: '更多', 'aria-label': '更多', text: '⋯' }),
-      el('button', 'rail-btn icon', { type: 'button', 'data-act': 'hide', title: '收起批注栏', 'aria-label': '收起批注栏', text: '✕' }),
+      el('button', 'rail-btn', { type: 'button', 'data-act': 'doc-add', text: uiText("commentlist.full-comments"), title: uiText("commentlist.add-comments-for-full-text") }),
+      el('button', 'rail-btn icon', { type: 'button', 'data-act': 'menu', title: uiText("cards.more"), 'aria-label': uiText("cards.more"), text: '⋯' }),
+      el('button', 'rail-btn icon', { type: 'button', 'data-act': 'hide', title: uiText("rail.close-the-comment-bar"), 'aria-label': uiText("rail.close-the-comment-bar"), text: '✕' }),
     );
     this.head.replaceChildren(...parts);
     // 有待处理的批注才显示“交给 AI”（显示与否不影响卡片和正文的对齐：卡片按自己的容器位置排）
@@ -133,8 +135,8 @@ export class Rail {
     this.histBar.hidden = !!cm.error || !hn;
     if (!this.histBar.hidden) {
       this.histBar.replaceChildren(
-        el('span', 'cmt-hist-text', { text: `AI 已移除 ${hn} 条批注` }),
-        el('button', 'cmt-hist-btn', { type: 'button', 'data-act': 'history', text: '查看历史' }),
+        el('span', 'cmt-hist-text', { text: uiText("commentlist.ai-removed-1-notes", hn) }),
+        el('button', 'cmt-hist-btn', { type: 'button', 'data-act': 'history', text: uiText("commentlist.view-history") }),
       );
     }
   }
@@ -155,22 +157,22 @@ export class Rail {
     const r = btn.getBoundingClientRect();
     const pos = { x: r.right - 220, y: r.bottom + 4 };
     const items = [
-      { label: '显示已解决的批注', checked: ui.status !== 'open', action: () => setStatus(ui.status === 'open' ? 'all' : 'open') },
+      { label: uiText("main.show-resolved-comments"), checked: ui.status !== 'open', action: () => setStatus(ui.status === 'open' ? 'all' : 'open') },
       { sep: true },
-      { label: `全部解决（${n.open}）`, disabled: !n.open, action: () => cm.resolveAll() },
-      { label: `删除所有已解决的批注（${n.resolved}）`, disabled: !n.resolved, action: () => cm.deleteResolved() },
+      { label: uiText("commentlist.solve-all-1", n.open), disabled: !n.open, action: () => cm.resolveAll() },
+      { label: uiText("commentlist.remove-all-resolved-comments-1", n.resolved), disabled: !n.resolved, action: () => cm.deleteResolved() },
       { sep: true },
-      { label: '复制为提示词', kbd: 'Ctrl+Shift+C', disabled: !n.open, action: () => cm.copyPrompt() },
-      { label: '审阅文件…', action: () => reviewMenu(cm, pos) },
+      { label: uiText("commentlist.copy-as-prompt"), kbd: shortcutHint('copyPrompt'), disabled: !n.open, action: () => cm.copyPrompt() },
+      { label: uiText("commentlist.reviewing-documents"), action: () => reviewMenu(cm, pos) },
       { sep: true },
-      { label: '存储模式…', note: cm.storage === 'inline' ? '原文注释' : '旁路文件', action: () => storageMenu(cm, pos) },
+      { label: uiText("commentlist.storage-mode"), note: cm.storage === 'inline' ? uiText("commentlist.inline-comments") : uiText("commentlist.sidecar-file"), action: () => storageMenu(cm, pos) },
     ];
     if (cm.history.length) {
-      items.push({ label: `已处理的原文批注历史（${cm.history.length}）…`, action: () => cm.openHistory() });
+      items.push({ label: uiText("commentlist.inline-comment-history-1", cm.history.length), action: () => cm.openHistory() });
     }
     items.push(
       { sep: true },
-      { label: '收起批注栏', action: () => this.v.hooks.railToggle && this.v.hooks.railToggle(false) },
+      { label: uiText("rail.close-the-comment-bar"), action: () => this.v.hooks.railToggle && this.v.hooks.railToggle(false) },
     );
     showMenu(items, pos);
   }
@@ -182,7 +184,7 @@ export class Rail {
     const keep = new Set();
     if (cm.error) {
       const e = el('div', 'rail-error');
-      e.append(el('b', '', { text: '批注文件无法读取' }), el('div', '', { text: cm.error }), el('div', 'rail-error-tip', { text: '为免覆盖它，暂时不能添加或修改批注。修好文件后会自动刷新。' }));
+      e.append(el('b', '', { text: uiText("rail.comment-file-cannot-be-read") }), el('div', '', { text: cm.error }), el('div', 'rail-error-tip', { text: uiText("rail.the-comment-cannot-be-added-or-modified") }));
       this.docBox.replaceChildren(e);
       this.cardsBox.replaceChildren();
       this.cards.clear();
@@ -199,8 +201,8 @@ export class Rail {
     }
     for (const [id, rec] of this.cards) if (!keep.has(id)) { rec.el.remove(); this.cards.delete(id); }
     const want = [];
-    if (docCards.length) want.push({ cls: 'rail-sec', title: `全文意见（${docCards.length}）`, cards: docCards });
-    if (lost.length) want.push({ cls: 'rail-sec lost', title: `失去定位（${lost.length}）`, cards: lost });
+    if (docCards.length) want.push({ cls: 'rail-sec', title: uiText("rail.full-views-1", docCards.length), cards: docCards });
+    if (lost.length) want.push({ cls: 'rail-sec lost', title: uiText("rail.lost-location-1", lost.length), cards: lost });
     // 结构没变就不动，免得打断正在输入的回复
     const cur = [...this.docBox.children];
     const same = want.length === cur.length && want.every((w, i) => cur[i].className === w.cls && cur[i].firstChild.textContent === w.title &&
@@ -208,7 +210,7 @@ export class Rail {
     if (!same) {
       this.docBox.replaceChildren(...want.map((w) => {
         const sec = el('section', w.cls);
-        sec.append(el('div', 'rail-sec-title', { text: w.title, title: w.cls.includes('lost') ? '原文已经找不到了：可以重新指定位置，或者删除' : '' }), ...w.cards);
+        sec.append(el('div', 'rail-sec-title', { text: w.title, title: w.cls.includes('lost') ? uiText("rail.original-text-not-found-can-be-reassigned") : '' }), ...w.cards);
         return sec;
       }));
     }

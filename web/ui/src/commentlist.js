@@ -1,5 +1,7 @@
 // 左侧栏的“批注”面板（F4-05）：当前文档的全部批注，按状态、类型、优先级、作者筛选，按位置或时间排序；
 // 分组：全文意见、正文里的批注、失去定位。批注栏收起时（窗口窄于 1100px、分屏、源码模式），这里的卡片可以展开回复、解决、删除
+import { t as uiText } from './i18n.js';
+import { shortcutHint } from './shortcuts.js';
 import { el } from './util.js';
 import { showMenu } from './menu.js';
 import { ui, KINDS, PRIORITIES } from './comments.js';
@@ -7,7 +9,7 @@ import { setStatus } from './rail.js';
 import { cardEl, bindCards } from './cards.js';
 import { aiBar, onAiBar, reviewMenu, templateDialog, storageMenu } from './handoff.js';
 
-const STATUS = { open: '待处理', resolved: '已解决', all: '全部状态' };
+const STATUS = { get open() { return uiText("commentlist.pending"); }, get resolved() { return uiText("cards.solved"); }, get all() { return uiText("commentlist.all-status"); } };
 
 /** 批注创建时刻（UTC 毫秒，无法解析时为 -Infinity，排在最后） */
 function timeMs(c) {
@@ -38,7 +40,7 @@ export class CommentList {
     this.histBar.addEventListener('click', (e) => {
       if (e.target.closest('[data-act="history"]')) { const c = this.cm(); if (c) c.openHistory(); }
     });
-    this.list = el('div', 'cl-list', { role: 'list', 'aria-label': '批注列表' });
+    this.list = el('div', 'cl-list', { role: 'list', 'aria-label': uiText("commentlist.comment-list") });
     this.box.append(this.bar, this.ai, this.histBar, this.list);
     this.bar.addEventListener('click', (e) => this.onBar(e));
     bindCards(this.list, () => { const v = this.getView(); return v ? v.cmts : null; });
@@ -66,13 +68,13 @@ export class CommentList {
     this.histBar.hidden = !hn;
     if (hn) {
       this.histBar.replaceChildren(
-        el('span', 'cmt-hist-text', { text: `AI 已移除 ${hn} 条批注` }),
-        el('button', 'cmt-hist-btn', { type: 'button', 'data-act': 'history', text: '查看历史' }),
+        el('span', 'cmt-hist-text', { text: uiText("commentlist.ai-removed-1-notes", hn) }),
+        el('button', 'cmt-hist-btn', { type: 'button', 'data-act': 'history', text: uiText("commentlist.view-history") }),
       );
     }
-    if (!cm) { this.list.replaceChildren(el('div', 'toc-empty', { text: '打开文档后，这里显示它的批注' })); return; }
+    if (!cm) { this.list.replaceChildren(el('div', 'toc-empty', { text: uiText("commentlist.when-the-document-is-opened-this-shows") })); return; }
     if (cm.error) {
-      this.list.replaceChildren(el('div', 'cl-error', { text: `批注文件无法读取：${cm.error}` }));
+      this.list.replaceChildren(el('div', 'cl-error', { text: uiText("commentlist.comment-file-not-read-1", cm.error) }));
       return;
     }
     const all = cm.list.filter((c) => cm.shown(c) && this.matches(c));
@@ -95,13 +97,13 @@ export class CommentList {
       if (!items.length) return;
       out.push(el('div', 'cl-group' + cls, { text: `${title}（${items.length}）` }), ...items.map(card));
     };
-    group('全文意见', doc);
-    group(this.filter.sort === 'pos' ? '正文' : '正文（最新的在前）', placed);
-    group(cm.v.gated ? '大文档还没有渲染，暂不定位' : '失去定位', lost, cm.v.gated ? '' : ' lost');
+    group(uiText("cards.document-comment"), doc);
+    group(this.filter.sort === 'pos' ? uiText("commentlist.text") : uiText("commentlist.text-update"), placed);
+    group(cm.v.gated ? uiText("commentlist.the-big-document-has-not-been-rendered") : uiText("commentlist.we-lost-our-location"), lost, cm.v.gated ? '' : ' lost');
     if (!out.length) {
       const n = cm.counts();
-      const msg = !cm.list.length ? '这份文档还没有批注。在阅读视图里选中文字后点“批注”，或按 Ctrl+Alt+M。'
-        : n.open === 0 && ui.status === 'open' ? '批注都已解决。' : '没有符合筛选条件的批注';
+      const msg = !cm.list.length ? uiText("commentlist.this-document-does-not-have-an-comment")
+        : n.open === 0 && ui.status === 'open' ? uiText("commentlist.comments-have-been-resolved") : uiText("commentlist.no-comments-eligible-for-the-filter");
       out.push(el('div', 'toc-empty', { text: msg }));
     }
     // 重画后焦点放回原来的卡片或输入框（回复写到一半、键盘操作卡片）
@@ -123,23 +125,23 @@ export class CommentList {
     const f = this.filter;
     const parts = [STATUS[ui.status]];
     if (f.kind !== 'all') parts.push(KINDS[f.kind]);
-    if (f.priority !== 'all') parts.push(f.priority === 'none' ? '未设优先级' : PRIORITIES[f.priority]);
+    if (f.priority !== 'all') parts.push(f.priority === 'none' ? uiText("commentlist.no-priority-set") : PRIORITIES[f.priority]);
     if (f.author !== 'all') parts.push(f.author);
     const filtered = ui.status !== 'open' || f.kind !== 'all' || f.priority !== 'all' || f.author !== 'all';
     const partsEl = [
-      el('button', 'cl-btn' + (filtered ? ' on' : ''), { type: 'button', 'data-act': 'filter', text: parts.join(' · ') + ' ▾', title: '筛选' }),
-      el('button', 'cl-btn', { type: 'button', 'data-act': 'sort', text: f.sort === 'pos' ? '按位置' : '按时间', title: '排序：按位置 / 按时间' }),
+      el('button', 'cl-btn' + (filtered ? ' on' : ''), { type: 'button', 'data-act': 'filter', text: parts.join(' · ') + ' ▾', title: uiText("commentlist.filter") }),
+      el('button', 'cl-btn', { type: 'button', 'data-act': 'sort', text: f.sort === 'pos' ? uiText("commentlist.press-location") : uiText("commentlist.by-time"), title: uiText("commentlist.sort-by-location-by-time") }),
     ];
     if (cm && cm.storage === 'inline') {
       partsEl.push(el('button', 'cmt-storage-chip', {
-        type: 'button', 'data-act': 'storage', text: '原文',
-        title: '当前文档使用原文模式（HTML 注释）：点击切换存储模式',
+        type: 'button', 'data-act': 'storage', text: uiText("commentlist.original"),
+        title: uiText("commentlist.current-document-using-original-language-html-comment"),
       }));
     }
     partsEl.push(
       el('span', 'side-fill'),
-      el('button', 'cl-btn', { type: 'button', 'data-act': 'doc-add', text: '＋ 全文意见', title: '添加针对全文的意见', disabled: cm ? null : '' }),
-      el('button', 'cl-btn icon', { type: 'button', 'data-act': 'more', text: '⋯', title: '更多', disabled: cm ? null : '' }),
+      el('button', 'cl-btn', { type: 'button', 'data-act': 'doc-add', text: uiText("commentlist.full-comments"), title: uiText("commentlist.add-comments-for-full-text"), disabled: cm ? null : '' }),
+      el('button', 'cl-btn icon', { type: 'button', 'data-act': 'more', text: '⋯', title: uiText("cards.more"), disabled: cm ? null : '' }),
     );
     this.bar.replaceChildren(...partsEl);
   }
@@ -156,17 +158,17 @@ export class CommentList {
       case 'filter': {
         const authors = cm ? [...new Set(cm.list.map((c) => (c.thread && c.thread[0] && c.thread[0].author && c.thread[0].author.name) || '').filter(Boolean))] : [];
         showMenu([
-          { title: '状态' },
+          { title: uiText("commentlist.status") },
           ...Object.entries(STATUS).map(([k, label]) => ({ label, checked: ui.status === k, action: () => setStatus(k) })),
-          { title: '类型' },
-          { label: '全部类型', checked: f.kind === 'all', action: () => set('kind', 'all') },
+          { title: uiText("cards.type") },
+          { label: uiText("commentlist.all-types"), checked: f.kind === 'all', action: () => set('kind', 'all') },
           ...Object.entries(KINDS).map(([k, label]) => ({ label, checked: f.kind === k, action: () => set('kind', k) })),
-          { title: '优先级' },
-          { label: '全部优先级', checked: f.priority === 'all', action: () => set('priority', 'all') },
+          { title: uiText("cards.priority") },
+          { label: uiText("commentlist.all-prioritys"), checked: f.priority === 'all', action: () => set('priority', 'all') },
           ...Object.entries(PRIORITIES).map(([k, label]) => ({ label, checked: f.priority === k, action: () => set('priority', k) })),
-          { label: '未设优先级', checked: f.priority === 'none', action: () => set('priority', 'none') },
-          { title: '作者' },
-          { label: '全部作者', checked: f.author === 'all', action: () => set('author', 'all') },
+          { label: uiText("commentlist.no-priority-set"), checked: f.priority === 'none', action: () => set('priority', 'none') },
+          { title: uiText("commentlist.author") },
+          { label: uiText("commentlist.all-authors"), checked: f.author === 'all', action: () => set('author', 'all') },
           ...authors.map((a) => ({ label: a, checked: f.author === a, action: () => set('author', a) })),
         ], at);
         return;
@@ -178,17 +180,17 @@ export class CommentList {
         if (!cm) return;
         const n = cm.counts();
         const items = [
-          { label: `全部解决（${n.open}）`, disabled: !n.open, action: () => cm.resolveAll() },
-          { label: `删除所有已解决的批注（${n.resolved}）`, disabled: !n.resolved, action: () => cm.deleteResolved() },
+          { label: uiText("commentlist.solve-all-1", n.open), disabled: !n.open, action: () => cm.resolveAll() },
+          { label: uiText("commentlist.remove-all-resolved-comments-1", n.resolved), disabled: !n.resolved, action: () => cm.deleteResolved() },
           { sep: true },
-          { label: '复制为提示词', kbd: 'Ctrl+Shift+C', disabled: !n.open, action: () => cm.copyPrompt() },
-          { label: '审阅文件…', action: () => reviewMenu(cm, at) },
-          { label: '提示词模板…', action: () => templateDialog() },
+          { label: uiText("commentlist.copy-as-prompt"), kbd: shortcutHint('copyPrompt'), disabled: !n.open, action: () => cm.copyPrompt() },
+          { label: uiText("commentlist.reviewing-documents"), action: () => reviewMenu(cm, at) },
+          { label: uiText("commentlist.prompt-template"), action: () => templateDialog() },
           { sep: true },
-          { label: '存储模式…', note: cm.storage === 'inline' ? '原文注释' : '旁路文件', action: () => storageMenu(cm, at) },
+          { label: uiText("commentlist.storage-mode"), note: cm.storage === 'inline' ? uiText("commentlist.inline-comments") : uiText("commentlist.sidecar-file"), action: () => storageMenu(cm, at) },
         ];
         if (cm.history.length) {
-          items.push({ label: `已处理的原文批注历史（${cm.history.length}）…`, action: () => cm.openHistory() });
+          items.push({ label: uiText("commentlist.inline-comment-history-1", cm.history.length), action: () => cm.openHistory() });
         }
         showMenu(items, at);
         return;

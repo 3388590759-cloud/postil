@@ -5,7 +5,7 @@
   批注交互（应用修改建议 / 撤销 / 复制提示词）；文末「一键配置 AI 工具」「设为默认打开方式」按钮；
   第三方文档伪造按钮安全拦截；关闭后重启不重复强制打开；帮助菜单再打开与重置欢迎文档（保留用户修改 vs 显式重置）
 - F13-02（0.5）：F1 与帮助菜单打开默认快捷键一览（覆盖 PRD §9.3）
-- F13-03（0.5）：Ctrl+, 打开 settings.json（含 general.language），保存与外部修改热生效，语法错误保留旧设置
+- F13-03：Ctrl+, 打开图形设置，Ctrl+Shift+, 打开 settings.json，保存与外部修改热生效
 - §6.4：正式「关于 Postil」对话框含版本号、许可证、数据目录与一页纸隐私说明
 - 导出干净性：欢迎文档导出单文件 HTML 不含交互按钮与批注标记
 - 首次启动传文件参数时直接打开目标文件，不强行弹出欢迎文档
@@ -285,10 +285,10 @@ def t_shortcuts_dialog(app: Postil):
     wait_for(lambda: page.evaluate("() => window.__postil.dialog() === null"), what="Esc 关闭快捷键对话框")
 
 
-@case("F13-03（0.5）JSON 设置通道：Ctrl+, 打开 settings.json，保存与外部修改热生效，语法错不破坏旧设置")
+@case("F13-03 JSON 设置通道：保存与外部修改热生效，语法错保留旧设置")
 def t_settings_json_channel(app: Postil):
     page = next(iter(app.windows(1).values()))
-    page.keyboard.press("Control+,")
+    page.keyboard.press("Control+Shift+,")
     a = Postil.wait_loaded(page, "settings.json")
     assert a["kind"] == "code", a
     sp = Path(page.evaluate("() => window.__postil.paths().settings"))
@@ -317,7 +317,7 @@ def t_settings_json_channel(app: Postil):
     # 故意写非法 JSON 保存 → 报错提示，且当前内存有效设置不被破坏
     page.evaluate("() => { const v = window.__postil.mgr.active().view; v.editor.replaceText('{ broken json'); }")
     page.keyboard.press("Control+S")
-    wait_for(lambda: "格式有误" in page.evaluate("() => document.getElementById('toast').textContent"), what="非法 JSON 错误提示")
+    wait_for(lambda: "Invalid settings.json" in page.locator("#toast").inner_text(), what="英文非法 JSON 错误提示")
     assert page.evaluate("() => window.__postil.appearance().scheme") == "dark"
     assert page.evaluate("() => window.__postil.appearance().width") == 960
     # 恢复源码里的合法状态，并验证外部改写磁盘 settings.json（改回亮色 860）→ 文件监视重载并热生效
@@ -331,6 +331,180 @@ def t_settings_json_channel(app: Postil):
     sp.write_text(restored, encoding="utf-8")
     wait_for(lambda: page.evaluate("() => window.__postil.appearance().scheme") == "light" and page.evaluate("() => window.__postil.appearance().width") == 860, what="外部修改 settings.json 热生效")
     page.keyboard.press("Control+W")
+
+
+@case("F13-03/04 图形设置跨组搜索、写入 JSON、双语热切换及跨窗口草稿保护")
+def t_graphical_settings_locale(app: Postil):
+    page = next(iter(app.windows(1).values()))
+    page.evaluate("() => __postil.run('welcome')")
+    Postil.wait_loaded(page, "欢迎使用 Postil.md")
+    page.locator(".is-welcome:visible .content img").first.press("Enter")
+    page.get_by_role("dialog", name="查看大图").wait_for()
+    page.keyboard.press("Escape")
+    page.keyboard.press("Control+,")
+    ui = page.locator(".dlg-settings")
+    ui.wait_for()
+    assert ui.locator(".f13-nav button").count() == 10
+    ui.locator(".f13-search").fill("快照保留天数")
+    retention = ui.locator("#setting-follow-snapshotDays")
+    assert retention.count() == 1
+    retention.fill("67")
+    retention.press("Tab")
+    wait_for(lambda: page.evaluate("() => __postil.settings().follow.snapshotDays") == 67, what="设置写回")
+    ui.locator(".f13-search").fill("")
+    page.keyboard.press("Escape")
+
+    src = WORK / "F13-locale-draft.md"
+    src.write_text("# Draft\n\nA draft in the second window.\n", encoding="utf-8")
+    page.evaluate("(path) => __TAURI__.core.invoke('open_paths', { items: [{path}], newWindow: true })", str(src))
+    second = next(p for label, p in app.windows(2).items() if label != page.evaluate("() => __postil.label"))
+    Postil.wait_loaded(second, src.name)
+    second.evaluate("() => __postil.setMode('source')")
+    wait_for(lambda: second.evaluate("() => !!__postil.editor()"), what="第二窗口源码")
+    second.evaluate("() => __postil.mgr.active().view.editor.replaceText('# Draft\\n\\nUnsaved English text.')")
+
+    page.keyboard.press("Control+,")
+    ui.locator("#setting-general-language").select_option("en")
+    wait_for(lambda: second.evaluate("() => document.documentElement.lang") == "en", what="英语同步到第二个窗口")
+    assert page.locator("#menu-btn").get_attribute("aria-label") == "Menu"
+    assert ui.locator(".dlg-title").inner_text() == "Settings"
+    assert ui.locator(".f13-search").get_attribute("placeholder") == "Search settings…"
+    assert second.evaluate("() => __postil.editor().dirty && __postil.editor().text.includes('Unsaved English text.')")
+    settings_path = Path(page.evaluate("() => __postil.paths().settings"))
+    actual = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert actual["general"]["language"] == "en" and actual["follow"]["snapshotDays"] == 67, actual
+    ui.screenshot(path=str(WORK / "settings-en.png"))
+    page.keyboard.press("Escape")
+    page.evaluate("() => __postil.run('welcome')")
+    Postil.wait_loaded(page, "Welcome to Postil.md")
+    assert page.locator(".doc.active .welcome-btn").count() == 2 or page.locator(".is-welcome:visible .welcome-btn").count() == 2
+    wait_for(lambda: len(page.evaluate("() => __postil.cm().list")) == 2, what="英文欢迎文档内置批注")
+    assert "Welcome to Postil" in page.evaluate("() => __postil.active().h1")
+    page.locator(".is-welcome:visible .content img").first.press("Enter")
+    viewer = page.get_by_role("dialog", name="Image Viewer")
+    viewer.get_by_role("button", name="Zoom In", exact=True).wait_for()
+    page.keyboard.press("Escape")
+    page.evaluate("() => __postil.setSettings({general:{language:'zh-CN'},follow:{snapshotDays:30}})")
+    wait_for(lambda: second.evaluate("() => document.documentElement.lang") == "zh-CN", what="恢复中文")
+    second.keyboard.press("Control+S")
+    wait_for(lambda: not second.evaluate("() => __postil.editor().dirty"), what="保存测试草稿")
+    second.keyboard.press("Control+W")
+    second.keyboard.press("Control+W")
+    app.windows(1)
+
+
+@case("F13-02/06 预设、自定义与冲突提示，键位显示和命令面板一致")
+def t_shortcut_settings_palette(app: Postil):
+    page = next(iter(app.windows(1).values()))
+    page.evaluate("() => { __postil.run('keySettings'); }")
+    ui = page.locator(".dlg-settings")
+    ui.wait_for()
+    preset = ui.locator("#setting-keys-preset")
+    assert [v.get_attribute("value") for v in preset.locator("option").all()] == ["postil", "notepadpp", "vscode", "typora"]
+    preset.select_option("notepadpp")
+    wait_for(lambda: "Ctrl+Alt+S" in ui.locator("[data-command='saveAs']").inner_text(), what="Notepad++ 预设")
+    preset.select_option("typora")
+    wait_for(lambda: "Ctrl+/" in ui.locator("[data-command='toggleSource']").inner_text(), what="Typora 预设")
+    preset.select_option("vscode")
+    wait_for(lambda: "F1" in ui.locator("[data-command='palette']").inner_text(), what="VS Code 预设")
+    row = ui.locator("[data-command='newTab']")
+    row.get_by_role("button", name="添加快捷键：新建标签").click()
+    page.keyboard.press("Control+O")
+    assert "已分配" in ui.locator(".f13-status").inner_text()
+    page.keyboard.press("Control+Alt+.")
+    wait_for(lambda: "Ctrl+Alt+." in row.inner_text(), what="保存自定义键位")
+    row.get_by_role("button", name="移除 新建标签 的 Ctrl+N").click()
+    wait_for(lambda: "Ctrl+N" not in row.inner_text(), what="删除原键位")
+    page.keyboard.press("Escape")
+
+    before = page.locator("#tabs .tab").count()
+    page.keyboard.press("Control+N")
+    assert page.locator("#tabs .tab").count() == before
+    page.keyboard.press("Control+Alt+.")
+    wait_for(lambda: page.locator("#tabs .tab").count() == before + 1, what="执行自定义快捷键")
+    page.keyboard.press("F1")
+    palette = page.locator(".dlg-palette")
+    palette.wait_for()
+    palette.locator(".f13-search").fill("newTab")
+    assert "Ctrl+Alt+." in palette.locator("[role='option']").first.inner_text()
+    palette.screenshot(path=str(WORK / "palette-zh.png"))
+    page.keyboard.press("Enter")
+    wait_for(lambda: page.locator("#tabs .tab").count() == before + 2, what="命令面板回车执行")
+
+    # 从 JSON 删除整个键位配置，前端不能残留旧绑定。
+    path = Path(page.evaluate("() => __postil.paths().settings"))
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw.pop("keys", None)
+    path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+    wait_for(lambda: page.evaluate("() => __postil.settings().keys.preset") == "postil", what="回退默认预设")
+    assert not page.evaluate("() => __postil.settings().keys.bindings.newTab")
+    page.keyboard.press("Control+Shift+P")
+    palette.wait_for()
+    palette.locator(".f13-search").fill("no-such-postil-command")
+    assert palette.locator(".f13-muted[role='status']").inner_text() == "没有匹配的命令"
+    page.keyboard.press("Escape")
+
+
+@case("F13-05 键盘菜单、无障碍名称和高对比度，界面字号独立于文档")
+def t_accessibility(app: Postil):
+    page = next(iter(app.windows(1).values()))
+    page.evaluate("() => __postil.run('welcome')")
+    Postil.wait_loaded(page, "欢迎使用 Postil.md")
+    button = page.locator("#menu-btn")
+    button.focus()
+    page.keyboard.press("Enter")
+    page.keyboard.press("Home")
+    assert page.evaluate("() => document.activeElement.getAttribute('role')") == "menuitem"
+    page.keyboard.press("End")
+    assert "关于 Postil" in page.evaluate("() => document.activeElement.textContent")
+    page.keyboard.press("Escape")
+    assert button.evaluate("(el) => el === document.activeElement")
+    image = page.locator(".is-welcome:visible .content img").first
+    image.focus()
+    page.keyboard.press("Enter")
+    lightbox = page.locator(".lightbox")
+    lightbox.wait_for()
+    page.keyboard.press("Tab")
+    assert lightbox.evaluate("(el) => el.contains(document.activeElement) && document.activeElement.matches('button')")
+    page.keyboard.press("Escape")
+    assert image.evaluate("(el) => el === document.activeElement")
+    zoom = page.locator(".is-welcome:visible").evaluate("(el) => el.style.getPropertyValue('--zoom')")
+    page.evaluate("() => __postil.setSettings({appearance:{uiScale:150}})")
+    assert page.locator("html").evaluate("(el) => el.style.getPropertyValue('--ui-scale')") == "1.5"
+    assert page.locator(".is-welcome:visible").evaluate("(el) => el.style.getPropertyValue('--zoom')") == zoom
+    page.emulate_media(forced_colors="active")
+    assert page.evaluate("() => matchMedia('(forced-colors: active)').matches")
+    page.keyboard.press("Control+,")
+    ui = page.locator(".dlg-settings")
+    ui.wait_for()
+    assert ui.locator(".f13-search").evaluate("(el) => el === document.activeElement")
+    ui.screenshot(path=str(WORK / "settings-high-contrast.png"))
+    page.keyboard.press("Escape")
+    page.emulate_media(forced_colors="none")
+    page.evaluate("() => __postil.setSettings({appearance:{uiScale:100},general:{language:'system'}})")
+
+
+@case("F13-03 隐私设置阻止远程图片与外部链接，保留文档内容和本地图片")
+def t_privacy_controls(app: Postil):
+    page = next(iter(app.windows(1).values()))
+    path = WORK / "F13-privacy.md"
+    source = (
+        "# Privacy check\n\n![Remote sample](https://localhost.invalid/sample.png)\n\n"
+        '<img alt="Remote set" srcset="https://localhost.invalid/set.png 1x">\n\n'
+        "[Remote link](https://localhost.invalid/link)\n\n![Local sample](F13-local.png)\n"
+    )
+    path.write_text(source, encoding="utf-8")
+    shutil.copyfile(ROOT / "host" / "icons" / "128x128.png", path.with_name("F13-local.png"))
+    page.evaluate("() => __postil.setSettings({privacy:{remoteImages:false,externalLinks:'block'}})")
+    page.evaluate("(path) => __TAURI__.core.invoke('open_paths', { items:[{path}] })", str(path))
+    Postil.wait_loaded(page, path.name)
+    assert page.locator("img[alt='Remote sample']").get_attribute("src") is None
+    assert page.locator("img[alt='Remote set']").get_attribute("srcset") is None
+    wait_for(lambda: page.locator("img[alt='Local sample']").evaluate("(img) => img.naturalWidth") > 0, what="本地图加载")
+    page.get_by_role("link", name="Remote link").click()
+    wait_for(lambda: "已阻止" in page.locator("#toast").inner_text(), what="外链策略提示")
+    assert path.read_text(encoding="utf-8") == source
+    page.evaluate("() => __postil.setSettings({privacy:{remoteImages:true,externalLinks:'direct'}})")
 
 
 @case("V0.5.0 普通文档的 welcome-actions 正文可查找、批注及导出")
@@ -380,7 +554,7 @@ def t_normal_doc_export(app: Postil):
 
 
 
-@case("V0.5.0 设置回归：完整保留外部字段，手动重载跨窗应用，损坏原稿可继续修正")
+@case("设置回归：保留外部字段，暂停文档重载时设置仍跨窗同步，损坏原稿可继续修正")
 def t_settings_preserve(app: Postil):
     from test_f1 import close_window
     p = next(iter(app.windows(1).values()))
@@ -391,7 +565,7 @@ def t_settings_preserve(app: Postil):
     raw = {"appearance": {"contentWidth": 1111}, "comments": {"promptTemplate": "个人模板"}, "future": {"mode": 7}}
     try:
         sf.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf8")
-        p.keyboard.press("Control+,")
+        p.keyboard.press("Control+Shift+,")
         Postil.wait_loaded(p, "settings.json")
         for q in (p, peer):
             wait_for(lambda: q.evaluate("() => window.__postil.appearance().width") == 1111)
@@ -401,12 +575,12 @@ def t_settings_preserve(app: Postil):
         p.evaluate("() => window.__postil.run('autoReload')")
         wait_for(lambda: not p.evaluate("() => window.__postil.settings().follow.autoReload"))
         after["appearance"]["contentWidth"] = 1180
-        after["follow"] = {"autoReload": True}
+        after["follow"] = {"autoReload": False}
         sf.write_text(json.dumps(after), encoding="utf8")
         wait_for(lambda: p.evaluate("() => window.__postil.mgr.active().view.externalState === 'pending'"))
-        p.evaluate("() => window.__postil.reload()")
         for q in (p, peer):
-            wait_for(lambda: q.evaluate("() => window.__postil.appearance().width === 1180 && window.__postil.settings().follow.autoReload"))
+            wait_for(lambda: q.evaluate("() => window.__postil.appearance().width === 1180 && !window.__postil.settings().follow.autoReload"))
+        p.evaluate("() => window.__postil.reload()")
         sf.write_text("{ invalid", encoding="utf8")
         p.evaluate("() => window.__postil.run('wordWrap')")
         assert sf.read_bytes() == b"{ invalid"
@@ -537,6 +711,10 @@ def main():
             t_reset_review_change,
             t_about_and_privacy,
             t_no_repeat_after_close_and_startpage_btn,
+            t_graphical_settings_locale,
+            t_shortcut_settings_palette,
+            t_accessibility,
+            t_privacy_controls,
             t_fresh_with_file_arg_skips_welcome,
             t_no_errors,
         ):

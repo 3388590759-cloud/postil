@@ -4,6 +4,7 @@
 // - 重新定位的顺序：① 原文 + 前后文完全一致 ② 只匹配原文（多处时取前后文最像、离原位置最近的）
 //   ③ 模糊匹配（编辑距离，相似度 ≥ 0.75，优先离原位置近的）④ 按块指纹或所属标题定位到块 ⑤ 失去定位
 // - 文字索引只看正文：跳过图表（画没画出来会改变文字）、公式的 MathML、代码行号等，块与块之间补一个换行
+import { t as uiText } from './i18n.js';
 import { textWalker, hash } from './util.js';
 
 /** 不参与批注定位的元素：和页内查找一致，另外整张图表都跳过（图表懒渲染，画没画出来文字不同） */
@@ -226,16 +227,16 @@ export function blockWhere(idx, el) {
 
 /** 块是什么：整段、表格、代码块、图表…… */
 export function blockKind(el) {
-  if (!el || el.nodeType !== 1) return '整块';
-  if (el.matches('.mermaid-block')) return '图表';
-  if (el.matches('table, .table-wrap') || el.querySelector(':scope > table')) return '表格';
-  if (el.matches('.code-block, pre')) return '代码块';
-  if (el.matches('.math-block')) return '公式';
-  if (el.matches('ul, ol')) return '列表';
-  if (el.matches('blockquote, .callout')) return '引用';
-  if (el.matches(HEADING)) return '标题';
-  if (el.matches('p')) return '整段';
-  return '整块';
+  if (!el || el.nodeType !== 1) return uiText("anchor.whole-block");
+  if (el.matches('.mermaid-block')) return uiText("anchor.diagram");
+  if (el.matches('table, .table-wrap') || el.querySelector(':scope > table')) return uiText("anchor.table");
+  if (el.matches('.code-block, pre')) return uiText("anchor.code-block");
+  if (el.matches('.math-block')) return uiText("anchor.formula");
+  if (el.matches('ul, ol')) return uiText("anchor.list");
+  if (el.matches('blockquote, .callout')) return uiText("anchor.references");
+  if (el.matches(HEADING)) return uiText("anchor.title");
+  if (el.matches('p')) return uiText("anchor.the-whole-paragraph");
+  return uiText("anchor.whole-block");
 }
 
 /** 源码 [from, to) 行里第一处出现图表元素 id 的行（从 0 开始） */
@@ -258,7 +259,7 @@ export function anchorFromRange(idx, range, srcLines) {
   while (a < b && /\s/.test(t[a])) a++;
   while (b > a && /\s/.test(t[b - 1])) b--;
   if (b <= a) return null;
-  if (b - a > QUOTE_MAX) return { error: `选中的文字太长（${b - a} 字），一条批注最多引用 ${QUOTE_MAX} 字。可以改为批注整段` };
+  if (b - a > QUOTE_MAX) return { error: uiText("anchor.the-selected-text-is-too-long-1", b - a, QUOTE_MAX) };
   return {
     a, b,
     anchor: {
@@ -666,14 +667,14 @@ export function sourceSpan(src, fromLine, toLine, quote) {
     let hit = -1;
     for (let i = seg.indexOf(quote); i >= 0; i = seg.indexOf(quote, i + 1)) {
       if (inHidden(i, i + quote.length)) continue;
-      if (hit >= 0) return { error: '原文在这里出现了不止一处，无法确定改哪一处' };
+      if (hit >= 0) return { error: uiText("anchor.there-s-more-than-one-place-here") };
       hit = i;
     }
-    return hit >= 0 ? { from: a + hit, to: a + hit + quote.length } : { error: '找不到原文' };
+    return hit >= 0 ? { from: a + hit, to: a + hit + quote.length } : { error: uiText("anchor.original-language-not-found") };
   }
   const k = sk.text.indexOf(q);
-  if (k < 0) return { error: '源码里找不到这段文字（可能已经被修改）' };
-  if (sk.text.indexOf(q, k + 1) >= 0) return { error: '原文在这里出现了不止一处，无法确定改哪一处' };
+  if (k < 0) return { error: uiText("anchor.the-text-could-not-be-found-in") };
+  if (sk.text.indexOf(q, k + 1) >= 0) return { error: uiText("anchor.there-s-more-than-one-place-here") };
   let from = sk.map[k], to = sk.map[k + q.length - 1] + 1;
   if (!unbal(quote).size) {
     for (let i = seg.indexOf(quote, Math.max(0, from - quote.length)); i >= 0 && i <= from; i = seg.indexOf(quote, i + 1)) {
@@ -700,8 +701,8 @@ export function sourceSpan(src, fromLine, toLine, quote) {
     if (before && '*_`~['.includes(before) && bad.has(before)) { from--; grew = true; }
     if (!grew) break;
   }
-  if (unbal(seg.slice(from, to)).size) return { error: '这段文字跨越了格式标记（粗体、链接等），无法自动替换' };
+  if (unbal(seg.slice(from, to)).size) return { error: uiText("anchor.this-text-crosses-the-format-tags-bold") };
   // 核对：替换范围去掉标记后必须正好是这段文字
-  if (skeleton(seg.slice(from, to), false).text !== q) return { error: '无法确定源码里对应的范围' };
+  if (skeleton(seg.slice(from, to), false).text !== q) return { error: uiText("anchor.could-not-determine-the-range-in-the") };
   return { from: a + from, to: a + to };
 }

@@ -1,4 +1,5 @@
 // 通用小工具
+import { diagnosticText, getLanguage } from './i18n.js';
 export const $ = (s, r = document) => r.querySelector(s);
 export const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 
@@ -78,7 +79,7 @@ let toastTimer = 0;
 export function toast(msg, { error = false, action = null, ms = 2800 } = {}) {
   const box = document.querySelector('body > #toast');
   box.innerHTML = '';
-  box.append(el('span', '', { text: msg }));
+  box.append(el('span', '', { text: diagnosticText(msg) }));
   if (action) {
     const b = el('button', 'toast-act', { type: 'button', text: action.label });
     b.onclick = () => { box.classList.remove('show'); action.run(); };
@@ -91,7 +92,7 @@ export function toast(msg, { error = false, action = null, ms = 2800 } = {}) {
   toastTimer = setTimeout(() => box.classList.remove('show'), ms);
 }
 
-export const fmtInt = (n) => Number(n || 0).toLocaleString('zh-CN');
+export const fmtInt = (n) => Number(n || 0).toLocaleString(getLanguage());
 
 /**
  * 遍历 root 下的文字节点，跳过匹配 skip 的元素（连同其子树）。

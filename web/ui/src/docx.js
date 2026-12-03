@@ -1,4 +1,5 @@
 // 从已净化的阅读视图提取可编辑的段落和表格。图像使用屏幕渲染器生成，文件由 Rust 打包。
+import { t as uiText } from './i18n.js';
 import { choose } from './dialog.js';
 import { invoke } from './ipc.js';
 import { settings, setSettings } from './settings.js';
@@ -8,12 +9,12 @@ import { documentAnchor } from './render.js';
 export async function wordOptions() {
   const prefs = settings.export || {};
   const box = el('div', 'word-options');
-  const style = el('select', '', { 'aria-label': 'Word 样式' });
-  for (const [value,label] of [['simple','简洁'],['formal','正式'],['custom','自定义 .docx 模板']]) {
+  const style = el('select', '', { 'aria-label': uiText("docx.word-style") });
+  for (const [value,label] of [['simple',uiText("docx.short")],['formal',uiText("docx.formal")],['custom',uiText("docx.custom-docx-template")]]) {
     style.append(el('option','',{ value, text:label }));
   }
   style.value = ['custom','formal'].includes(prefs.wordStyle) ? prefs.wordStyle : 'simple';
-  const pick = el('button','dlg-btn',{type:'button',text:'选择模板…'});
+  const pick = el('button','dlg-btn',{type:'button',text:uiText("docx.select-template")});
   const file = el('span','',{text:prefs.wordTemplate || ''});
   let template = prefs.wordTemplate || '';
   const row = el('div');
@@ -27,15 +28,15 @@ export async function wordOptions() {
   const math = el('input','',{type:'checkbox'});
   math.checked = prefs.wordMath === 'office';
   const label = el('label');
-  label.append(math,' 优先使用可编辑的 Office 数学公式');
+  label.append(math,uiText("docx.prefer-to-editable-office-mathematical-formulae"));
   box.append(style,row,label);
   sync();
   for (;;) {
-    const id = await choose({ title:'导出 Word 文档', kind:'word-export', body:box,
-      buttons:[{id:'cancel',label:'取消'},{id:'save',label:'选择保存位置…',primary:true}] });
+    const id = await choose({ title:uiText("docx.export-word-document"), kind:'word-export', body:box,
+      buttons:[{id:'cancel',label:uiText("ai_cli.cancel")},{id:'save',label:uiText("docx.select-save-location"),primary:true}] });
     if (id !== 'save') return null;
     if (style.value!=='custom' || template) break;
-    file.textContent='请先选择 .docx 模板';
+    file.textContent=uiText("docx.please-select-the-docs-template-first");
   }
   const wordMath = math.checked ? 'office' : 'image';
   await setSettings({export:{wordStyle:style.value,wordTemplate:template,wordMath}});

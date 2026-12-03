@@ -1,3 +1,4 @@
+import { getLanguage, t as uiText } from './i18n.js';
 import { debounce, el, extname, fmtInt, toast } from './util.js';
 import { loadEditor } from './editor.js';
 
@@ -21,30 +22,33 @@ function search(placeholder) {
 
 function showError(parent, view, message, line, col = 1) {
   parent.replaceChildren(el('p', 'format-view-error', { text: message }),
-    button('定位到第 ' + line + ' 行', () => view.revealSource(line - 1, col - 1)));
+    button(uiText("format-preview.position-to-no") + line + uiText("format-preview.okay"), () => view.revealSource(line - 1, col - 1)));
 }
 
 const ROW = 28;
 const BUFFER_ROWS = 8;
-const DELIMITER_NAMES = { ',': '逗号', '\t': '制表符', ';': '分号', '|': '竖线' };
+const delimiterNames = () => ({
+  ',': uiText("format-preview.comma"), '\t': uiText("format-preview.tabs"),
+  ';': uiText("format-preview.semicolon"), '|': uiText("format-preview.vertical-lines"),
+});
 
 class TablePreview {
   constructor(view) {
     this.view = view;
     this.root = el('div', 'format-view format-table');
-    this.search = search('筛选表格');
-    this.column = el('select', '', { 'aria-label': '筛选列' });
-    this.delimiterChoice = el('select', '', { 'aria-label': '分隔符', title: '分隔符' });
-    this.delimiterChoice.append(el('option', '', { value: '', text: '自动分隔符' }));
-    for (const [value, text] of Object.entries(DELIMITER_NAMES)) {
+    this.search = search(uiText("format-preview.filter-tables"));
+    this.column = el('select', '', { 'aria-label': uiText("format-preview.filter-columns") });
+    this.delimiterChoice = el('select', '', { 'aria-label': uiText("format-preview.separator"), title: uiText("format-preview.separator") });
+    this.delimiterChoice.append(el('option', '', { value: '', text: uiText("format-preview.auto-separator") }));
+    for (const [value, text] of Object.entries(delimiterNames())) {
       this.delimiterChoice.append(el('option', '', { value, text }));
     }
     this.headerChoice = el('input', '', { type: 'checkbox' });
     this.headerChoice.checked = true;
     const headerLabel = el('label', 'format-view-check');
-    headerLabel.append(this.headerChoice, '首行作表头');
+    headerLabel.append(this.headerChoice, uiText("format-preview.first-line-header"));
     this.info = el('span', 'format-view-info', { role: 'status' });
-    this.scroller = el('div', 'f10-grid-scroll', { tabindex: '0', 'aria-label': '表格' });
+    this.scroller = el('div', 'f10-grid-scroll', { tabindex: '0', 'aria-label': uiText("anchor.table") });
     this.grid = el('div', 'f10-grid', { role: 'table' });
     this.header = el('div', 'f10-grid-head f10-grid-row', { role: 'row' });
     this.body = el('div', 'f10-grid-body', { role: 'rowgroup' });
@@ -59,7 +63,7 @@ class TablePreview {
     this.root.append(bar, this.scroller, this.error);
     this.worker = new Worker(new URL('./delimited_worker.js', import.meta.url), { type: 'module' });
     this.worker.onmessage = ({ data }) => this.receive(data);
-    this.worker.onerror = () => this.failed('表格解析进程无法运行。可切到源码查看。');
+    this.worker.onerror = () => this.failed(uiText("format-preview.the-table-resolution-process-cannot-be-run"));
     this.resize = new ResizeObserver(() => this.queueRows());
     this.resize.observe(this.scroller);
     this.scroller.addEventListener('scroll', () => this.queueRows(), { passive: true });
@@ -85,11 +89,11 @@ class TablePreview {
 
   parse() {
     this.ready = false;
-    this.info.textContent = '正在解析…';
+    this.info.textContent = uiText("format-preview.parsing");
     this.error.hidden = true;
     this.scroller.hidden = false;
     this.worker.postMessage({
-      type: 'parse', revision: ++this.revision, text: this.text,
+      type: 'parse', revision: ++this.revision, text: this.text, locale: getLanguage(),
       preferred: extname(this.path) === 'tsv' ? '\t' : ',',
       delimiter: this.delimiterChoice.value, header: this.headerChoice.checked,
     });
@@ -103,8 +107,8 @@ class TablePreview {
       this.total = data.total;
       this.delimiter = data.delimiter;
       const column = this.column.value;
-      this.column.replaceChildren(el('option', '', { value: '-1', text: '全部列' }));
-      this.columns = Array.from({ length: data.columns }, (_, i) => data.headers[i] || '列 ' + (i + 1));
+      this.column.replaceChildren(el('option', '', { value: '-1', text: uiText("format-preview.all-columns") }));
+      this.columns = Array.from({ length: data.columns }, (_, i) => data.headers[i] || uiText("format-preview.columns") + (i + 1));
       this.grid.style.setProperty('--f10-columns', String(Math.max(1, data.columns)));
       this.grid.setAttribute('aria-colcount', data.columns);
       for (const [i, title] of this.columns.entries()) this.column.append(el('option', '', { value: i, text: title }));
@@ -130,7 +134,7 @@ class TablePreview {
     if (data.type === 'filter') {
       this.count = data.count;
       this.info.textContent = (this.count !== this.total ? fmtInt(this.count) + ' / ' : '') +
-        fmtInt(this.total) + ' 行 · ' + DELIMITER_NAMES[this.delimiter];
+        fmtInt(this.total) + uiText("format-preview.rows-separator") + delimiterNames()[this.delimiter];
       this.grid.setAttribute('aria-rowcount', this.count + 1);
       this.body.style.height = this.count * ROW + 'px';
       this.slice.replaceChildren();
@@ -260,7 +264,7 @@ class TreePreview {
   constructor(view) {
     this.view = view;
     this.root = el('div', 'format-view format-tree');
-    this.search = search('搜索键名、路径或值');
+    this.search = search(uiText("format-preview.search-keyname-path-or-value"));
     this.info = el('span', 'format-view-info', { role: 'status' });
     this.body = el('div', 'f10-tree');
     this.open = new Set(['$']);
@@ -289,7 +293,7 @@ class TreePreview {
       this.render();
     } catch (error) {
       this.valid = false;
-      this.info.textContent = '语法错误';
+      this.info.textContent = uiText("format-preview.syntax-error");
       const [line, col] = await syntaxLocation(error, text).catch(() => [1, 1]);
       if (this.text === text && this.path === path && !this.valid) {
         showError(this.body, this.view, error.reason || error.message, line, col);
@@ -339,7 +343,7 @@ class TreePreview {
         }
       }
     }
-    this.info.textContent = query ? fmtInt(matched.size) + ' 个匹配' + (limited ? ' · 部分别名未展开，可输入完整路径' : '') : '';
+    this.info.textContent = query ? fmtInt(matched.size) + uiText("format-preview.a-match") + (limited ? uiText("format-preview.some-aliases-are-not-expanded-and-complete") : '') : '';
     this.body.replaceChildren();
     if (query && !matched.size) return;
     this.body.append(this.node(root, !!query, matched, branches));
@@ -354,11 +358,11 @@ class TreePreview {
     const row = el(items?.length ? 'summary' : 'div', 'f10-tree-row' + (matches.has(path) ? ' f10-tree-match' : ''));
     row.append(el('span', 'f10-tree-key', { text: key }),
       el('span', items ? 'f10-tree-count' : 'f10-tree-value', {
-        text: items ? (array ? '[' + items.length + ']' : '{' + items.length + '}') : cyclic ? '循环引用' : scalar(value),
+        text: items ? (array ? '[' + items.length + ']' : '{' + items.length + '}') : cyclic ? uiText("format-preview.loop-reference") : scalar(value),
       }));
-    const copy = button('复制路径', e => {
+    const copy = button(uiText("filetree.copy-path"), e => {
       e.preventDefault();
-      navigator.clipboard.writeText(path).then(() => toast('已复制路径'), () => toast('复制失败', { error: true }));
+      navigator.clipboard.writeText(path).then(() => toast(uiText("format-preview.copied-path")), () => toast(uiText("ai_setup.copy-failed"), { error: true }));
     });
     copy.title = path;
     row.append(copy);
@@ -369,7 +373,7 @@ class TreePreview {
     const add = () => {
       const list = el('div', 'f10-tree-children');
       let i = 0;
-      const more = button('显示更多', () => append());
+      const more = button(uiText("format-preview.show-more"), () => append());
       const append = () => {
         const end = Math.min(i + 200, visible.length);
         const part = document.createDocumentFragment();
@@ -402,7 +406,7 @@ let htmlSanitizer;
 class HtmlPreview {
   constructor() {
     this.root = el('div', 'format-view format-html');
-    this.frame = el('iframe', '', { title: '隔离 HTML 预览', sandbox: '', referrerpolicy: 'no-referrer' });
+    this.frame = el('iframe', '', { title: uiText("format-preview.separate-html-preview"), sandbox: '', referrerpolicy: 'no-referrer' });
     this.root.append(this.frame);
   }
 

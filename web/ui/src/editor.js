@@ -4,8 +4,11 @@
 // - 编辑器内部的换行统一是 \n。记下自上次保存以来的全部改动（ChangeSet），保存时没改动的地方逐字取原文，
 //   原来的换行符（CRLF / LF / 混合）原样保留，只有改动的地方用文件的换行符（PRD 原则 2：不改写源码）
 // - 查找替换由应用的查找栏驱动（find.js），这里提供 CodeMirror 搜索的接口；匹配高亮用 CodeMirror 自己的
+import { t as uiText } from './i18n.js';
 import { log } from './ipc.js';
 import { toast } from './util.js';
+import { settings } from './settings.js';
+import { bindings, conflicting } from './shortcuts.js';
 
 let CM = null;
 let loading = null;
@@ -38,10 +41,24 @@ const FONT_PX = 13;
 /** 查找时计数的上限（与阅读视图的查找一致） */
 const FIND_LIMIT = 10000;
 
+const editorCommands = {
+  undo: 'undo', redo: 'redo', selectOccurrence: 'selectNextOccurrence', moveLineUp: 'moveLineUp', moveLineDown: 'moveLineDown',
+  copyLineUp: 'copyLineUp', copyLineDown: 'copyLineDown', addCursorAbove: 'addCursorAbove', addCursorBelow: 'addCursorBelow',
+  indentSelection: 'indentSelection', deleteLine: 'deleteLine', selectLine: 'selectLine', matchingBracket: 'cursorMatchingBracket',
+  toggleComment: 'toggleComment', toggleBlockComment: 'toggleBlockComment', tabFocus: 'toggleTabFocusMode',
+  insertBlankLine: 'insertBlankLine', insertLineBreak: 'insertNewlineAndIndent', undoSelection: 'undoSelection', redoSelection: 'redoSelection',
+};
+const formatCommands = ['bold', 'italic', 'link', 'formatTable'];
+const cmKey = key => key.split('+').map((part, i, parts) => {
+  if (i < parts.length - 1) return part === 'Ctrl' ? 'Mod' : part;
+  if (['Up', 'Down', 'Left', 'Right'].includes(part)) return 'Arrow' + part;
+  return part === 'Space' ? 'Space' : part.length === 1 ? part.toLowerCase() : part;
+}).join('-');
+
 function build(m) {
   m.Vim.defineEx('write', 'w', (cm, params) => {
     if (params.line != null || params.argString?.trim()) {
-      toast('带文件名或范围的 Vim 保存命令暂不支持。请用“另存为”保存副本。', { error: true });
+      toast(uiText("editor.the-vim-saving-command-with-file-name"), { error: true });
       return;
     }
     cm.cm6.dom.dispatchEvent(new Event('postil-vim-save', { bubbles: true }));
@@ -126,7 +143,7 @@ function diffRange(cur, next) {
 function languageFor(kind, lang) {
   if (kind === 'markdown') {
     // 代码块按语言高亮（@codemirror/language-data 按需加载各语言）；开头的 front matter 按 YAML 高亮
-    return CM.yamlFrontmatter({ content: CM.markdown({ base: CM.markdownLanguage, codeLanguages: CM.languages }) });
+    return CM.yamlFrontmatter({ content: CM.markdown({ base: CM.markdownLanguage, codeLanguages: CM.languages, addKeymap: false }) });
   }
   if (lang === 'json') return CM.json();
   if (lang === 'yaml') return CM.yaml();
@@ -152,6 +169,8 @@ export class SourceEditor {
     this.roC = new CM.Compartment();
     this.zoomC = new CM.Compartment();
     this.langC = new CM.Compartment();
+    this.keyC = new CM.Compartment();
+    this.indentC = new CM.Compartment();
     /** 文档每变一次加一 */
     this.version = 0;
     this.flashT = 0;
@@ -182,14 +201,8 @@ export class SourceEditor {
       c.lineNumbers(), c.highlightActiveLineGutter(), c.highlightSpecialChars(), c.history(), c.drawSelection(), c.dropCursor(),
       c.EditorState.allowMultipleSelections.of(true), c.indentOnInput(), c.syntaxHighlighting(K.highlight), c.bracketMatching(),
       c.rectangularSelection(), c.crosshairCursor(), c.highlightActiveLine(), c.scrollPastEnd(),
-      c.keymap.of([
-        ...[['Mod-b', 'bold'], ['Mod-i', 'italic'], ['Mod-k', 'link']].map(([key, action]) =>
-          ({ key, run: () => this.format(action) })),
-        { key: 'Mod-d', run: c.selectNextOccurrence },
-        { key: 'Tab', run: v => this.cfg.kind === 'markdown' && c.indentList(v, false),
-          shift: v => this.cfg.kind === 'markdown' && c.indentList(v, true) },
-        ...c.defaultKeymap, ...c.historyKeymap, c.indentWithTab,
-      ]),
+      this.keyC.of(this.editKeymap()),
+      this.indentC.of(this.indentation()),
       c.search({ top: true, createPanel: () => ({ dom: document.createElement('div'), top: true }), scrollToMatch: (r) => c.EditorView.scrollIntoView(r, { y: 'center' }) }),
       K.flashField,
       this.wrapC.of(this.cfg.wrap ? c.EditorView.lineWrapping : []),
@@ -197,10 +210,53 @@ export class SourceEditor {
       this.zoomC.of(zoomTheme(this.cfg.zoom)),
       this.langC.of(languageFor(this.cfg.kind, this.cfg.lang)),
       K.theme,
-      c.EditorView.contentAttributes.of({ 'aria-label': '源码' }),
+      c.EditorView.contentAttributes.of({ 'aria-label': uiText("docview.source") }),
       c.EditorView.updateListener.of((u) => this.onUpdate(u)),
     ];
     return c.EditorState.create({ doc: String(text ?? ''), selection, extensions: ext });
+  }
+
+  indentation() {
+    const { indentSize, indentStyle } = settings.editor;
+    const size = indentSize || 4;
+    return [CM.EditorState.tabSize.of(indentStyle === 'tabs' ? size : 4), CM.indentUnit.of(indentStyle === 'tabs' ? '\t' : ' '.repeat(indentSize || 2))];
+  }
+
+  editKeymap() {
+    const ids = [...Object.keys(editorCommands), ...formatCommands, 'indent', 'outdent'];
+    this.keySignature = JSON.stringify(ids.map(id => bindings(id).filter(key => !conflicting(id, key))));
+    const stockHandlers = new Set([...Object.values(editorCommands).map(id => CM[id]), CM.indentMore, CM.indentLess, CM.selectParentSyntax]);
+    const configured = ids.flatMap(id => bindings(id).filter(key => !conflicting(id, key)).map(key => ({
+      key: cmKey(key), run: () => this.command(id, key),
+    })));
+    const backspace = { key: 'Backspace', run: () => this.cfg.kind === 'markdown' && CM.deleteMarkupBackward(this.view) };
+    return CM.keymap.of([...configured, backspace, ...CM.defaultKeymap, ...CM.historyKeymap].filter(entry => !stockHandlers.has(entry.run)));
+  }
+
+  applyPreferences() {
+    const effects = [];
+    const indentation = `${settings.editor.indentSize}/${settings.editor.indentStyle}`;
+    if (this.indentSignature !== indentation) {
+      this.indentSignature = indentation;
+      effects.push(this.indentC.reconfigure(this.indentation()));
+    }
+    const previous = this.keySignature;
+    const map = this.editKeymap();
+    if (previous !== this.keySignature) effects.push(this.keyC.reconfigure(map));
+    if (effects.length) this.view.dispatch({ effects });
+  }
+
+  command(id, key = '') {
+    if (formatCommands.includes(id)) {
+      return this.format(id) || (id === 'italic' && this.cfg.kind !== 'markdown' && CM.selectParentSyntax(this.view));
+    }
+    if (id === 'indent' || id === 'outdent') {
+      const outdent = id === 'outdent';
+      if ((!key || key.endsWith('Tab')) && this.cfg.kind === 'markdown' && CM.indentList(this.view, outdent)) return true;
+      return (outdent ? CM.indentLess : CM.indentMore)(this.view);
+    }
+    if (id === 'insertLineBreak' && key !== 'Shift+Enter' && this.cfg.kind === 'markdown' && CM.insertNewlineContinueMarkup(this.view)) return true;
+    return editorCommands[id] ? CM[editorCommands[id]](this.view) : false;
   }
 
   onUpdate(u) {
@@ -211,7 +267,7 @@ export class SourceEditor {
           if (this.changes) this.changes = this.changes.compose(tr.changes);
         } catch (e) {
           // 不应发生；万一对不上，保存时整篇按文件的换行符输出（内容不会错）
-          log('error', `编辑器改动记录对不上：${e}`);
+          log('error', uiText("editor.the-editor-s-change-record-does-not", e));
           this.changes = null;
         }
         if (this.pending) {
@@ -328,7 +384,7 @@ export class SourceEditor {
     const text = out.join('');
     // 核对：还原出的全文统一换行后必须和编辑器里的一致；万一不一致，整篇按文件的换行符输出（内容不会错）
     if (text.replace(/\r\n?/g, '\n') !== doc.toString()) {
-      log('error', '保存时按原文还原换行符失败，改为整篇统一换行');
+      log('error', uiText("editor.revert-line-breaks-as-originals-failed-to"));
       return doc.sliceString(0, doc.length, sep);
     }
     return text;

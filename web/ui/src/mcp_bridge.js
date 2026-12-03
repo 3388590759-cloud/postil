@@ -2,6 +2,7 @@
 // - readerContext：当前打开文档、视图模式、可见行范围、所属标题、选中文本与激活批注
 // - commentLocs：阅读视图中实时重新定位的批注位置表（Comments.aiLocs）
 // - validateRender：纯内存中调用 Mermaid / KaTeX 解析校验，不改动当前阅读视图 DOM
+import { t as uiText } from './i18n.js';
 import { invoke } from './ipc.js';
 import { markdownHeadings } from './render.js';
 
@@ -126,15 +127,15 @@ export async function handleMcpRequest(req, { mgr, activeView }) {
       const deadline = performance.now() + 3500;
       let tab;
       while (!(tab = mgr.byPath(t.path))?.view?.data) {
-        if (tab?.view?.error || performance.now() >= deadline) throw Error('文档尚未加载');
+        if (tab?.view?.error || performance.now() >= deadline) throw Error(uiText("mcp_bridge.document-not-loaded"));
         await new Promise(resolve => setTimeout(resolve, 20));
       }
-      if (tab !== mgr.active()) throw Error('目标标签已切换');
+      if (tab !== mgr.active()) throw Error(uiText("mcp_bridge.target-tag-changed"));
       const v = tab.view;
       if (t.mode) v.setMode(t.mode);
       if (t.line != null) mgr.jumpTo(tab, t.line);
-      if (t.heading && !v.jumpToHeading(t.heading)) throw Error('找不到指定标题');
-      if (t.commentId && !await v.jumpToComment(t.commentId)) throw Error('找不到指定批注');
+      if (t.heading && !v.jumpToHeading(t.heading)) throw Error(uiText("mcp_bridge.could-not-find-specified-title"));
+      if (t.commentId && !await v.jumpToComment(t.commentId)) throw Error(uiText("mcp_bridge.cannot-find-specified-comment"));
       result = { located: true };
     } else if (req.kind === 'commentLocs') {
       const tab = req.path ? mgr.byPath(req.path) : null;

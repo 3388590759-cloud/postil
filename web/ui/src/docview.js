@@ -2,6 +2,7 @@
 // 链接、双击跳源码、图表懒渲染与看大图、大文档保护；
 // 源码编辑（F3）：编辑器按需创建，未保存状态、保存、编码与换行转换、崩溃恢复备份、分屏同步；
 // 批注（F4）：每个视图一个 Comments（comments.js），批注栏放在阅读视图里
+import { diagnosticText, t as uiText } from './i18n.js';
 import { invoke, log } from './ipc.js';
 import { el, esc, basename, dirname, debounce, toast, visibleText, linkTip, openDetails } from './util.js';
 import { documentAnchor, markdownHeadings, renderDocument, updatePlainTableRows, toLocalPath, splitHash, slugify } from './render.js';
@@ -11,7 +12,7 @@ import { diagramAction } from './health.js';
 import { LineMap, flash } from './linemap.js';
 import { openLightbox, closeLightboxOf, refreshLightbox } from './lightbox.js';
 import { SourceEditor, loadEditor, dominantEol } from './editor.js';
-import { formatToolbar, pasteIntoEditor } from './editor-tools.js';
+import { formatToolbar, pasteIntoEditor, updateFormatHints } from './editor-tools.js';
 import { SplitSync } from './sync.js';
 import { saveView } from './save.js';
 import { settings } from './settings.js';
@@ -110,7 +111,7 @@ export class DocView {
     this.el = el('section', 'doc');
     // 源码编辑器（CodeMirror）挂在这里，第一次进入源码或分屏时才创建
     this.src = el('div', 'pane pane-source', { tabindex: '-1' });
-    this.srcMsg = el('div', 'src-msg', { text: '正在打开编辑器…' });
+    this.srcMsg = el('div', 'src-msg', { text: uiText("docview.opening-editor") });
     this.src.append(this.srcMsg);
     this.src.addEventListener('postil-vim-save', () => this.save());
     this.src.addEventListener('paste', e => {
@@ -121,7 +122,7 @@ export class DocView {
       e.stopPropagation();
       pasteIntoEditor(this, files);
     }, true);
-    this.read = el('div', 'pane pane-read', { tabindex: '-1' });
+    this.read = el('div', 'pane pane-read', { tabindex: '0', 'aria-label': uiText("docview.document-reading-area") });
     this.content = el('article', 'content');
     this.read.append(this.content);
     // 恢复未保存内容等提示，浮在文档顶部
@@ -230,6 +231,7 @@ export class DocView {
     this.ro.observe(this.content);
     this.ro.observe(this.read);
     this.content.addEventListener('click', (e) => this.onClick(e));
+    this.content.addEventListener('keydown', (e) => this.onReaderKey(e));
     this.content.addEventListener('dblclick', (e) => this.onDblClick(e));
     this.content.addEventListener('mouseover', (e) => this.onHover(e));
     this.content.addEventListener('mouseout', (e) => { if (e.target.closest('a[href]')) linkTip(null); });
@@ -421,7 +423,7 @@ export class DocView {
         if (this.externalDismissed !== 'deleted') this.showExternalBanner();
         this.hooks.status(this);
         // 要丢弃的修改还没丢：文件不在了，草稿和备份都留着，保存时可以重新创建
-        if (discard) toast('磁盘上已经没有这个文件，未保存的修改已保留：可以保存来重新创建，或另存为', { error: true, ms: 5000 });
+        if (discard) toast(uiText("docview.this-file-is-no-longer-available-on"), { error: true, ms: 5000 });
         return false;
       }
       if (res.status === 'changed') {
@@ -434,7 +436,7 @@ export class DocView {
           this.externalErr = null;
           if (!this.externalDismissed || this.externalDismissed !== this.externalHash) this.showExternalBanner();
           this.hooks.status(this);
-          if (force) toast('重新加载期间有新的输入，已保留，没有重新加载', { ms: 4000 });
+          if (force) toast(uiText("docview.new-input-during-reloading-retained-not-reloaded"), { ms: 4000 });
           return false;
         }
         if (!force && !nowAuto) {
@@ -449,7 +451,7 @@ export class DocView {
         if (res.doc) {
           this.applyExternalDoc(res.doc, { detectRemoved: reason !== 'peer-save' && reason !== 'welcome-reset' });
           updated = true;
-          if (reason !== 'peer-save') await this.hooks.settingsReloaded?.(path, reason);
+          if (reason === 'manual') await this.hooks.settingsReloaded?.(path, reason);
           // 编辑器已换成磁盘内容、备份已删：剩下重开本轮已应用但没落盘的修改建议
           if (discard) await this.discard();
         } else {
@@ -460,14 +462,14 @@ export class DocView {
     } catch (e) {
       if (this.disposed || this.tab.path !== path || mySeq !== this.reloadSeq) return false;
       const msg = String(e);
-      log('error', `外部重载失败（${path}）：${msg}`);
+      log('error', uiText("docview.could-not-reload-the-file-1-2", path, msg));
       // 保留当前显示的正文，不清空成错误页
       if (this.data) {
         this.externalState = 'error';
         this.externalErr = msg;
         this.hooks.status(this);
       }
-      if (force) toast(`重新加载失败：${msg}`, { error: true, ms: 5000 });
+      if (force) toast(uiText("docview.reloading-failed-1", msg), { error: true, ms: 5000 });
     } finally {
       this.reloading = false;
       const next = this.reloadQueued;
@@ -599,22 +601,22 @@ export class DocView {
     const name = basename(this.tab.path);
     if (this.externalState === 'modified') {
       this.showBanner(
-        `“${name}”已被其他程序修改，你有未保存的修改。`,
+        uiText("docview.1-has-been-modified-by-another-program", name),
         [
-          { act: 'save', label: '对比并合并…' },
-          { act: 'reload', label: '放弃修改并重载' },
-          { act: 'dismiss', label: '忽略' },
+          { act: 'save', label: uiText("docview.compare-merge") },
+          { act: 'reload', label: uiText("docview.unmodify-reload") },
+          { act: 'dismiss', label: uiText("docview.ignore") },
         ],
         'external',
       );
     } else if (this.externalState === 'deleted') {
       this.showBanner(
         this.dirty
-          ? `“${name}”已被外部删除或移走，你有未保存的修改。`
-          : `“${name}”已被外部删除或移走，当前显示的是删除前的内容。`,
+          ? uiText("docview.1-has-been-deleted-or-removed-externally", name)
+          : uiText("docview.1-has-been-deleted-or-removed-from", name),
         [
-          this.dirty ? { act: 'save', label: '保存处理' } : { act: 'saveas', label: '另存为…' },
-          { act: 'dismiss', label: '忽略' },
+          this.dirty ? { act: 'save', label: uiText("docview.save-processes") } : { act: 'saveas', label: uiText("docview.save-as") },
+          { act: 'dismiss', label: uiText("docview.ignore") },
         ],
         'external',
       );
@@ -655,14 +657,14 @@ export class DocView {
     if (this.error) {
       this.clearFormatPreview();
       this.el.dataset.kind = 'error';
-      this.content.innerHTML = `<div class="doc-error"><h2>无法打开这个文件</h2><p>${esc(this.error)}</p><p class="doc-error-path">${esc(this.tab.path)}</p></div>`;
+      this.content.innerHTML = uiText("docview.could-not-open-this-file-1-2", esc(diagnosticText(this.error)), esc(this.tab.path));
       const replacement = this.hooks.portableReplacement?.(this);
       if (replacement) {
-        const btn = el('button', 'doc-banner-btn', { type: 'button', text: '打开当前便携包中的 ' + replacement.target });
+        const btn = el('button', 'doc-banner-btn', { type: 'button', text: uiText("docview.opens-the-current-portable-package") + replacement.target });
         btn.addEventListener('click', replacement.open);
         this.content.firstElementChild.append(btn);
       }
-      this.srcMsg.textContent = '无法打开这个文件';
+      this.srcMsg.textContent = uiText("docview.could-not-open-this-file");
       this.stats = null;
       this.afterContent();
       return;
@@ -696,7 +698,7 @@ export class DocView {
     let anchorEl = null;
     if (this.tab.anchor) {
       anchorEl = this.findAnchor(this.tab.anchor);
-      if (!anchorEl && this.visible() && !this.gated) toast('找不到锚点：' + this.tab.anchor);
+      if (!anchorEl && this.visible() && !this.gated) toast(uiText("docview.no-anchor-found") + this.tab.anchor);
       this.tab.anchor = null;
       // 先展开折叠块，行号定位才量得到位置
       if (anchorEl && openDetails(anchorEl)) this.map.invalidate();
@@ -767,6 +769,14 @@ export class DocView {
     this.wikiPending = false;
     this.map.invalidate();
     this.markLayout();
+    for (const node of this.content.querySelectorAll('img, .mermaid-block, table')) {
+      // Figures and tables need a focusable target for opening or annotating them by keyboard.
+      if (node.closest('a,button') || node.closest('.chart-hits')) continue;
+      node.tabIndex = 0;
+      if (!node.hasAttribute('aria-label')) {
+        node.setAttribute('aria-label', node.getAttribute('alt') || (node.matches('table') ? uiText("docview.table-press-enter-for-actions") : uiText("docview.image-or-diagram-press-enter-to-view")));
+      }
+    }
     this.watchDiagrams();
     this.computeStats();
     this.renderSeq++;
@@ -789,8 +799,8 @@ export class DocView {
 
   gateEl() {
     const box = el('div', 'doc-gate');
-    box.innerHTML = `<h2>这份文档比较大</h2><p>文件有 ${esc(fmtMB(this.data.size))}，超过 ${fmtMB(LARGE_DOC)}。完整渲染可能要几秒，阅读时也可能卡顿。</p>` +
-      '<div class="doc-gate-acts"><button type="button" class="start-btn" data-act="source">只看源码</button><button type="button" class="start-btn" data-act="render">仍然渲染</button></div>';
+    box.innerHTML = uiText("docview.large-document-this-file-is-1-above", esc(fmtMB(this.data.size)), fmtMB(LARGE_DOC)) +
+      uiText("docview.open-source-render-anyway");
     return box;
   }
 
@@ -884,7 +894,7 @@ export class DocView {
         const r = svg.getBoundingClientRect();
         const natural = parseFloat(svg.getAttribute('width')) || 0;
         // 正文的 zoom 也算进来：r 是缩放后的大小，自然宽度要乘上同样的缩放比例再比
-        const zoom = this.tab.zoom || 1;
+        const zoom = this.documentZoom();
         big = r.height > vh * TALL_DIAGRAM || (natural > 0 && r.width < natural * zoom * SMALL_DIAGRAM);
       }
       b.classList.toggle('mm-tall', big);
@@ -905,8 +915,8 @@ export class DocView {
         return this.editor;
       })().catch((e) => {
         this.editorP = null;
-        log('error', `编辑器加载失败：${(e && e.stack) || e}`);
-        this.srcMsg.textContent = '编辑器加载失败';
+        log('error', uiText("docview.could-not-load-the-editor-1", (e && e.stack) || e));
+        this.srcMsg.textContent = uiText("docview.editor-loading-failed");
         return null;
       });
     }
@@ -924,7 +934,7 @@ export class DocView {
       readOnly: this.isReadonly(),
       wrap: settings.editor.wordWrap,
       vim: settings.editor.vim,
-      zoom: this.tab.zoom || 1,
+      zoom: this.documentZoom(),
       hooks: {
         change: () => this.onEdited(),
         cursor: () => { this.sync.cursorMoved(); this.hooks.cursor && this.hooks.cursor(this); },
@@ -998,8 +1008,29 @@ export class DocView {
   applySettings() {
     if (this.editor) this.editor.setWrap(settings.editor.wordWrap);
     this.editor?.setVim(settings.editor.vim);
+    this.editor?.applyPreferences();
+    if (this.appliedZoom !== this.documentZoom()) {
+      const line = this.data ? this.currentLine() : 0;
+      this.applyZoom();
+      this.editor?.setZoom(this.documentZoom());
+      this.map.invalidate();
+      if (this.data) this.scrollToLine(line);
+    }
+    this.el.classList.toggle('hide-changes', !settings.follow.highlight);
     this.updateToolbar();
     if (settings.editor.autoSave !== 'afterDelay') clearTimeout(this.autoTimer);
+  }
+
+  refreshCopy({ languageChanged }) {
+    if (languageChanged) {
+      this.read.setAttribute('aria-label', uiText("docview.document-reading-area"));
+      this.editor?.view.contentDOM.setAttribute('aria-label', uiText("docview.source"));
+      this.toolbar?.remove();
+      this.toolbar = null;
+      this.updateToolbar();
+    }
+    if (this.error || (languageChanged && this.gated)) this.render();
+    else if (this.data && !this.gated) this.update();
   }
 
   updateToolbar() {
@@ -1008,7 +1039,10 @@ export class DocView {
       this.toolbar = formatToolbar(this);
       this.src.prepend(this.toolbar);
     }
-    if (this.toolbar) this.toolbar.hidden = !show;
+    if (this.toolbar) {
+      this.toolbar.hidden = !show;
+      updateFormatHints(this.toolbar);
+    }
   }
 
   isReadonly() { return !!(this.data?.readonly || this.textControls?.readonly); }
@@ -1030,7 +1064,7 @@ export class DocView {
 
   format(action) {
     if (!this.editor || this.editor.cfg.readOnly || this.editor.cfg.kind !== 'markdown') return;
-    if (!this.editor.format(action) && action === 'formatTable') toast('请将光标放在要对齐的 Markdown 表格里');
+    if (!this.editor.format(action) && action === 'formatTable') toast(uiText("docview.please-place-the-cursor-at-markdown-cogre"));
     this.editor.focus();
   }
 
@@ -1175,7 +1209,7 @@ export class DocView {
   async writeBackup() {
     if (!this.dirty || !this.editor || !this.data) return null;
     // 恢复提示还没处理：备份文件里是上次异常退出留下的内容，不能被新的输入覆盖
-    if (this.pendingBackup) return '这个标签有待处理的恢复提示，请先选择“恢复”或“丢弃”';
+    if (this.pendingBackup) return uiText("docview.the-recovery-hint-for-this-label-to");
     const ver = `${this.editor.version}:${this.eolOverride || ''}`;
     if (ver === this.backupVer) return null;
     this.backupVer = ver;
@@ -1187,7 +1221,7 @@ export class DocView {
       this.backupVer = null;
       // 备份文件写不进去时 Rust 的消息已带“写备份失败：”
       const msg = String(e);
-      log('error', msg.startsWith('写备份失败') ? msg : `写备份失败：${msg}`);
+      log('error', msg.startsWith('写备份失败') ? msg : uiText("docview.writing-backup-failed-1", msg));
       return msg;
     }
     if (!this.dirty) this.dropBackup();
@@ -1250,9 +1284,9 @@ export class DocView {
     if (from && b.id === from) { await this.applyBackup(b); return; }
     this.pendingBackup = b;
     this.showBanner(this.data
-      ? `上次异常退出时，这个文件有未保存的修改（${fmtTime(b.at)}）。`
-      : `文件已经不在了。上次异常退出时，它有未保存的修改（${fmtTime(b.at)}），恢复后可以另存为。`,
-    [{ act: 'restore', label: '恢复' }, { act: 'drop', label: '丢弃' }]);
+      ? uiText("docview.this-file-has-unsaved-changes-1-at", fmtTime(b.at))
+      : uiText("docview.the-file-is-no-longer-available-last", fmtTime(b.at)),
+    [{ act: 'restore', label: uiText("docview.reset") }, { act: 'drop', label: uiText("docview.discard") }]);
   }
 
   /** 把备份的内容放进编辑器（可以撤销），记为未保存 */
@@ -1336,9 +1370,9 @@ export class DocView {
         let discard = false;
         if (this.dirty) {
           const r = await choose({
-            title: '放弃修改并重新加载？',
-            message: `“${basename(this.tab.path)}”有未保存的修改。重新加载会丢弃这些修改，改用磁盘上的最新版本。`,
-            buttons: [{ id: 'go', label: '丢弃修改并重载', danger: true }, { id: 'cancel', label: '取消', primary: true }],
+            title: uiText("docview.unmodify-and-reload"),
+            message: uiText("docview.1-has-unsaved-changes-reloading-will-discard", basename(this.tab.path)),
+            buttons: [{ id: 'go', label: uiText("docview.discard-changes-and-reload"), danger: true }, { id: 'cancel', label: uiText("ai_cli.cancel"), primary: true }],
             cancel: 'cancel',
           });
           if (r !== 'go' || this.disposed) return;
@@ -1357,7 +1391,7 @@ export class DocView {
     this.pendingBackup = null;
     if (act === 'restore') {
       await this.applyBackup(b);
-      toast('已恢复未保存的修改');
+      toast(uiText("docview.restored-unsaved-changes"));
     } else {
       // 等旧备份删掉再补写：提示期间的输入没进备份（删除晚到会删掉刚写的新备份）
       await invoke('backup_remove', { id: b.id }).catch(() => {});
@@ -1567,7 +1601,12 @@ export class DocView {
     this.hooks.status(this);
   }
 
-  applyZoom() { this.el.style.setProperty('--zoom', String(this.tab.zoom || 1)); }
+  documentZoom() { return (this.tab.zoom || 1) * (settings.appearance.documentScale || 100) / 100; }
+
+  applyZoom() {
+    this.appliedZoom = this.documentZoom();
+    this.el.style.setProperty('--zoom', String(this.appliedZoom));
+  }
 
   setZoom(z) {
     z = Math.round(Math.min(3, Math.max(0.5, z)) * 10) / 10;
@@ -1575,7 +1614,7 @@ export class DocView {
     const line = this.currentLine();
     this.tab.zoom = z;
     this.applyZoom();
-    if (this.editor) this.editor.setZoom(z);
+    if (this.editor) this.editor.setZoom(this.documentZoom());
     this.map.invalidate();
     this.scrollToLine(line);
     this.hooks.changed(this, true);
@@ -1598,6 +1637,20 @@ export class DocView {
     const cjk = (text.match(CJK_RE) || []).length;
     const words = (text.replace(CJK_RE, ' ').match(WORD_RE) || []).length;
     this.stats = { chars: cjk + words, minutes: Math.max(1, Math.round(cjk / 400 + words / 200)) };
+  }
+
+  onReaderKey(e) {
+    if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey || !['Enter', ' '].includes(e.key)) return;
+    const figure = e.target;
+    if (!figure.matches('img, .mermaid-block, table') || !this.content.contains(figure)) return;
+    e.preventDefault();
+    if (figure.matches('table')) {
+      const bounds = figure.getBoundingClientRect();
+      figure.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: bounds.left, clientY: bounds.top }));
+      return;
+    }
+    const line = this.lineOfFigure(figure);
+    openLightbox(figure, line == null ? { owner: this } : { owner: this, onSource: () => this.revealSource(line) });
   }
 
   // ---------- 链接、按钮、图片和图表 ----------
@@ -1625,9 +1678,9 @@ export class DocView {
     if (copy) {
       const code = copy.closest('.code-block')?.querySelector('pre code');
       navigator.clipboard.writeText(code ? code.textContent : '').then(() => {
-        copy.textContent = '已复制';
-        setTimeout(() => { copy.textContent = '复制'; }, 1200);
-      }, () => toast('复制失败', { error: true }));
+        copy.textContent = uiText("comments.copied");
+        setTimeout(() => { copy.textContent = uiText("ai_setup.copy"); }, 1200);
+      }, () => toast(uiText("ai_setup.copy-failed"), { error: true }));
       return;
     }
     const a = e.target.closest('a');
@@ -1701,7 +1754,7 @@ export class DocView {
       return;
     }
     if (/^(https?:|mailto:)/i.test(href)) {
-      invoke('open_external', { url: href }).catch((err) => toast(String(err), { error: true }));
+      invoke('open_uri', { url: href }).catch((err) => toast(String(err), { error: true }));
       return;
     }
     // 自定义协议（vscode:、obsidian: 等）：确认后交给系统里注册的程序（§6.3）
@@ -1712,7 +1765,7 @@ export class DocView {
     }
     const [p, h] = splitHash(href);
     const local = toLocalPath(p, dirname(this.tab.path));
-    if (!local) { toast('不支持的链接：' + href, { error: true }); return; }
+    if (!local) { toast(uiText("docview.unsupported-links") + href, { error: true }); return; }
     if (isDocPath(local)) {
       this.hooks.openDoc(local, h);
     } else {
@@ -1738,7 +1791,7 @@ export class DocView {
     const href = a.getAttribute('href').trim();
     let tip = href;
     try { tip = decodeURI(href); } catch { /* 保留原样 */ }
-    if (href.startsWith('#')) tip = '本页 · ' + tip;
+    if (href.startsWith('#')) tip = uiText("docview.page") + tip;
     else if (!/^(https?:|mailto:)/i.test(href) && !(URI_SCHEME.test(href) && !ABS_LOCAL.test(href))) {
       const local = toLocalPath(splitHash(href)[0], dirname(this.tab.path));
       if (local) tip = local + (splitHash(href)[1] ? '#' + splitHash(href)[1] : '');
@@ -1758,7 +1811,7 @@ export class DocView {
     if (!target) {
       let raw = id;
       try { raw = decodeURIComponent(id); } catch { /* 保留原样 */ }
-      toast('找不到锚点：' + raw);
+      toast(uiText("docview.no-anchor-found") + raw);
       return;
     }
     this.goToElement(target);

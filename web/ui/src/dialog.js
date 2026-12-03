@@ -1,6 +1,7 @@
 // 页面内的模态对话框：询问保存、保存冲突、确认、输入行号，以及帮助 / 快捷键一览 / 关于与隐私等结构化对话框。
 // 不用系统对话框：样式和应用一致，端到端测试也能经 CDP 操作（系统对话框会挡住自动化测试）。
 // 同一时间只显示一个，后来的排队；Enter 选主按钮，Esc 选取消
+import { diagnosticText, t as uiText } from './i18n.js';
 import { el } from './util.js';
 
 let queue = Promise.resolve();
@@ -40,8 +41,8 @@ function show(opts, resolve) {
   const cls = 'dlg' + (opts.wide ? ' wide' : '') + (opts.kind ? ` dlg-${opts.kind}` : '');
   const box = el('div', cls, { role: 'dialog', 'aria-modal': 'true', 'aria-label': opts.title || '' });
   if (opts.title) box.append(el('h2', 'dlg-title', { text: opts.title }));
-  if (opts.message) box.append(el('p', 'dlg-msg', { text: opts.message }));
-  if (opts.detail) box.append(el('p', 'dlg-detail', { text: opts.detail }));
+  if (opts.message) box.append(el('p', 'dlg-msg', { text: diagnosticText(opts.message) }));
+  if (opts.detail) box.append(el('p', 'dlg-detail', { text: diagnosticText(opts.detail) }));
   let bodyWrap = null;
   if (opts.body) {
     bodyWrap = el('div', 'dlg-body', { tabindex: '0' });
@@ -60,7 +61,7 @@ function show(opts, resolve) {
   }
   let checking = false;
   const row = el('div', 'dlg-btns');
-  const buttons = opts.buttons || [{ id: 'ok', label: '确定', primary: true }];
+  const buttons = opts.buttons || [{ id: 'ok', label: uiText("dialog.ok"), primary: true }];
   for (const b of buttons) {
     const btn = el('button', 'dlg-btn' + (b.primary ? ' primary' : '') + (b.danger ? ' danger' : ''), {
       type: 'button', 'data-id': b.id, text: b.label,
@@ -79,7 +80,7 @@ function show(opts, resolve) {
     if (!cur || checking) return;
     const value = input ? input.value : undefined;
     if (input && id === primary.id && opts.input.validate) {
-      const bad = (msg) => { err.textContent = msg; input.focus(); if (!multi) input.select(); };
+      const bad = (msg) => { err.textContent = diagnosticText(msg); input.focus(); if (!multi) input.select(); };
       const msg = opts.input.validate(value);
       if (msg && typeof msg.then === 'function') {
         // 异步检查（例如交给 Rust 检查模板）：检查完再关
@@ -103,6 +104,7 @@ function show(opts, resolve) {
 
   function onKey(e) {
     if (e.isComposing) return;
+    if (opts.onKey?.(e)) { e.preventDefault(); e.stopPropagation(); return; }
     const f = document.activeElement;
     const inField = !!(f && box.contains(f) && f.matches('input, textarea, select'));
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(cancel); return; }
@@ -121,11 +123,13 @@ function show(opts, resolve) {
     }
     if (e.key === 'Tab') {
       // 焦点留在对话框里
-      const items = [...box.querySelectorAll('a[href], summary, select:not(:disabled), input:not(:disabled), textarea:not(:disabled), button:not(:disabled), [tabindex="0"]')];
+      const items = [...box.querySelectorAll('a[href], summary, select:not(:disabled), input:not(:disabled), textarea:not(:disabled), button:not(:disabled), [tabindex="0"]')]
+        .filter(item => item.getClientRects().length && getComputedStyle(item).visibility === 'visible' && item.tabIndex >= 0);
       if (!items.length) return;
       const i = items.indexOf(f);
       e.preventDefault();
-      items[(i + (e.shiftKey ? -1 : 1) + items.length) % items.length].focus();
+      const next = i < 0 ? (e.shiftKey ? items.length - 1 : 0) : (i + (e.shiftKey ? -1 : 1) + items.length) % items.length;
+      items[next].focus();
       return;
     }
     // 结构化长对话框允许键盘滚动内容（同时阻止按键漏到底层文档）
@@ -154,7 +158,9 @@ function show(opts, resolve) {
   document.addEventListener('keydown', onKey, true);
   cur = { opts, finish, box };
   document.body.append(mask);
-  if (input) { input.focus(); if (multi) input.setSelectionRange(0, 0); else input.select(); }
+  const initial = opts.focus && box.querySelector(opts.focus);
+  if (initial) initial.focus();
+  else if (input) { input.focus(); if (multi) input.setSelectionRange(0, 0); else input.select(); }
   else {
     const pbtn = row.querySelector(`[data-id="${CSS.escape(primary.id)}"]`);
     if (pbtn) pbtn.focus();

@@ -6,10 +6,10 @@ import {
   appearance, onAppearance, forceScheme, THEMES, SCHEMES, WIDTH_PRESETS, WIDTH_MIN, WIDTH_MAX, WIDTH_DEFAULT, themeLabel, schemeLabel,
   customCssError, refreshCustomCss,
 } from './appearance.js';
-import { showMenu, closeMenu } from './menu.js';
+import { showMenu, closeMenu, menuOpen } from './menu.js';
 import { Sidebar } from './sidebar.js';
 import { FindBar } from './find.js';
-import { lightboxKey, lightboxOpen, lightboxState, closeLightbox, copyImage, useClipboard } from './lightbox.js';
+import { lightboxKey, lightboxCommand, lightboxOpen, lightboxState, closeLightbox, copyImage, useClipboard } from './lightbox.js';
 import { ask, choose, dialogOpen, dialogState, answerDialog } from './dialog.js';
 import { mergeOpen, mergeState, mergeAct, notifyMergeDiskChanged } from './merge.js';
 import { settings, refreshSettings, onSettings, setSettings } from './settings.js';
@@ -21,6 +21,7 @@ import { VERSION } from './version.js';
 import { ui as cmtUi, onComments, authorName, useTextClipboard } from './comments.js';
 import { clearPaint, setStatus, onStatus, WIDE_MIN } from './rail.js';
 import { Composer, elementAt } from './composer.js';
+import { diagramTargets } from './chart-elements.js';
 import { reviewMenu, openReview, templateDialog, storageMenu } from './handoff.js';
 import { runAi, manageTemplates } from './ai_cli.js';
 import { useReveal } from './filetree.js';
@@ -36,11 +37,16 @@ import { showHealth } from './health.js';
 import { ReadingView, readingAvailable } from './reading.js';
 import { ReadingSpeech } from './reading-speech.js';
 import { refreshMermaidPalette } from './mermaid.js';
+import { bindingIssues, bindings, commands, matchesShortcut, shortcutFor, shortcutHint } from './shortcuts.js';
+import { settingsPanel } from './settings-panel.js';
+import { commandPalette } from './palette.js';
+import { layoutOptions } from './export-layout.js';
+import { diagnosticText, getLanguage, t as uiText } from './i18n.js';
 
 const foundFiles = new Map();
 let noticePath = null;
 let noticeTimer = 0;
-const MODE_NAMES = { read: '阅读', source: '源码', split: '分屏' };
+const MODE_NAMES = { get read() { return uiText("main.reading"); }, get source() { return uiText("docview.source"); }, get split() { return uiText("main.split"); } };
 let init = null;
 const reading = new ReadingView(() => sidebar.updateVisited());
 const speech = new ReadingSpeech();
@@ -124,17 +130,17 @@ function setAppearance(patch, msg) {
 
 async function widthDialog() {
   const r = await ask({
-    title: '正文宽度', message: `正文最大宽度，单位像素（${WIDTH_MIN}–${WIDTH_MAX}，默认 ${WIDTH_DEFAULT}）。窗口比它窄时正文跟着窗口变窄。`,
+    title: uiText("main.text-width"), message: uiText("main.the-text-has-the-maximum-width-in", WIDTH_MIN, WIDTH_MAX, WIDTH_DEFAULT),
     input: {
       value: String(appearance.width),
       validate: (s) => {
         const n = Number(s.trim());
-        return /^\d+$/.test(s.trim()) && n >= WIDTH_MIN && n <= WIDTH_MAX ? '' : `请输入 ${WIDTH_MIN} 到 ${WIDTH_MAX} 之间的整数`;
+        return /^\d+$/.test(s.trim()) && n >= WIDTH_MIN && n <= WIDTH_MAX ? '' : uiText("main.enter-the-integer-number-between-1-and", WIDTH_MIN, WIDTH_MAX);
       },
     },
-    buttons: [{ id: 'ok', label: '确定', primary: true }, { id: 'cancel', label: '取消' }], cancel: 'cancel',
+    buttons: [{ id: 'ok', label: uiText("dialog.ok"), primary: true }, { id: 'cancel', label: uiText("ai_cli.cancel") }], cancel: 'cancel',
   });
-  if (r.id === 'ok') setAppearance({ contentWidth: Number(r.value.trim()) }, `正文宽度：${Number(r.value.trim())}px`);
+  if (r.id === 'ok') setAppearance({ contentWidth: Number(r.value.trim()) }, uiText("main.document-width-1-px", Number(r.value.trim())));
 }
 
 async function fontDialog() {
@@ -144,10 +150,10 @@ async function fontDialog() {
     choices.append(el('option', '', { value: family }));
   }
   body.append(choices);
-  const fields = [['bodyFont', '正文字体'], ['headingFont', '标题字体'], ['codeFont', '代码字体']].map(([key, text]) => {
+  const fields = [['bodyFont', uiText("main.body-font")], ['headingFont', uiText("main.heading-font")], ['codeFont', uiText("main.code-font")]].map(([key, text]) => {
     const label = el('label', 'appearance-font-field', { text });
     const input = el('input', 'dlg-input', {
-      type: 'text', list: choices.id, placeholder: '跟随主题', autocomplete: 'off', spellcheck: 'false', maxlength: '120',
+      type: 'text', list: choices.id, placeholder: uiText("main.use-theme-default"), autocomplete: 'off', spellcheck: 'false', maxlength: '120',
     });
     const initial = settings.appearance[key];
     input.value = initial;
@@ -156,9 +162,9 @@ async function fontDialog() {
     return { key, input, initial };
   });
   const action = await choose({
-    kind: 'appearance-fonts', title: '字体',
-    message: '可使用内置字体或输入本机字体名称。留空时跟随主题。', body,
-    buttons: [{ id: 'cancel', label: '取消' }, { id: 'ok', label: '保存', primary: true }],
+    kind: 'appearance-fonts', title: uiText("main.fonts"),
+    message: uiText("main.you-can-use-an-inline-font-or"), body,
+    buttons: [{ id: 'cancel', label: uiText("ai_cli.cancel") }, { id: 'ok', label: uiText("ai_cli.save"), primary: true }],
   });
   if (action !== 'ok') return;
   const patch = {};
@@ -166,28 +172,28 @@ async function fontDialog() {
     const value = input.value.trim();
     if (value !== initial) patch[key] = value;
   }
-  if (Object.keys(patch).length) await setAppearance(patch, '字体设置已保存');
+  if (Object.keys(patch).length) await setAppearance(patch, uiText("main.font-settings-saved"));
 }
 
 async function customCssDialog() {
   const path = settings.appearance.customCss;
   const result = await ask({
-    kind: 'custom-css', title: '自定义 CSS',
-    message: '指定一个 UTF-8 CSS 文件。保存该文件后，样式会自动刷新。相对路径以 Postil 数据目录为起点。',
+    kind: 'custom-css', title: uiText("main.custom-css"),
+    message: uiText("main.specifies-a-utf-8-css-file-the"),
     detail: customCssError(),
     input: {
-      value: path, placeholder: '文件路径，例如 theme.css',
+      value: path, placeholder: uiText("main.file-path-e-g-theye-cs"),
       validate: async value => {
         try { await setSettings({ appearance: { customCss: value.trim() } }); return ''; }
         catch (e) { return String(e); }
       },
     },
     buttons: [
-      { id: 'clear', label: '停用', disabled: !path }, { id: 'browse', label: '选择文件…' },
-      { id: 'cancel', label: '取消' }, { id: 'ok', label: '保存', primary: true },
+      { id: 'clear', label: uiText("main.disable"), disabled: !path }, { id: 'browse', label: uiText("main.select-file") },
+      { id: 'cancel', label: uiText("ai_cli.cancel") }, { id: 'ok', label: uiText("ai_cli.save"), primary: true },
     ],
   });
-  if (result.id === 'clear') await setAppearance({ customCss: '' }, '已停用自定义 CSS');
+  if (result.id === 'clear') await setAppearance({ customCss: '' }, uiText("main.custom-css-disabled"));
   if (result.id === 'browse') {
     try {
       const picked = await invoke('pick_custom_css');
@@ -201,23 +207,23 @@ function appearanceMenu(at = $('#menu-btn'), opts = { align: 'right' }) {
   const preset = WIDTH_PRESETS.some((w) => w.width === a.width);
   const sysDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
   showMenu([
-    { title: '主题' },
-    ...THEMES.map((t) => ({ label: t.label, note: t.note || '', checked: a.theme === t.id, action: () => setAppearance({ theme: t.id }, `主题：${t.label}`) })),
+    { title: uiText("main.theme") },
+    ...THEMES.map((t) => ({ label: t.label, note: t.note || '', checked: a.theme === t.id, action: () => setAppearance({ theme: t.id }, uiText("main.theme-1", t.label)) })),
     { sep: true },
-    { title: '明暗' },
+    { title: uiText("main.light-or-dark") },
     ...SCHEMES.map((x) => ({
-      label: x.label, note: x.id === 'system' && a.pref === 'system' ? `现在是${a.scheme === 'dark' ? '暗色' : '亮色'}` : '',
-      checked: a.pref === x.id, action: () => setAppearance({ scheme: x.id }, x.id === 'system' ? `明暗跟随系统（${sysDark ? '暗色' : '亮色'}）` : `已切换为${x.label}`),
+      label: x.label, note: x.id === 'system' && a.pref === 'system' ? uiText("main.current-1", a.scheme === 'dark' ? uiText("appearance.dark") : uiText("appearance.light")) : '',
+      checked: a.pref === x.id, action: () => setAppearance({ scheme: x.id }, x.id === 'system' ? uiText("main.follow-the-light-and-dark-system-1", sysDark ? uiText("appearance.dark") : uiText("appearance.light")) : uiText("comments.switched-to-1", x.label)),
     })),
     { sep: true },
-    { title: '正文宽度' },
+    { title: uiText("main.text-width") },
     ...WIDTH_PRESETS.map((w) => ({ label: `${w.label}（${w.width}px）`, checked: a.width === w.width, action: () => setAppearance({ contentWidth: w.width }) })),
-    { label: '自定义…', note: preset ? '' : `${a.width}px`, checked: !preset, action: () => widthDialog() },
+    { label: uiText("main.custom"), note: preset ? '' : `${a.width}px`, checked: !preset, action: () => widthDialog() },
     { sep: true },
-    { label: '冻结表格首列', note: '宽表格横向滚动时', checked: a.freeze, action: () => setAppearance({ freezeFirstColumn: !a.freeze }) },
+    { label: uiText("main.freeze-first-table-column"), note: uiText("main.scrolling-horizontally-on-wide-tables"), checked: a.freeze, action: () => setAppearance({ freezeFirstColumn: !a.freeze }) },
     { sep: true },
-    { label: '字体…', action: fontDialog },
-    { label: '自定义 CSS…', note: customCssError() ? '读取失败' : (settings.appearance.customCss ? '已设置' : '关闭'), action: customCssDialog },
+    { label: uiText("main.fonts-2"), action: fontDialog },
+    { label: uiText("main.custom-css-2"), note: customCssError() ? uiText("main.file-read-failed") : (settings.appearance.customCss ? uiText("main.set") : uiText("ai_cli.close")), action: customCssDialog },
   ], at, opts);
 }
 
@@ -226,7 +232,7 @@ async function setWorkspace(path) {
   try {
     const ws = await invoke('set_workspace', { path: path || null });
     mgr.setWorkspace(ws || null, 'set');
-    toast(ws ? `已设为工作区：${basename(ws.replace(/[\\/]+$/, '')) || ws}` : '已关闭工作区', { ms: 1800 });
+    toast(ws ? uiText("main.established-as-a-workspace-1", basename(ws.replace(/[\\/]+$/, '')) || ws) : uiText("main.workspace-closed"), { ms: 1800 });
     return ws || null;
   } catch (e) {
     toast(String(e), { error: true });
@@ -247,7 +253,7 @@ const composer = new Composer({ getView: () => activeView(), reveal: (v) => { if
 /** 新建批注：how = { document } | { block } | { range } | { element } */
 function compose(v, how, rect = null, kind = 'comment') {
   if (!v || !v.data) return;
-  if (v.data.paged) { toast('分块日志仅供查看'); return; }
+  if (v.data.paged) { toast(uiText("export.segment-logs-for-viewing-only")); return; }
   const t = composer.targetFor(v, how);
   if (t) composer.open(v, t, kind, rect);
 }
@@ -268,17 +274,22 @@ mgr.hooks.portableReplacement = (view) => {
   if (!init?.portable || view.error !== '文件不存在') return null;
   const path = pathKey(view.tab.path).replaceAll('/', '\\');
   let target = null;
-  if (path.endsWith('\\data\\welcome\\欢迎使用 postil.md')) target = init.welcomePath;
+  const language = path.endsWith('\\data\\welcome\\welcome to postil.md') ? 'en' : 'zh-CN';
+  if (path.endsWith('\\data\\welcome\\欢迎使用 postil.md') || language === 'en') target = welcomePath(language);
   else if (path.endsWith('\\data\\settings.json')) target = init.settingsPath;
   if (!target || pathKey(target) === pathKey(view.tab.path)) return null;
   return { target, open: async () => {
-    const opened = isWelcomePath(target) ? await openWelcome() : await openSettingsFile();
+    const opened = isWelcomePath(target) ? await openWelcome({ language }) : await openSettingsFile();
     if (opened && !view.dirty && !view.pendingBackup) await mgr.close(view.tab.id, { record: false });
   } };
 };
 
 function isWelcomePath(p) {
-  return !!(init && init.welcomePath && p && pathKey(p) === pathKey(init.welcomePath));
+  return !!p && !!init?.welcomePaths.some(path => pathKey(path) === pathKey(p));
+}
+
+function welcomePath(language = getLanguage()) {
+  return init?.welcomePaths[language === 'en' ? 1 : 0] || '';
 }
 
 mgr.hooks.settingsReloaded = async (p, reason) => {
@@ -286,9 +297,9 @@ mgr.hooks.settingsReloaded = async (p, reason) => {
   try {
     const r = await invoke('reload_settings');
     if (r.warning || r.changed || reason === 'manual') {
-      toast(r.warning || '设置已从磁盘重新加载', { error: !!r.warning, ms: r.warning ? 5000 : 2400 });
+      toast(diagnosticText(r.warning) || uiText("main.settings-reloaded-from-disk"), { error: !!r.warning, ms: r.warning ? 5000 : 2400 });
     }
-  } catch (e) { toast(`${e}，仍使用之前的设置`, { error: true, ms: 5000 }); }
+  } catch (e) { toast(uiText("main.1-still-using-previous-settings", diagnosticText(e)), { error: true, ms: 5000 }); }
 };
 
 function isSettingsPath(p) {
@@ -302,10 +313,10 @@ function setRail(on) {
   updateChrome(mgr.active());
   const v = activeView();
   if (!on || !v || !v.data) return;
-  if (v.tab.mode === 'source') toast('源码模式不显示批注栏，批注在左侧栏的批注列表里');
-  else if (!v.cmts.list.length && !v.cmts.history.length) toast('这份文档还没有批注。选中文字后点“批注”，或按 Ctrl+Alt+M', { ms: 3500 });
+  if (v.tab.mode === 'source') toast(uiText("main.source-mode-does-not-show-the-comment"));
+  else if (!v.cmts.list.length && !v.cmts.history.length) toast(uiText("main.this-document-does-not-have-an-comment"), { ms: 3500 });
   else if (!v.cmts.rail.on) {
-    toast(window.innerWidth < WIDE_MIN ? `窗口宽度小于 ${WIDE_MIN}px，批注收在左侧栏的批注列表里` : '这里太窄放不下批注栏，批注在左侧栏的批注列表里', { ms: 3500 });
+    toast(window.innerWidth < WIDE_MIN ? uiText("main.use-the-comments-tab-in-the-sidebar", WIDE_MIN) : uiText("main.it-s-too-narrow-for-the-comment"), { ms: 3500 });
     sidebar.showPanel('comments');
   }
 }
@@ -325,8 +336,8 @@ onComments((v) => {
 function updateCmtCount(v) {
   const b = $('#sb-cmt');
   const n = v && v.data ? v.cmts.counts() : null;
-  b.textContent = n && n.open ? `${fmtInt(n.open)} 条批注` : '';
-  b.title = n && n.lost ? `待处理的批注，其中 ${n.lost} 条失去定位：点击打开批注列表` : '待处理的批注：点击打开批注列表';
+  b.textContent = n && n.open ? uiText("main.1-comments", fmtInt(n.open)) : '';
+  b.title = n && n.lost ? uiText("main.comments-to-be-processed-where-1-lost", n.lost) : uiText("main.open-comments-tooltip");
   sidebar.setBadge(n ? n.open : 0);
   $('#cmt-btn').classList.toggle('on', cmtUi.railOpen);
   $('#cmt-btn').classList.toggle('has', !!(n && n.open));
@@ -382,46 +393,46 @@ function updateFollowStatus(view) {
   b.classList.remove('sb-follow-on', 'sb-warn', 'sb-info');
   if (!view || !view.data) {
     b.textContent = '';
-    b.title = 'AI 跟随状态';
+    b.title = uiText("main.ai-follow-status");
     return;
   }
   const st = view.externalState;
   const on = !settings.follow || settings.follow.autoReload !== false;
   const mode = watchModeOf(view.tab.path);
   if (st === 'deleted') {
-    b.textContent = '文件已删除';
+    b.textContent = uiText("main.file-deleted");
     b.classList.add('sb-warn');
-    b.title = '磁盘上的文件已被外部删除或移走：点击查看操作';
+    b.title = uiText("main.files-on-disk-have-been-removed-or");
   } else if (st === 'modified') {
-    b.textContent = '外部已修改';
+    b.textContent = uiText("main.modified-outside-postil");
     b.classList.add('sb-warn');
-    b.title = '磁盘上的文件已被外部修改，当前有未保存的修改：点击处理或重载';
+    b.title = uiText("main.files-on-disk-have-been-externally-modified");
   } else if (st === 'error') {
-    b.textContent = '读取受阻';
+    b.textContent = uiText("main.access-is-blocked");
     b.classList.add('sb-warn');
-    b.title = `外部修改后读取失败（${view.externalErr || '文件被占用'}）：点击重试`;
+    b.title = uiText("main.could-not-read-the-file-after-an", view.externalErr || uiText("main.file-occupied"));
   } else if (!on) {
-    b.textContent = st === 'pending' ? '有外部更新' : '跟随已暂停';
+    b.textContent = st === 'pending' ? uiText("main.external-update") : uiText("main.watching-paused");
     if (st === 'pending') b.classList.add('sb-info');
-    b.title = st === 'pending' ? '自动重载已暂停，磁盘上的文件已有更新：点击重载或恢复' : '自动重载已暂停：点击恢复或立即重载';
+    b.title = st === 'pending' ? uiText("main.auto-reload-has-been-suspended-and-files") : uiText("main.auto-reload-has-been-suspended-click-to");
   } else if (mode === 'poll') {
-    b.textContent = '轮询跟随';
+    b.textContent = uiText("main.polling-for-changes");
     b.classList.add('sb-follow-on');
-    b.title = 'AI 跟随中（轮询模式，用于网络盘或系统监视回退）：点击管理';
+    b.title = uiText("main.ai-following-rolling-mode-for-web-disks");
   } else if (mode === 'off') {
-    b.textContent = '未监视';
-    b.title = '当前无法监视该文件所在的文件夹：点击手动重载';
+    b.textContent = uiText("main.not-monitored");
+    b.title = uiText("main.the-folder-in-which-the-file-is");
   } else {
-    b.textContent = '跟随中';
+    b.textContent = uiText("main.following-changes");
     b.classList.add('sb-follow-on');
-    b.title = 'AI 跟随中（监视父目录，外部修改自动重载）：点击暂停或立即重载';
+    b.title = uiText("main.ai-following-surveillance-parent-directory-external-modification");
   }
 }
 
 function toggleAutoReload() {
   const next = !(settings.follow && settings.follow.autoReload !== false);
   return setSettings({ follow: { autoReload: next } }).then(() => {
-    toast(next ? '已恢复自动重载' : '已暂停自动重载', { ms: 1800 });
+    toast(next ? uiText("main.auto-reload-resumed") : uiText("main.suspended-auto-reload"), { ms: 1800 });
   }, (e) => toast(String(e), { error: true }));
 }
 
@@ -430,9 +441,9 @@ async function manualReload(v) {
   let discard = false;
   if (v.dirty) {
     const r = await choose({
-      title: '放弃修改并重新加载？',
-      message: `“${basename(v.tab.path)}”有未保存的修改。重新加载会丢弃这些修改，改用磁盘上的最新版本。`,
-      buttons: [{ id: 'go', label: '丢弃修改并重载', danger: true }, { id: 'cancel', label: '取消', primary: true }],
+      title: uiText("docview.unmodify-and-reload"),
+      message: uiText("docview.1-has-unsaved-changes-reloading-will-discard", basename(v.tab.path)),
+      buttons: [{ id: 'go', label: uiText("docview.discard-changes-and-reload"), danger: true }, { id: 'cancel', label: uiText("ai_cli.cancel"), primary: true }],
       cancel: 'cancel',
     });
     if (r !== 'go' || v.disposed) return false;
@@ -443,14 +454,14 @@ async function manualReload(v) {
   const changed = await v.checkExternal({ force: true, discard, reason: 'manual' });
   if (!v.disposed && !changed && v.wikiReady) { v.update(); await v.wikiReady; }
   if (isSettingsPath(v.tab.path)) return changed;
-  if (changed) toast('已重新加载', { ms: 1400 });
-  else if (!v.externalState) toast('已是最新版本', { ms: 1400 });
+  if (changed) toast(uiText("main.reloaded"), { ms: 1400 });
+  else if (!v.externalState) toast(uiText("main.already-up-to-date"), { ms: 1400 });
   return changed;
 }
 
 
 function noticeCount() {
-  $('#sb-notices').textContent = foundFiles.size ? '新文件 · ' + foundFiles.size : '';
+  $('#sb-notices').textContent = foundFiles.size ? uiText("main.new-file") + foundFiles.size : '';
   if ($('#menu:not([hidden])[data-anchor="sb-notices"]')) {
     if (foundFiles.size) showNotices();
     else closeMenu();
@@ -490,7 +501,7 @@ function newFiles(paths) {
     foundFiles.set(key, path);
     noticePath = path;
     const card = $('#follow-notice');
-    card.querySelector('span').textContent = '新增 ' + basename(path) + ' ·';
+    card.querySelector('span').textContent = uiText("main.add") + basename(path) + ' ·';
     card.title = path;
     card.hidden = false;
     clearTimeout(noticeTimer);
@@ -509,10 +520,10 @@ $('#sb-notices').onclick = showNotices;
 
 function followOptions() {
   return [
-    { label: '刷新后跳到第一处改动', checked: settings.follow.jumpToFirst,
+    { label: uiText("main.refresh-and-go-to-first-change"), checked: settings.follow.jumpToFirst,
       action: () => setSettings({ follow: { jumpToFirst: !settings.follow.jumpToFirst } }).catch(report) },
-    { title: '发现新的 Markdown 文件时' },
-    ...[['notify', '提示并提供打开按钮'], ['background', '自动在后台打开'], ['recent', '只出现在最近文件里']].map(([id, label]) => ({
+    { title: uiText("main.when-new-markdown-files-are-found") },
+    ...[['notify', uiText("main.notify-with-an-open-button")], ['background', uiText("main.open-in-a-background-tab")], ['recent', uiText("main.only-in-recent-documents")]].map(([id, label]) => ({
       label, checked: settings.follow.newFile === id, action: () => setSettings({ follow: { newFile: id } }).catch(report),
     })),
   ];
@@ -523,21 +534,21 @@ function followMenu() {
   if (!v || !v.data) return;
   const mode = watchModeOf(v.tab.path);
   const on = !settings.follow || settings.follow.autoReload !== false;
-  const modeDesc = mode === 'poll' ? '轮询监视（网络盘 / 回退）' : mode === 'off' ? '未监视（目录不可用）' : '父目录监视（200ms 防抖）';
-  let title = `AI 跟随：${modeDesc}`;
-  if (v.externalState === 'deleted') title = '文件已被外部删除或移走';
-  else if (v.externalState === 'modified') title = '文件已被外部修改（你有未保存的修改）';
-  else if (v.externalState === 'error') title = `读取受阻：${v.externalErr || '文件被占用'}`;
-  else if (!on) title = v.externalState === 'pending' ? '自动重载已暂停（磁盘上有更新）' : '自动重载已暂停';
+  const modeDesc = mode === 'poll' ? uiText("main.polling-network-drive-fallback") : mode === 'off' ? uiText("main.not-monitored-folder-not-available") : uiText("main.watching-parent-folder-200-ms-debounce");
+  let title = uiText("main.ai-follow-1", modeDesc);
+  if (v.externalState === 'deleted') title = uiText("main.file-has-been-deleted-or-removed-externally");
+  else if (v.externalState === 'modified') title = uiText("main.file-has-been-externally-modified-you-have");
+  else if (v.externalState === 'error') title = uiText("main.access-blocked-1", v.externalErr || uiText("main.file-occupied"));
+  else if (!on) title = v.externalState === 'pending' ? uiText("main.auto-reload-suspended-update-on-disk") : uiText("main.auto-reload-suspended");
   const r = $('#sb-follow').getBoundingClientRect();
   const items = [
     { title },
-    { label: '自动重载', checked: on, action: () => toggleAutoReload() },
-    { label: '立即重新加载', action: () => manualReload(v) },
+    { label: uiText("main.autoreload"), checked: on, action: () => toggleAutoReload() },
+    { label: uiText("main.reload-now"), action: () => manualReload(v) },
     ...followOptions(),
   ];
   if (v.dirty && (v.externalState === 'modified' || v.externalState === 'deleted')) {
-    items.push({ sep: true }, { label: v.externalState === 'modified' ? '对比并合并冲突…' : '保存并处理冲突…', action: () => saveView(v) });
+    items.push({ sep: true }, { label: v.externalState === 'modified' ? uiText("main.compare-and-merge-conflicts") : uiText("main.save-and-handle-conflicts"), action: () => saveView(v) });
   }
   showMenu(items, { x: r.left, y: r.top - 4 });
 }
@@ -553,9 +564,9 @@ function reviewSynced(s) {
   const v = activeView();
   if (!v || !v.data || pathKey(v.tab.path) !== pathKey(s.path)) return;
   const parts = [];
-  if (s.resolved) parts.push(`解决了 ${s.resolved} 条`);
-  if (s.replied) parts.push(`写了 ${s.replied} 条处理说明`);
-  if (parts.length) toast(`AI 通过审阅文件${parts.join('，')}`, { ms: 4000 });
+  if (s.resolved) parts.push(uiText("main.1-article-solved", s.resolved));
+  if (s.replied) parts.push(uiText("main.1-treatment-note-written", s.replied));
+  if (parts.length) toast(uiText("main.ai-through-review-of-documents-1", parts.join('，')), { ms: 4000 });
 }
 
 function copyPrompt() {
@@ -572,26 +583,28 @@ function writeReview() {
 
 async function authorDialog() {
   const r = await ask({
-    title: '批注的作者名', message: '新建的批注和回复都署这个名字。留空则用系统用户名' + (cmtUi.user ? `（${cmtUi.user}）` : '') + '。',
-    input: { value: (settings.comments && settings.comments.author) || '', placeholder: cmtUi.user || '', validate: (s) => (s.trim().length > 40 ? '最多 40 个字' : '') },
-    buttons: [{ id: 'ok', label: '确定', primary: true }, { id: 'cancel', label: '取消' }], cancel: 'cancel',
+    title: uiText("main.author-name-of-the-comment"), message: uiText("main.new-note-and-reply-to-this-name") + (cmtUi.user ? `（${cmtUi.user}）` : '') + '。',
+    input: { value: (settings.comments && settings.comments.author) || '', placeholder: cmtUi.user || '', validate: (s) => (s.trim().length > 40 ? uiText("main.maximum-40-words") : '') },
+    buttons: [{ id: 'ok', label: uiText("dialog.ok"), primary: true }, { id: 'cancel', label: uiText("ai_cli.cancel") }], cancel: 'cancel',
   });
   if (r.id !== 'ok') return;
   try {
     await setSettings({ comments: { author: r.value.trim() } });
-    toast(`作者名：${authorName()}`, { ms: 1600 });
+    toast(uiText("main.author-1", authorName()), { ms: 1600 });
   } catch (e) { toast(String(e), { error: true }); }
 }
 
 /** Ctrl+Alt+M：新建批注 */
-function newComment() {
+function newComment(kind = 'comment') {
   const v = activeView();
   if (!v || !v.data) return;
-  if (v.gated) { toast('大文档还没有渲染，不能添加批注'); return; }
-  composer.shortcut(v);
+  if (v.gated) { toast(uiText("main.the-big-document-has-not-been-rendered")); return; }
+  composer.shortcut(v, kind);
 }
 
 let lastPlantuml = JSON.stringify(settings.plantuml);
+let remoteImages = settings.privacy.remoteImages;
+let lastLanguage = getLanguage(), lastKeys;
 onSettings(() => {
   const nextPlantuml = JSON.stringify(settings.plantuml);
   const plantChanged = nextPlantuml !== lastPlantuml;
@@ -606,9 +619,17 @@ onSettings(() => {
   const agentNamesNow = agentNamesSig();
   const agentNamesChanged = agentNamesNow !== lastAgentNames;
   lastAgentNames = agentNamesNow;
+  const imagesChanged = remoteImages !== settings.privacy.remoteImages;
+  remoteImages = settings.privacy.remoteImages;
+  const languageChanged = lastLanguage !== getLanguage();
+  lastLanguage = getLanguage();
   for (const t of mgr.tabs) {
     if (!t.view) continue;
     t.view.applySettings();
+    if (imagesChanged || languageChanged) {
+      closeLightbox();
+      t.view.refreshCopy({ languageChanged });
+    }
     if (plantChanged) {
       for (const block of t.view.content.querySelectorAll('[data-chart="plantuml"]')) {
         delete block.dataset.rendered;
@@ -622,8 +643,38 @@ onSettings(() => {
     if (agentNamesChanged && t.view.data) t.view.cmts.rail.update();
   }
   if (agentNamesChanged) sidebar.commentsChanged();
+  const keys = JSON.stringify(settings.keys);
+  const keysChanged = lastKeys !== keys;
+  lastKeys = keys;
+  if (languageChanged || keysChanged) {
+    mgr.refreshShortcutHints();
+    composer.refreshHints();
+    refreshShortcutTitles();
+  }
+  if (keysChanged) {
+    const issues = bindingIssues();
+    if (issues.length) toast(uiText("main.shortcut-conflict-or-invalid-configuration-1", issues.slice(0, 4).join(' · ')), { error: true, ms: 6500 });
+  }
+  if (languageChanged) {
+    sidebar.refreshCopy();
+    mgr.refreshCopy();
+    composer.refreshCopy();
+  }
   updateChrome(mgr.active());
 });
+
+function refreshShortcutTitles() {
+  for (const node of document.querySelectorAll('[data-shortcut]')) {
+    const command = node.dataset.shortcut;
+    if (node.closest('.doc, .content')) continue;
+    const title = node.dataset.copyTitle ? uiText(node.dataset.copyTitle) : node.getAttribute('aria-label') || node.title;
+    const hint = shortcutHint(command);
+    node.title = hint ? `${title} (${hint})` : title;
+    const keys = bindings(command).map(key => key.replaceAll('Ctrl+', 'Control+').replace(/\b(Up|Down|Left|Right)$/, 'Arrow$1'));
+    if (keys.length) node.setAttribute('aria-keyshortcuts', keys.join(' '));
+    else node.removeAttribute('aria-keyshortcuts');
+  }
+}
 
 let lastTitle = '';
 function updateChrome(t) {
@@ -645,22 +696,24 @@ function updateChrome(t) {
   const mode = tab && tab.path ? tab.mode : null;
   for (const b of document.querySelectorAll('#modes button')) {
     b.classList.toggle('on', b.dataset.mode === mode);
+    b.setAttribute('aria-pressed', String(b.dataset.mode === mode));
     b.disabled = !mode || (!!d?.paged && b.dataset.mode !== 'source');
   }
   // 状态栏
   const sb = $('#statusbar');
   sb.classList.toggle('empty', !d);
   $('#sb-enc').textContent = d ? d.encoding + (d.bom ? ' BOM' : '') + (d.lossy ? ' ⚠' : '') : '';
-  $('#sb-enc').title = d && d.lossy ? '有无法解码的字节，可能选错了编码。点击以其他编码重新打开' : '编码：点击以其他编码重新打开，或转换编码后保存';
+  $('#sb-enc').title = d && d.lossy ? uiText("main.there-are-bytes-that-cannot-be-decoded") : uiText("main.encoding-reopen-with-another-encoding-by-clicking");
   const eol = d ? (view.eolOverride || d.eol) : '';
   $('#sb-eol').textContent = eol + (d && view.eolOverride ? ' *' : '');
-  $('#sb-eol').title = d && view.eolOverride ? `换行符：已转换为 ${view.eolOverride}，保存后生效` : '换行符：点击转换';
-  $('#sb-ro').textContent = view?.isReadonly() ? '只读' : '';
+  $('#sb-eol').title = d && view.eolOverride ? uiText("main.line-break-converted-to-1-effective-after", view.eolOverride) : uiText("main.line-break-click-to-convert");
+  $('#sb-ro').textContent = view?.isReadonly() ? uiText("main.read-only") : '';
   $('#sb-mode').textContent = mode ? MODE_NAMES[mode] : '';
   const s = view && view.stats;
-  $('#sb-words').textContent = !s ? '' : s.lines != null ? `${fmtInt(s.lines)} 行` : `${fmtInt(s.chars)} 字 · 约 ${s.minutes} 分钟`;
+  $('#sb-words').textContent = !s ? '' : s.lines != null ? uiText("main.1-lines", fmtInt(s.lines)) : uiText("main.1-words-about-2-min", fmtInt(s.chars), s.minutes);
   $('#sb-zoom').textContent = d ? Math.round((tab.zoom || 1) * 100) + '%' : '';
   $('#cmt-btn').disabled = !d || !!d.paged;
+  $('#cmt-btn').setAttribute('aria-pressed', String(!!d && cmtUi.railOpen));
   $('#export-btn').disabled = !d || !!d.paged;
   updateFollowStatus(view);
   updateCmtCount(view);
@@ -677,7 +730,7 @@ function updatePos(view) {
     const box = $('#sb-pos');
     if (!v || !v.editor || v.tab.mode === 'read') { box.textContent = ''; return; }
     const c = v.editor.cursor();
-    box.textContent = `${v.data?.paged ? '块内行' : '行'} ${fmtInt(c.line + 1)}，列 ${c.col + 1}` + (c.selected ? `（已选 ${fmtInt(c.selected)}）` : '');
+    box.textContent = uiText("main.1-2-column-3", v.data?.paged ? uiText("main.line-in-chunk") : uiText("main.line"), fmtInt(c.line + 1), c.col + 1) + (c.selected ? uiText("main.1-selected", fmtInt(c.selected)) : '');
   });
 }
 
@@ -707,7 +760,7 @@ function zoomBy(d) {
 async function reopenClosed() {
   try {
     const r = await invoke('reopen_closed');
-    if (!r) { toast('没有最近关闭的标签'); return; }
+    if (!r) { toast(uiText("main.no-recently-closed-tags")); return; }
     if (r.tab) mgr.add([r.tab], { index: r.index });
   } catch (e) { toast(String(e), { error: true }); }
 }
@@ -715,7 +768,7 @@ async function reopenClosed() {
 async function fileTypesMenu(at = $('#menu-btn'), opts = { align: 'right' }) {
   let st = null;
   try { st = await invoke('file_types', { action: 'status' }); } catch { /* 忽略 */ }
-  if (!st || !st.supported) { toast('文件关联目前只支持 Windows'); return; }
+  if (!st || !st.supported) { toast(uiText("main.file-associations-are-available-on-windows")); return; }
   const run = async (action, done) => {
     try {
       const r = await invoke('file_types', { action });
@@ -723,31 +776,32 @@ async function fileTypesMenu(at = $('#menu-btn'), opts = { align: 'right' }) {
     } catch (e) { toast(String(e), { error: true }); }
   };
   if (!st.registered || st.stale) {
-    await run('register', () => '已注册。请在打开的“默认应用”设置里，把 .md 等类型设为用 Postil 打开');
+    await run('register', () => uiText("main.registered-please-open-the-md-type-with"));
   } else {
     showMenu([
-      { title: '已注册到“打开方式”' },
-      { label: '打开系统默认应用设置', action: () => run('settings', () => '请在设置里把 .md 等类型设为用 Postil 打开') },
-      { label: '重新注册', action: () => run('register', () => '已重新注册') },
-      { label: '取消文件关联', action: () => run('unregister', () => '已取消文件关联') },
+      { title: uiText("main.registered-to-open-with") },
+      { label: uiText("main.open-default-apps"), action: () => run('settings', () => uiText("main.please-set-the-md-type-in-the")) },
+      { label: uiText("main.re-registration"), action: () => run('register', () => uiText("main.re-registered")) },
+      { label: uiText("main.remove-file-associations"), action: () => run('unregister', () => uiText("main.file-associations-removed")) },
     ], at, opts);
   }
 }
 
 // ---------- 欢迎文档、帮助与关于（F13 0.5 范围） ----------
-async function openWelcome({ reset = false } = {}) {
-  const openTab = init && init.welcomePath ? mgr.byPath(init.welcomePath) : null;
+async function openWelcome({ reset = false, language = getLanguage() } = {}) {
+  const path = welcomePath(language);
+  const openTab = mgr.byPath(path);
   if (reset) {
     let diskReset = false;
     if (openTab && openTab.view) openTab.view.holdAutoSave(true);
     try {
-      const info = await invoke('review_info', { path: init.welcomePath });
+      const info = await invoke('review_info', { path });
       const deleting = info.exists && info.ours;
       const r = await choose({
-        title: '重置欢迎文档？',
-        message: '将恢复内置的《欢迎使用 Postil.md》原文和两条示例批注，你对欢迎文档的修改会被覆盖。'
-          + (deleting ? `同时将删除《${basename(info.path)}》，其中的手写笔记也会删除。` : ''),
-        buttons: [{ id: 'reset', label: '重置并打开', danger: true }, { id: 'cancel', label: '取消', primary: true }],
+        title: uiText("main.confirm-reset-welcome"),
+        message: uiText("main.the-built-in-welcome-to-postil-md")
+          + (deleting ? uiText("main.also-1-will-be-deleted-and-the", basename(info.path)) : ''),
+        buttons: [{ id: 'reset', label: uiText("main.reset-and-open"), danger: true }, { id: 'cancel', label: uiText("ai_cli.cancel"), primary: true }],
         cancel: 'cancel',
       });
       if (r !== 'reset') return null;
@@ -760,7 +814,7 @@ async function openWelcome({ reset = false } = {}) {
       }
       const cur = mgr.active();
       if (cur && !cur.path) mgr.replaceStart = cur.id;
-      const res = await invoke('open_welcome', { reset: true, expectedReview: deleting ? info.fingerprint : null });
+      const res = await invoke('open_welcome', { reset: true, language, expectedReview: deleting ? info.fingerprint : null });
       diskReset = true;
       const t = mgr.byPath(res.path);
       if (t && t.view) {
@@ -770,11 +824,11 @@ async function openWelcome({ reset = false } = {}) {
         await t.view.checkExternal({ force: true, discard: !keepInput, reason: 'welcome-reset', ver: version });
         await t.view.cmts.load();
       }
-      toast('已重置欢迎文档与示例批注', { ms: 2200 });
+      toast(uiText("main.welcome-reset"), { ms: 2200 });
       return res;
     } catch (e) {
       mgr.replaceStart = null;
-      const status = diskReset ? '原文与示例批注已恢复，清理当前标签失败，请重试' : '重置欢迎文档失败';
+      const status = diskReset ? uiText("main.reset-welcome-tab-failed") : uiText("main.reset-welcome-failed");
       toast(`${status}：${e}`, { error: true, ms: 5000 });
       return null;
     } finally {
@@ -787,10 +841,10 @@ async function openWelcome({ reset = false } = {}) {
   const cur = mgr.active();
   if (cur && !cur.path) mgr.replaceStart = cur.id;
   try {
-    return await invoke('open_welcome', { reset: false });
+    return await invoke('open_welcome', { reset: false, language });
   } catch (e) {
     mgr.replaceStart = null;
-    toast(`打开欢迎文档失败：${e}`, { error: true, ms: 5000 });
+    toast(uiText("main.failed-to-open-welcome-document-1", e), { error: true, ms: 5000 });
     return null;
   }
 }
@@ -802,13 +856,13 @@ async function openSettingsFile() {
     return await invoke('open_settings_file');
   } catch (e) {
     mgr.replaceStart = null;
-    toast(`打开设置文件失败：${e}`, { error: true, ms: 5000 });
+    toast(uiText("main.failed-to-open-settings-file-1", e), { error: true, ms: 5000 });
     return null;
   }
 }
 
 function openDataDir() {
-  return invoke('open_data_dir').catch((e) => toast(`打开数据目录失败：${e}`, { error: true }));
+  return invoke('open_data_dir').catch((e) => toast(uiText("main.failed-to-open-data-directory-1", e), { error: true }));
 }
 
 function openAiSetup() {
@@ -827,7 +881,7 @@ function openAbout() {
     portable: !!(init && init.portable),
     onOpenDataDir: () => runCommand('openDataDir'),
     onOpenWelcome: () => runCommand('welcome'),
-    onOpenSettings: () => runCommand('openSettings'),
+  onOpenSettings: () => runCommand('openSettingsFile'),
   });
 }
 
@@ -839,7 +893,7 @@ function openHelpMenu(at = $('#menu-btn'), opts = { align: 'right' }) {
     onShortcuts: () => runCommand('shortcuts'),
     onAiSetup: () => runCommand('aiSetup'),
     onFileTypes: () => runCommand('fileTypes'),
-    onOpenSettings: () => runCommand('openSettings'),
+    onOpenSettings: () => runCommand('openSettingsFile'),
     onOpenDataDir: () => runCommand('openDataDir'),
     onAbout: () => runCommand('about'),
   });
@@ -873,12 +927,12 @@ async function gotoLine() {
   if (!ed) return;
   const c = ed.cursor();
   const r = await ask({
-    title: '转到行', message: `输入行号（1–${fmtInt(c.lines)}），也可以写成“行:列”。`,
+    title: uiText("main.go-to-line"), message: uiText("main.enter-a-line-number-1-1-which", fmtInt(c.lines)),
     input: {
       value: String(c.line + 1),
-      validate: (s) => (/^\s*\d+\s*([:：,，]\s*\d+\s*)?$/.test(s) ? '' : '请输入数字，例如 120 或 120:5'),
+      validate: (s) => (/^\s*\d+\s*([:：,，]\s*\d+\s*)?$/.test(s) ? '' : uiText("main.enter-a-number-e-g-120-or")),
     },
-    buttons: [{ id: 'go', label: '转到', primary: true }, { id: 'cancel', label: '取消' }], cancel: 'cancel',
+    buttons: [{ id: 'go', label: uiText("main.go-to"), primary: true }, { id: 'cancel', label: uiText("ai_cli.cancel") }], cancel: 'cancel',
   });
   if (r.id !== 'go') return;
   const [ln, col] = r.value.split(/[:：,，]/).map((x) => Number(x.trim()));
@@ -908,17 +962,17 @@ const exportHooks = {
 function exportMenu(at = $('#export-btn'), opts = { align: 'right' }, v = activeView(), scope = platformCopyScope(v)) {
   const doc = !!(v && v.data);
   showMenu([
-    { label: scope?.range ? '复制选中内容为富文本' : '复制为富文本', note: 'Word / WPS', disabled: !doc, action: () => runCommand('copyRich') },
-    { label: '复制到平台…', note: scope?.range || scope?.source ? '选中内容' : '全文', disabled: !doc, action: () => platformMenu(v, scope, at, opts) },
-    { label: '复制当前章节为长图', note: '可粘贴到微信', disabled: !doc, action: () => runCommand('copySectionImage') },
-    { label: '复制全文为长图', kbd: 'Ctrl+Shift+I', disabled: !doc, action: () => runCommand('copyLongImage') },
+    { label: scope?.range ? uiText("main.copy-selection-as-rich-text") : uiText("main.copy-as-rich-text"), note: 'Word / WPS', disabled: !doc, action: () => runCommand('copyRich') },
+    { label: uiText("main.copy-to-platform"), note: scope?.range || scope?.source ? uiText("export.selection") : uiText("export.full-text"), disabled: !doc, action: () => platformMenu(v, scope, at, opts) },
+    { label: uiText("main.copy-current-section-as-long-image"), note: uiText("main.pasted-to-wi-fi"), disabled: !doc, action: () => runCommand('copySectionImage') },
+    { label: uiText("main.copy-document-as-long-image"), kbd: shortcutHint('copyLongImage'), disabled: !doc, action: () => runCommand('copyLongImage') },
     { sep: true },
-    { label: '导出 HTML…', note: '单文件离线可看', disabled: !doc, action: () => runCommand('exportHtml') },
-    { label: '导出 Word 文档…', note: '可套用模板', disabled: !doc, action: () => runCommand('exportDocx') },
-    { label: '导出 PDF…', note: '带书签', disabled: !doc, action: () => runCommand('exportPdf') },
-    { label: '导出长图 PNG…', disabled: !doc, action: () => runCommand('exportPng') },
+    { label: uiText("main.export-html"), note: uiText("main.single-file-offline"), disabled: !doc, action: () => runCommand('exportHtml') },
+    { label: uiText("main.export-word-document"), note: uiText("main.templates-available"), disabled: !doc, action: () => runCommand('exportDocx') },
+    { label: uiText("main.export-pdf"), note: uiText("main.bookmarks"), disabled: !doc, action: () => runCommand('exportPdf') },
+    { label: uiText("main.export-long-image-png"), disabled: !doc, action: () => runCommand('exportPng') },
     { sep: true },
-    { label: '打印…', kbd: 'Ctrl+P', disabled: !doc, action: () => runCommand('print') },
+    { label: uiText("main.print"), kbd: shortcutHint('print'), disabled: !doc, action: () => runCommand('print') },
   ], at, opts);
 }
 
@@ -941,12 +995,30 @@ function runCommand(name) {
     case 'resetWelcome': return openWelcome({ reset: true });
     case 'shortcuts': return shortcutsDialog();
     case 'aiSetup': return openAiSetup();
-    case 'openSettings': return openSettingsFile();
+    case 'openSettings': return settingsPanel(runCommand, { portable: init?.portable });
+    case 'openSettingsFile': return openSettingsFile();
+    case 'keySettings': return settingsPanel(runCommand, { group: 'keys', portable: init?.portable });
+    case 'palette': return commandPalette(runCommand, commandAvailable);
     case 'openDataDir': return openDataDir();
+    case 'log': return openLog();
+    case 'releases': return invoke('open_external', { url: 'https://github.com/3388590759-cloud/postil/releases' }).catch(e => toast(String(e), { error: true }));
+    case 'devtools': return invoke('open_devtools').catch(e => toast(String(e), { error: true }));
     case 'help': return openHelpMenu();
     case 'about': return openAbout();
     case 'find': return openFind(false);
-    case 'replace': return openFind(true);
+    case 'replace': {
+      const v = activeView();
+      if (v?.tab.mode === 'split') v.editor?.focus();
+      return openFind(true);
+    }
+    case 'findNext': return find.step(1, { editor: sourceContext(activeView()) });
+    case 'findPrev': return find.step(-1, { editor: sourceContext(activeView()) });
+    case 'findCase': return find.toggle('caseSensitive');
+    case 'findRegex': return find.toggle('regex');
+    case 'replaceOne': return find.replaceOne();
+    case 'replaceAll': return find.replaceAll();
+    case 'findEnter': return !find.flushInput() && find.step(1);
+    case 'findShiftEnter': return !find.flushInput() && find.step(-1);
     case 'gotoLine': return gotoLine();
     case 'save': return save();
     case 'saveAs': return save({ as: true });
@@ -956,11 +1028,16 @@ function runCommand(name) {
     case 'focus': return openReadingMode('focus');
     case 'autoReload': return toggleAutoReload();
     case 'sidebar': return sidebar.toggle();
+    case 'toc': return sidebar.showPanel('toc');
     case 'fileTree': return sidebar.showPanel('files');
     case 'recentFiles': return sidebar.showPanel('recent');
     case 'closeWorkspace': return setWorkspace(null);
     case 'wordWrap': return setSettings({ editor: { wordWrap: !settings.editor.wordWrap } }).catch((e) => toast(String(e), { error: true }));
+    case 'formatToolbar': return setSettings({ editor: { formatToolbar: !settings.editor.formatToolbar } }).catch(e => toast(String(e), { error: true }));
+    case 'vim': return setSettings({ editor: { vim: !settings.editor.vim } }).catch(e => toast(String(e), { error: true }));
     case 'newComment': return newComment();
+    case 'suggestion': return newComment('suggestion');
+    case 'question': return newComment('question');
     case 'docComment': { const v = activeView(); return v ? compose(v, { document: true }) : null; }
     case 'rail': return setRail(!cmtUi.railOpen);
     case 'commentList': return sidebar.showPanel('comments');
@@ -971,6 +1048,14 @@ function runCommand(name) {
     case 'writeReview': return writeReview();
     case 'openReview': { const v = activeView(); return v && v.data ? openReview(v.cmts) : null; }
     case 'promptTemplate': return templateDialog();
+    case 'runAi': return runAi(activeView()?.cmts);
+    case 'aiTemplates': return manageTemplates();
+    case 'showResolved': return setStatus(cmtUi.status === 'open' ? 'all' : 'open');
+    case 'resolveAll': return activeView()?.cmts.resolveAll();
+    case 'deleteResolved': return activeView()?.cmts.deleteResolved();
+    case 'nextComment': return activeView()?.cmts.step(1);
+    case 'prevComment': return activeView()?.cmts.step(-1);
+    case 'undoComment': return activeView()?.cmts.undo();
     case 'copyRich': return copyRich(activeView(), exportHooks);
     case 'copySectionImage': return exportLongImage(activeView(), { scope: 'section', dest: 'clipboard' }, exportHooks);
     case 'copyLongImage': return exportLongImage(activeView(), { scope: 'all', dest: 'clipboard' }, exportHooks);
@@ -980,8 +1065,86 @@ function runCommand(name) {
     case 'exportPng': return exportLongImage(activeView(), { scope: 'all', dest: 'file', configure: true }, exportHooks);
     case 'print': return printDocument(activeView(), exportHooks);
     case 'appearance': return appearanceMenu();
-    default: return null;
+    case 'customCss': return customCssDialog();
+    case 'plantuml': return configurePlantuml().catch(e => toast(String(e), { error: true }));
+    case 'wordTemplate': return pickWordTemplate();
+    case 'pdfSettings': return layoutOptions('pdf', { settingsOnly: true });
+    case 'nextTab': return mgr.step(1);
+    case 'prevTab': return mgr.step(-1);
+    case 'toggleSource': return setMode(activeView()?.tab.mode === 'read' ? 'source' : 'read');
+    case 'sourceMode': return setMode('source');
+    case 'readMode': return setMode('read');
+    case 'split': return setMode(activeView()?.tab.mode === 'split' ? 'read' : 'split');
+    case 'back': return activeView()?.goBack();
+    case 'forward': return activeView()?.goForward();
+    case 'nextChange': return activeView()?.marks.step(1);
+    case 'prevChange': return activeView()?.marks.step(-1);
+    case 'notices': return showNotices();
+    case 'zoomIn': return zoomBy(.1);
+    case 'zoomOut': return zoomBy(-.1);
+    case 'zoomReset': return zoomBy(0);
+    case 'speech': return speech.start(activeView());
+    case 'speechSelection': return speech.start(activeView(), readingSelection(activeView())?.cloneRange());
+    case 'speechStop': return speech.stop();
+    case 'copyPlatform': return platformMenu(activeView(), platformCopyScope(activeView()), $('#export-btn'));
+    case 'mergeNext': return document.querySelector('.mg-nav [data-nav="next"]')?.click();
+    case 'mergePrev': return document.querySelector('.mg-nav [data-nav="prev"]')?.click();
+    case 'mergeFinish': return mergeAct('finish');
+    case 'submitComment': return composer.isOpen() ? composer.submit() : document.activeElement.closest('.cmt-card')?.querySelector('[data-act="send"]')?.click();
+    case 'replyComment': return document.activeElement.closest('.cmt-card')?.querySelector('[data-act="reply"]')?.click();
+    case 'resolveComment': return document.activeElement.closest('.cmt-card')?.querySelector('[data-act="resolve"],[data-act="reopen"]')?.click();
+    case 'deleteComment': return document.activeElement.closest('.cmt-card')?.querySelector('[data-act="delete"]')?.click();
+    default:
+      if (/^tab[1-9]$/.test(name)) return mgr.nth(name === 'tab9' ? -1 : Number(name.at(-1)) - 1);
+      if (commandScopes.get(name) === 'lightbox') return lightboxCommand(name);
+      if (commandScopes.get(name) === 'reading' || commandScopes.get(name) === 'present') return reading.command(name);
+      return activeView()?.editor?.command(name);
   }
+}
+
+async function openLog() {
+  const path = init?.logPath;
+  if (path) await mgr.openFile(path);
+}
+
+async function pickWordTemplate() {
+  try {
+    const path = await invoke('pick_word_template');
+    if (path) await setSettings({ export: { wordStyle: 'custom', wordTemplate: path } });
+  } catch (e) { toast(String(e), { error: true }); }
+}
+
+const documentCommands = new Set([
+  'save', 'saveAs', 'reload', 'toggleSource', 'readMode', 'sourceMode', 'split', 'back', 'forward',
+  'find', 'findNext', 'findPrev', 'gotoLine', 'nextChange', 'prevChange',
+  'zoomIn', 'zoomOut', 'zoomReset', 'health', 'newComment', 'suggestion', 'question', 'docComment',
+  'rail', 'nextComment', 'prevComment', 'undoComment', 'commentHistory', 'writeReview', 'openReview',
+  'copyRich', 'copySectionImage', 'copyLongImage', 'copyPlatform', 'exportHtml', 'exportDocx', 'exportPdf', 'exportPng', 'print',
+]);
+const localScopes = new Set(['present', 'reading', 'lightbox', 'merge']);
+const commandScopes = new Map(commands.map(command => [command.id, command.scope]));
+function commandAvailable(name, ignoreLightbox = false) {
+  const v = activeView();
+  if (documentCommands.has(name) && (!v?.data || (v.data.paged && ['newComment', 'print', 'exportHtml', 'exportDocx', 'exportPdf', 'exportPng', 'copyLongImage'].includes(name)))) return false;
+  const scope = commandScopes.get(name);
+  if (!ignoreLightbox && lightboxOpen()) return scope === 'lightbox' && (name !== 'lightboxSource' || lightboxState()?.source);
+  if (reading.mode) return scope === 'reading' || (reading.mode === 'present' && scope === 'present') || ['present', 'focus'].includes(name);
+  if (mergeOpen()) return scope === 'merge';
+  if (localScopes.has(scope) || name === 'palette') return false;
+  if (scope === 'card') return !!document.activeElement?.closest('.cmt-card');
+  if (scope === 'compose') return composer.isOpen() || !!document.activeElement?.closest('.cmt-editor');
+  if (scope === 'findText') return find.isOpen();
+  if (scope === 'replaceText') return find.isOpen() && find.replaceOn;
+  if (scope === 'editor' && (!v?.editor || v.tab.mode === 'read' || (v.isReadonly() && !['selectOccurrence', 'tabFocus'].includes(name)))) return false;
+  if (scope === 'find' && !find.isOpen()) return false;
+  if (['copyPrompt', 'runAi', 'resolveAll'].includes(name)) return !!v?.cmts.counts().open;
+  if (name === 'deleteResolved') return !!v?.cmts.counts().resolved;
+  if (name === 'closeWorkspace') return !!mgr.workspace;
+  if (name === 'devtools') return !!settings.advanced.devtools;
+  if (name === 'present' || name === 'focus') return readingAvailable(v);
+  if (name === 'speech' || name === 'speechSelection') return readingAvailable(v) && v.tab.mode !== 'source' && (name === 'speech' || !!readingSelection(v));
+  if (name === 'speechStop') return !!speech.active;
+  return true;
 }
 
 function openReadingMode(mode) {
@@ -996,7 +1159,7 @@ function openReadingMode(mode) {
 
 function setAutoSave(mode) {
   setSettings({ editor: { autoSave: mode } }).then(() => {
-    toast(mode === 'off' ? '已关闭自动保存' : mode === 'afterDelay' ? `停止输入 ${settings.editor.autoSaveDelay / 1000} 秒后自动保存` : '窗口失去焦点时自动保存');
+    toast(mode === 'off' ? uiText("main.autosave-closed") : mode === 'afterDelay' ? uiText("main.stop-entering-1-seconds-to-save-automatically", settings.editor.autoSaveDelay / 1000) : uiText("main.autosave-windows-when-they-lose-focus"));
   }, (e) => toast(String(e), { error: true }));
 }
 
@@ -1010,78 +1173,80 @@ function mainMenu() {
   const auto = settings.editor.autoSave;
   const n = doc ? v.cmts.counts() : null;
   showMenu([
-    { label: '打开文件…', kbd: 'Ctrl+O', action: () => runCommand('open') },
-    { label: '打开文件夹…', kbd: 'Ctrl+Shift+O', note: '设为工作区', action: () => runCommand('openFolder') },
-    { label: '关闭工作区', note: mgr.workspace ? basename(mgr.workspace.replace(/[\\/]+$/, '')) : '', disabled: !mgr.workspace, action: () => runCommand('closeWorkspace') },
-    { label: '新建标签', kbd: 'Ctrl+N', action: () => runCommand('newTab') },
-    { label: '新建窗口', kbd: 'Ctrl+Shift+N', action: () => runCommand('newWindow') },
-    { label: '重新打开关闭的标签', kbd: 'Ctrl+Shift+T', action: () => runCommand('reopen') },
+    { label: uiText("main.open-file"), kbd: shortcutHint('open'), action: () => runCommand('open') },
+    { label: uiText("filetree.open-folder"), kbd: shortcutHint('openFolder'), note: uiText("filetree.set-as-workspace"), action: () => runCommand('openFolder') },
+    { label: uiText("filetree.close-workspace"), note: mgr.workspace ? basename(mgr.workspace.replace(/[\\/]+$/, '')) : '', disabled: !mgr.workspace, action: () => runCommand('closeWorkspace') },
+    { label: uiText("main.new-tab"), kbd: shortcutHint('newTab'), action: () => runCommand('newTab') },
+    { label: uiText("main.new-window"), kbd: shortcutHint('newWindow'), action: () => runCommand('newWindow') },
+    { label: uiText("main.reopen-closed-tab"), kbd: shortcutHint('reopen'), action: () => runCommand('reopen') },
     { sep: true },
-    { label: '保存', kbd: 'Ctrl+S', disabled: !doc, action: () => runCommand('save') },
-    { label: '另存为…', kbd: 'Ctrl+Shift+S', disabled: !doc, action: () => runCommand('saveAs') },
-    { label: '重新加载', disabled: !doc, action: () => runCommand('reload') },
-    { label: '文档体检…', disabled: !doc, action: () => runCommand('health') },
-    { label: '导出与打印…', disabled: !doc, action: () => exportMenu($('#menu-btn'), { align: 'right' }, v, scope) },
-    { label: '打印…', kbd: 'Ctrl+P', disabled: !doc, action: () => runCommand('print') },
+    { label: uiText("ai_cli.save"), kbd: shortcutHint('save'), disabled: !doc, action: () => runCommand('save') },
+    { label: uiText("docview.save-as"), kbd: shortcutHint('saveAs'), disabled: !doc, action: () => runCommand('saveAs') },
+    { label: uiText("main.reload"), disabled: !doc, action: () => runCommand('reload') },
+    { label: uiText("main.check-document"), disabled: !doc, action: () => runCommand('health') },
+    { label: uiText("main.export-and-print"), disabled: !doc, action: () => exportMenu($('#menu-btn'), { align: 'right' }, v, scope) },
+    { label: uiText("main.print"), kbd: shortcutHint('print'), disabled: !doc, action: () => runCommand('print') },
     { sep: true },
-    { label: '查找…', kbd: 'Ctrl+F', disabled: !doc, action: () => runCommand('find') },
-    { label: '替换…', kbd: 'Ctrl+H', disabled: !src || v.isReadonly(), action: () => { if (v.tab.mode === 'split') v.editor && v.editor.focus(); runCommand('replace'); } },
-    { label: '转到行…', kbd: 'Ctrl+G', disabled: !doc, action: () => runCommand('gotoLine') },
-    { label: sidebar.shown() ? '收起侧栏' : '显示侧栏', kbd: 'Ctrl+B', action: () => runCommand('sidebar') },
-    { label: '文件夹树', action: () => runCommand('fileTree') },
-    { label: '最近文件', action: () => runCommand('recentFiles') },
-    { label: '外观…', note: `${themeLabel()} · ${schemeLabel()}`, action: () => runCommand('appearance') },
-    { label: '演示模式', kbd: 'F5', disabled: !readingAvailable(v), action: () => runCommand('present') },
-    { label: '专注模式', kbd: 'F11', disabled: !readingAvailable(v), action: () => runCommand('focus') },
-    { label: '朗读全文', disabled: !canRead, action: () => speech.start(v) },
-    ...(selection ? [{ label: '朗读选中内容', action: () => speech.start(v, selection) }] : []),
-    ...(speech.active ? [{ label: '停止朗读', action: () => speech.stop() }] : []),
+    { label: uiText("main.find"), kbd: shortcutHint('find'), disabled: !doc, action: () => runCommand('find') },
+    { label: uiText("main.replace"), kbd: shortcutHint('replace'), disabled: !src || v.isReadonly(), action: () => { if (v.tab.mode === 'split') v.editor && v.editor.focus(); runCommand('replace'); } },
+    { label: uiText("main.go-to-line-2"), kbd: shortcutHint('gotoLine'), disabled: !doc, action: () => runCommand('gotoLine') },
+    { label: sidebar.shown() ? uiText("main.hide-sidebar") : uiText("main.show-sidebar"), kbd: shortcutHint('sidebar'), action: () => runCommand('sidebar') },
+    { label: uiText("filetree.folder-tree"), action: () => runCommand('fileTree') },
+    { label: uiText("main.recent-files"), action: () => runCommand('recentFiles') },
+    { label: uiText("main.appearance"), note: `${themeLabel()} · ${schemeLabel()}`, action: () => runCommand('appearance') },
+    { label: uiText("main.presentation-mode"), kbd: shortcutHint('present'), disabled: !readingAvailable(v), action: () => runCommand('present') },
+    { label: uiText("main.focus-mode"), kbd: shortcutHint('focus'), disabled: !readingAvailable(v), action: () => runCommand('focus') },
+    { label: uiText("main.speak-full-text"), disabled: !canRead, action: () => speech.start(v) },
+    ...(selection ? [{ label: uiText("main.speak-selection"), action: () => speech.start(v, selection) }] : []),
+    ...(speech.active ? [{ label: uiText("main.stop-speaking"), action: () => speech.stop() }] : []),
     { sep: true },
-    { title: '批注' },
-    { label: '新建批注', kbd: 'Ctrl+Alt+M', disabled: !doc, action: () => runCommand('newComment') },
-    { label: '添加全文意见…', disabled: !doc, action: () => runCommand('docComment') },
-    { label: '批注栏', checked: cmtUi.railOpen, action: () => runCommand('rail') },
-    { label: '批注列表', action: () => runCommand('commentList') },
-    { label: '显示已解决的批注', checked: cmtUi.status !== 'open', action: () => setStatus(cmtUi.status === 'open' ? 'all' : 'open') },
-    { label: `全部解决${n && n.open ? `（${n.open}）` : ''}`, disabled: !n || !n.open, action: () => v.cmts.resolveAll() },
-    { label: `删除所有已解决的批注${n && n.resolved ? `（${n.resolved}）` : ''}`, disabled: !n || !n.resolved, action: () => v.cmts.deleteResolved() },
+    { title: uiText("composer.comments") },
+    { label: uiText("composer.add-comment"), kbd: shortcutHint('newComment'), disabled: !doc, action: () => runCommand('newComment') },
+    { label: uiText("main.add-document-comment"), disabled: !doc, action: () => runCommand('docComment') },
+    { label: uiText("main.comments-panel"), checked: cmtUi.railOpen, action: () => runCommand('rail') },
+    { label: uiText("commentlist.comment-list"), action: () => runCommand('commentList') },
+    { label: uiText("main.show-resolved-comments"), checked: cmtUi.status !== 'open', action: () => setStatus(cmtUi.status === 'open' ? 'all' : 'open') },
+    { label: uiText("main.resolve-all-1", n && n.open ? `（${n.open}）` : ''), disabled: !n || !n.open, action: () => v.cmts.resolveAll() },
+    { label: uiText("main.remove-all-settled-comments-1", n && n.resolved ? `（${n.resolved}）` : ''), disabled: !n || !n.resolved, action: () => v.cmts.deleteResolved() },
     {
-      label: '存储模式…',
-      note: doc ? (v.cmts.storage === 'inline' ? '原文注释' : '旁路文件') : ((settings.comments && settings.comments.storage) === 'inline' ? '默认：原文注释' : '默认：旁路文件'),
+      label: uiText("commentlist.storage-mode"),
+      note: doc ? (v.cmts.storage === 'inline' ? uiText("commentlist.inline-comments") : uiText("commentlist.sidecar-file")) : ((settings.comments && settings.comments.storage) === 'inline' ? uiText("main.default-original-comment") : uiText("main.default-sideline-file")),
       action: () => runCommand('commentStorage'),
     },
-    ...(doc && v.cmts.history.length ? [{ label: `已处理的原文批注历史（${v.cmts.history.length}）…`, action: () => runCommand('commentHistory') }] : []),
-    { label: '作者名…', note: authorName(), action: () => runCommand('author') },
+    ...(doc && v.cmts.history.length ? [{ label: uiText("commentlist.inline-comment-history-1", v.cmts.history.length), action: () => runCommand('commentHistory') }] : []),
+    { label: uiText("main.author-name"), note: authorName(), action: () => runCommand('author') },
     { sep: true },
-    { title: '交给 AI' },
-    { label: '让 AI 处理…', disabled: !n?.open, action: () => runAi(v.cmts) },
-    { label: 'AI 命令行模板…', action: manageTemplates },
-    { label: '复制为提示词', kbd: 'Ctrl+Shift+C', disabled: !n || !n.open, action: () => runCommand('copyPrompt') },
-    { label: '审阅文件…', disabled: !doc, action: () => { const r = $('#menu-btn').getBoundingClientRect(); reviewMenu(v.cmts, { x: r.right - 240, y: r.bottom + 4 }); } },
-    { label: '提示词模板…', action: () => runCommand('promptTemplate') },
-    { label: '配置 AI 工具（MCP）…', action: () => runCommand('aiSetup') },
+    { title: uiText("main.give-it-to-ai") },
+    { label: uiText("main.run-ai-tool"), disabled: !n?.open, action: () => runAi(v.cmts) },
+    { label: uiText("main.ai-command-line-template"), action: manageTemplates },
+    { label: uiText("commentlist.copy-as-prompt"), kbd: shortcutHint('copyPrompt'), disabled: !n || !n.open, action: () => runCommand('copyPrompt') },
+    { label: uiText("commentlist.reviewing-documents"), disabled: !doc, action: () => { const r = $('#menu-btn').getBoundingClientRect(); reviewMenu(v.cmts, { x: r.right - 240, y: r.bottom + 4 }); } },
+    { label: uiText("commentlist.prompt-template"), action: () => runCommand('promptTemplate') },
+    { label: uiText("main.set-up-ai-tools-mcp"), action: () => runCommand('aiSetup') },
     { sep: true },
-    { title: '编辑器' },
-    { label: '自动换行', checked: settings.editor.wordWrap, action: () => runCommand('wordWrap') },
-    { label: '格式工具栏', checked: settings.editor.formatToolbar, action: () => setSettings({ editor: { formatToolbar: !settings.editor.formatToolbar } }).catch(e => toast(String(e), { error: true })) },
-    { label: 'Vim 键位', checked: settings.editor.vim, action: () => setSettings({ editor: { vim: !settings.editor.vim } }).catch(e => toast(String(e), { error: true })) },
-    { label: '粘贴图片目录…', action: async () => {
-      const r = await ask({ title: '粘贴图片目录', message: '相对于当前 Markdown 文档，可使用多级目录。',
-        input: { value: settings.editor.imageDirectory }, buttons: [{ id: 'ok', label: '保存', primary: true }, { id: 'cancel', label: '取消' }] });
+    { title: uiText("main.editor") },
+    { label: uiText("main.word-wrap"), checked: settings.editor.wordWrap, action: () => runCommand('wordWrap') },
+    { label: uiText("main.formatting-toolbar"), checked: settings.editor.formatToolbar, action: () => setSettings({ editor: { formatToolbar: !settings.editor.formatToolbar } }).catch(e => toast(String(e), { error: true })) },
+    { label: uiText("main.vim-key-bindings"), checked: settings.editor.vim, action: () => setSettings({ editor: { vim: !settings.editor.vim } }).catch(e => toast(String(e), { error: true })) },
+    { label: uiText("main.paste-picture-directory"), action: async () => {
+      const r = await ask({ title: uiText("main.paste-picture-directory-2"), message: uiText("main.multiple-directories-can-be-used-relative-to"),
+        input: { value: settings.editor.imageDirectory }, buttons: [{ id: 'ok', label: uiText("ai_cli.save"), primary: true }, { id: 'cancel', label: uiText("ai_cli.cancel") }] });
       if (r.id === 'ok') await setSettings({ editor: { imageDirectory: r.value.trim() } }).catch(e => toast(String(e), { error: true }));
     } },
-    { label: '自动保存：关闭', checked: auto === 'off', action: () => setAutoSave('off') },
-    { label: `自动保存：停止输入 ${settings.editor.autoSaveDelay / 1000} 秒后`, checked: auto === 'afterDelay', action: () => setAutoSave('afterDelay') },
-    { label: '自动保存：窗口失去焦点时', checked: auto === 'onBlur', action: () => setAutoSave('onBlur') },
+    { label: uiText("main.autosave-off"), checked: auto === 'off', action: () => setAutoSave('off') },
+    { label: uiText("main.autosave-stop-entering-1-seconds", settings.editor.autoSaveDelay / 1000), checked: auto === 'afterDelay', action: () => setAutoSave('afterDelay') },
+    { label: uiText("main.autosave-when-the-window-loses-focus"), checked: auto === 'onBlur', action: () => setAutoSave('onBlur') },
     { sep: true },
-    { title: 'AI 跟随' },
-    { label: '自动重载', checked: !settings.follow || settings.follow.autoReload !== false, action: () => runCommand('autoReload') },
+    { title: uiText("main.ai-follow") },
+    { label: uiText("main.autoreload"), checked: !settings.follow || settings.follow.autoReload !== false, action: () => runCommand('autoReload') },
     { sep: true },
-    { label: '设为默认打开方式…', action: () => runCommand('fileTypes') },
-    { label: 'PlantUML 渲染…', action: () => configurePlantuml().catch(e => toast(String(e), { error: true })) },
-    { label: '帮助…', note: '欢迎文档 · 快捷键', action: () => runCommand('help') },
+    { label: uiText("help.set-as-default-app"), action: () => runCommand('fileTypes') },
+    { label: uiText("main.plantuml-render"), action: () => runCommand('plantuml') },
+    { label: uiText("main.settings"), kbd: shortcutHint('openSettings'), action: () => runCommand('openSettings') },
+    { label: uiText("main.command-palette"), kbd: shortcutHint('palette'), action: () => runCommand('palette') },
+    { label: uiText("main.help"), note: uiText("main.welcome-to-the-document-shortcut"), action: () => runCommand('help') },
     { sep: true },
-    { label: '关于 Postil', action: () => runCommand('about') },
+    { label: uiText("help.about-postil"), action: () => runCommand('about') },
   ], $('#menu-btn'), { align: 'right' });
 }
 
@@ -1089,10 +1254,10 @@ function mainMenu() {
 async function redecode(v, name) {
   if (v.dirty) {
     const r = await choose({
-      title: '重新解码会丢弃未保存的修改',
-      message: `“${basename(v.tab.path)}”有未保存的修改。以其他编码重新打开会按新编码重新读取磁盘上的文件，这些修改会丢失。`,
-      detail: '只想改变保存时用的编码，请用下面的“转换编码并保存”。',
-      buttons: [{ id: 'go', label: '丢弃修改并重新打开', danger: true }, { id: 'cancel', label: '取消', primary: true }], cancel: 'cancel',
+      title: uiText("main.redecode-confirm"),
+      message: uiText("main.1-has-unsaved-changes-reopening-the-files", basename(v.tab.path)),
+      detail: uiText("main.convert-save-tooltip"),
+      buttons: [{ id: 'go', label: uiText("main.discard-changes-and-reopen"), danger: true }, { id: 'cancel', label: uiText("ai_cli.cancel"), primary: true }], cancel: 'cancel',
     });
     if (r !== 'go') return;
     await v.discard();
@@ -1108,11 +1273,11 @@ async function encodingMenu() {
   const d = v.data;
   const r = $('#sb-enc').getBoundingClientRect();
   showMenu([
-    { title: '以其他编码重新打开（重新解码）' },
+    { title: uiText("main.reopen-with-other-codes-recoded") },
     ...list.map((name) => ({ label: name, checked: d.encoding === name, action: () => redecode(v, name) })),
-    { label: '自动识别', checked: !v.tab.encoding, action: () => redecode(v, null) },
+    { label: uiText("main.automatic-recognition"), checked: !v.tab.encoding, action: () => redecode(v, null) },
     { sep: true },
-    { title: '转换编码并保存' },
+    { title: uiText("main.convert-encoding-and-save") },
     ...ENCODE_TARGETS.map((t) => ({
       label: t.label, checked: d.encoding === t.encoding && !!d.bom === t.bom, disabled: v.isReadonly(),
       action: () => saveView(v, { encoding: t.encoding, bom: t.bom }),
@@ -1127,11 +1292,11 @@ function eolMenu() {
   const cur = v.eolOverride || d.eol;
   const r = $('#sb-eol').getBoundingClientRect();
   showMenu([
-    { title: d.eol === 'Mixed' ? '文件里混用了多种换行符' : `文件的换行符：${d.eol}` },
+    { title: d.eol === 'Mixed' ? uiText("main.multiple-line-breaks-are-used-in-the") : uiText("main.line-breaks-for-files-1", d.eol) },
     { label: 'CRLF（Windows）', checked: cur === 'CRLF', disabled: v.isReadonly(), action: () => v.setEol('CRLF') },
     { label: 'LF（Unix / macOS）', checked: cur === 'LF', disabled: v.isReadonly(), action: () => v.setEol('LF') },
     { sep: true },
-    { title: '转换后保存时整篇改用新的换行符' },
+    { title: uiText("main.change-whole-text-to-a-new-line") },
   ], { x: r.left, y: r.top - 4 });
 }
 
@@ -1145,82 +1310,54 @@ function browserKey(e) {
     (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight'));
 }
 
+const tabSwitchCommands = new Set(['nextTab', 'prevTab', ...Array.from({ length: 9 }, (_, i) => `tab${i + 1}`)]);
+
 // 捕获阶段：应用级快捷键，焦点在哪里都生效。处理过的按键不再交给编辑器
 window.addEventListener('keydown', (e) => {
   // 输入法正在组字、对话框或冲突合并视图开着：都不处理
-  if (e.isComposing || e.keyCode === 229 || dialogOpen() || mergeOpen()) return;
-  const ctrl = e.ctrlKey || e.metaKey;
-  const code = e.code;
-  // 看大图时按键先给灯箱
-  if (lightboxOpen()) {
-    if (lightboxKey(e)) { e.preventDefault(); e.stopPropagation(); return; }
-    if (!ctrl) { if (browserKey(e)) e.preventDefault(); return; }
-  }
-  const v = activeView();
+  if (e.isComposing || e.keyCode === 229 || dialogOpen() || e.defaultPrevented) return;
+  if (menuOpen() && ['Escape', 'Tab', 'Enter', ' ', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
   const stop = () => { e.preventDefault(); e.stopPropagation(); closeMenu(); };
+  const global = shortcutFor(e, ['app']);
+  if (mergeOpen()) {
+    if (global === 'palette' && !e.repeat) { stop(); runCommand(global); }
+    return;
+  }
+  if (e.target.closest?.('.cmt-composer, .cmt-editor') &&
+      (e.key === 'Escape' || matchesShortcut('submitComment', e))) return;
+  const inLightbox = lightboxOpen();
+  if (inLightbox) {
+    if (lightboxKey(e)) { stop(); return; }
+    // 优先处理灯箱操作，保留切换标签和已有 Ctrl/Cmd 窗口操作。
+    if (global === 'palette') { stop(); if (!e.repeat) runCommand(global); return; }
+    if (!e.ctrlKey && !e.metaKey && !tabSwitchCommands.has(global)) return;
+  }
   if (reading.key(e)) { stop(); return; }
-  if (reading.mode === 'present') return;
-  if (!ctrl && !e.altKey && !e.shiftKey && (e.key === 'F5' || e.key === 'F11')) {
-    stop();
-    if (!e.repeat) runCommand(e.key === 'F5' ? 'present' : 'focus');
+  if (reading.mode) {
+    if (['palette', 'present', 'focus'].includes(global) && !e.repeat) { stop(); runCommand(global); }
     return;
   }
-  if (reading.mode === 'focus') return;
-  // 批注的输入框（新建、回复）自己处理 Esc 和 Ctrl+Enter
-  const inCmt = e.target.closest && e.target.closest('.cmt-composer, .cmt-editor');
-  if (inCmt && (e.key === 'Escape' || (e.key === 'Enter' && ctrl))) return;
-  if (e.key === 'Escape' && composer.isOpen()) { stop(); composer.close(); return; }
-  if (e.key === 'F1' && !ctrl && !e.altKey && !e.shiftKey) { stop(); runCommand('shortcuts'); return; }
-  if (e.key === 'F3' && !ctrl) { stop(); find.step(e.shiftKey ? -1 : 1, { editor: sourceContext(v) }); return; }
-  if (e.altKey && !ctrl && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
-    stop();
-    if (v) { if (e.key === 'ArrowLeft') v.goBack(); else v.goForward(); }
-    return;
+  if (e.key === 'Escape') {
+    if (composer.isOpen()) { stop(); composer.close(); return; }
+    if (find.isOpen()) { stop(); find.close(); return; }
+    if (sidebar.closeFloat()) { stop(); return; }
   }
-  if (!ctrl && !e.altKey && code === 'KeyN' && v && v.tab.mode !== 'source' && !e.target.closest?.('input, textarea, [contenteditable="true"], .cm-editor') && v.marks.step(e.shiftKey ? -1 : 1)) {
-    stop(); return;
-  }
-  // Alt+↓ / Alt+↑：下一条 / 上一条批注（源码编辑器里留给“移动行”）
-  if (e.altKey && !ctrl && !e.shiftKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && v && v.data && !sourceContext(v) && !(e.target.closest && e.target.closest('input, textarea'))) {
-    stop();
-    v.cmts.step(e.key === 'ArrowDown' ? 1 : -1);
-    return;
-  }
-  if (e.key === 'Escape' && find.isOpen()) { stop(); find.close(); return; }
-  if (e.key === 'Escape' && sidebar.closeFloat()) { stop(); return; }
-  if (!ctrl) return;
-  if (code === 'KeyM' && e.altKey && !e.shiftKey) { stop(); runCommand('newComment'); return; }
-  // Ctrl+Z：焦点不在编辑器和输入框里时撤销批注操作（解决、删除、应用修改建议）
-  if (code === 'KeyZ' && !e.shiftKey && !e.altKey && v && v.cmts.canUndo() && !sourceContext(v) && !(e.target.closest && e.target.closest('input, textarea, .cm-editor'))) {
-    stop();
-    v.cmts.undo();
-    return;
-  }
-  const shift = e.shiftKey;
-  let handled = true;
-  // Ctrl+Shift+C：复制为提示词（PRD §9.3）；Ctrl+C 照常复制
-  if (code === 'KeyC') { if (shift && !e.altKey) { stop(); runCommand('copyPrompt'); } return; }
-  if (code === 'KeyI' && shift && !e.altKey) runCommand('copyLongImage');
-  else if (code === 'KeyP' && !shift && !e.altKey) runCommand('print');
-  else if (code === 'KeyS') runCommand(shift ? 'saveAs' : 'save');
-  else if (code === 'KeyF' && !shift && !e.altKey) runCommand('find');
-  else if (code === 'KeyH' && !shift && !e.altKey) { if (sourceContext(v)) runCommand('replace'); }
-  else if (code === 'KeyG' && !shift && !e.altKey) runCommand('gotoLine');
-  else if (code === 'KeyB' && !shift && !e.altKey && !sourceContext(v) && !e.target.closest?.('input, textarea, [contenteditable="true"]')) sidebar.toggle();
-  else if (code === 'KeyO' && !e.altKey) runCommand(shift ? 'openFolder' : 'open');
-  else if (code === 'KeyN' && !e.altKey) runCommand(shift ? 'newWindow' : 'newTab');
-  else if ((code === 'KeyW' || e.key === 'F4') && !e.altKey) runCommand('closeTab');
-  else if (code === 'KeyT' && shift && !e.altKey) runCommand('reopen');
-  else if (code === 'Tab' || code === 'PageDown' || code === 'PageUp') mgr.step(code === 'PageUp' || (code === 'Tab' && shift) ? -1 : 1);
-  else if (/^Digit[1-9]$/.test(code) && !shift && !e.altKey) mgr.nth(code === 'Digit9' ? -1 : Number(code.slice(5)) - 1);
-  else if (code === 'KeyE' && !shift && !e.altKey) { if (v) setMode(v.tab.mode === 'read' ? 'source' : 'read'); }
-  else if (code === 'Backslash' && !shift && !e.altKey) { if (v) setMode(v.tab.mode === 'split' ? 'read' : 'split'); }
-  else if (code === 'Equal' || code === 'NumpadAdd') zoomBy(0.1);
-  else if (code === 'Minus' || code === 'NumpadSubtract') zoomBy(-0.1);
-  else if (code === 'Digit0' || code === 'Numpad0') zoomBy(0);
-  else if (code === 'Comma' && !shift && !e.altKey) runCommand('openSettings');
-  else handled = false;
-  if (handled) stop();
+  const scopes = ['app'];
+  const v = activeView();
+  const field = e.target.closest?.('input,textarea,select,[contenteditable="true"]');
+  if (e.target.closest?.('#findbar')) scopes.push('find');
+  if (sourceContext(v) && (!field || v.editor?.hasFocus())) scopes.push('editor');
+  else if (!field && !e.target.closest?.('.cmt-card')) scopes.push('read');
+  const command = shortcutFor(e, scopes);
+  if (!command) return;
+  // CodeMirror 处理其编辑命令，兼容 Vim 和 Tab 焦点导航。
+  if (commandScopes.get(command) === 'editor' && command !== 'replace' &&
+      (v?.editor?.hasFocus() || ['indent', 'outdent', 'insertLineBreak'].includes(command))) return;
+  if ((command === 'nextChange' || command === 'prevChange') && !v?.marks.items.length) return;
+  if (command === 'undoComment' && !v?.cmts.canUndo()) return;
+  if (!commandAvailable(command, inLightbox) && command !== 'palette') return;
+  stop();
+  if (!e.repeat || ['findNext', 'findPrev', 'nextTab', 'prevTab', 'zoomIn', 'zoomOut'].includes(command)) runCommand(command);
 }, true);
 
 // 冒泡阶段：编辑器没处理的浏览器默认快捷键一律屏蔽（编辑器处理过的按键它自己已经阻止了默认行为）
@@ -1255,24 +1392,24 @@ function editorMenu(v, e) {
   const sel = ed.selectedText();
   const line = ed.cursor().line;
   showMenu([
-    { label: '撤销', kbd: 'Ctrl+Z', disabled: ro || !ed.canUndo(), action: () => ed.undo() },
-    { label: '重做', kbd: 'Ctrl+Y', disabled: ro || !ed.canRedo(), action: () => ed.redo() },
+    { label: uiText("comments.undo"), kbd: shortcutHint('undo'), disabled: ro || !ed.canUndo(), action: () => ed.undo() },
+    { label: uiText("main.redo"), kbd: shortcutHint('redo'), disabled: ro || !ed.canRedo(), action: () => ed.redo() },
     { sep: true },
-    { label: '剪切', kbd: 'Ctrl+X', disabled: ro || !sel, action: () => navigator.clipboard.writeText(sel).then(() => ed.replaceSelection('', 'delete.cut')) },
-    { label: '复制', kbd: 'Ctrl+C', disabled: !sel, action: () => navigator.clipboard.writeText(sel) },
+    { label: uiText("main.cut"), kbd: 'Ctrl+X', disabled: ro || !sel, action: () => navigator.clipboard.writeText(sel).then(() => ed.replaceSelection('', 'delete.cut')) },
+    { label: uiText("ai_setup.copy"), kbd: 'Ctrl+C', disabled: !sel, action: () => navigator.clipboard.writeText(sel) },
     {
-      label: '粘贴', kbd: 'Ctrl+V', disabled: ro,
+      label: uiText("main.paste"), kbd: 'Ctrl+V', disabled: ro,
       action: () => pasteIntoEditor(v),
     },
-    { label: '全选', kbd: 'Ctrl+A', action: () => ed.selectAll() },
-    ...(v.data.kind === 'markdown' && !ro ? [{ label: '对齐表格', action: () => v.format('formatTable') }] : []),
+    { label: uiText("main.select-all"), kbd: 'Ctrl+A', action: () => ed.selectAll() },
+    ...(v.data.kind === 'markdown' && !ro ? [{ label: uiText("editor-tools.alignment-table"), action: () => v.format('formatTable') }] : []),
     { sep: true },
-    { label: '查找…', kbd: 'Ctrl+F', action: () => { ed.focus(); runCommand('find'); } },
-    { label: '替换…', kbd: 'Ctrl+H', disabled: ro, action: () => { ed.focus(); runCommand('replace'); } },
-    { label: '转到行…', kbd: 'Ctrl+G', action: () => runCommand('gotoLine') },
+    { label: uiText("main.find"), kbd: shortcutHint('find'), action: () => { ed.focus(); runCommand('find'); } },
+    { label: uiText("main.replace"), kbd: shortcutHint('replace'), disabled: ro, action: () => { ed.focus(); runCommand('replace'); } },
+    { label: uiText("main.go-to-line-2"), kbd: shortcutHint('gotoLine'), action: () => runCommand('gotoLine') },
     { sep: true },
     {
-      label: `在阅读视图中查看（第 ${line + 1} 行）`, disabled: v.gated,
+      label: uiText("main.view-in-reading-view-line-1", line + 1), disabled: v.gated,
       action: () => { if (v.tab.mode === 'source') v.setMode('read'); v.scrollToLine(Math.max(0, line - 2)); setTimeout(() => v.map.flashLine(line), 60); },
     },
   ], { x: e.clientX, y: e.clientY });
@@ -1287,33 +1424,41 @@ window.addEventListener('contextmenu', (e) => {
   if (v && v.editor && v.src.contains(e.target) && e.target.closest('.cm-editor')) { editorMenu(v, e); return; }
   const sel = String(window.getSelection() || '');
   const items = [];
-  if (sel) items.push({ label: '复制', kbd: 'Ctrl+C', action: () => navigator.clipboard.writeText(sel) });
+  const bounds = e.target.getBoundingClientRect();
+  const point = e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : { x: bounds.left, y: bounds.bottom };
+  if (sel) items.push({ label: uiText("ai_setup.copy"), kbd: 'Ctrl+C', action: () => navigator.clipboard.writeText(sel) });
   const inDoc = v && v.data && !v.gated && v.content.contains(e.target);
   if (inDoc) {
     const scope = platformCopyScope(v);
-    if (readingAvailable(v) && scope.range) items.push({ label: '朗读选中内容', action: () => speech.start(v, scope.range) });
-    items.push({ label: scope.range ? '复制选中内容为富文本' : '复制全文为富文本', action: () => runCommand('copyRich') });
-    const point = { x: e.clientX, y: e.clientY };
-    items.push({ label: '复制到平台…', action: () => platformMenu(v, scope, point) });
+    if (readingAvailable(v) && scope.range) items.push({ label: uiText("main.speak-selection"), action: () => speech.start(v, scope.range) });
+    items.push({ label: scope.range ? uiText("main.copy-selection-as-rich-text") : uiText("main.copy-the-full-text-as-rich"), action: () => runCommand('copyRich') });
+    items.push({ label: uiText("main.copy-to-platform"), action: () => platformMenu(v, scope, point) });
     let svg = e.target.closest('svg:not(.katex svg)');
     for (let outer = svg?.parentElement?.closest('svg'); outer; outer = svg.parentElement?.closest('svg')) svg = outer;
     const figure = e.target.closest('.mermaid-block') || svg || e.target.closest('table');
     if (figure) {
       const table = figure.matches('table');
-      const subject = table ? '表格' : '图表';
+      const subject = table ? uiText("anchor.table") : uiText("anchor.diagram");
       const revision = v.renderSeq;
       const output = (format, save = false) => exportFigure(v, figure, format, save, revision, exportHooks);
       for (const format of ['png', 'svg']) {
-        items.push({ label: `复制${subject}为 ${format.toUpperCase()}`, action: () => output(format) },
-          { label: `${subject}另存为 ${format.toUpperCase()}…`, action: () => output(format, true) });
+        items.push({ label: uiText("main.copy-1-as-2", subject, format.toUpperCase()), action: () => output(format) },
+          { label: uiText("main.save-1-as-2", subject, format.toUpperCase()), action: () => output(format, true) });
       }
-      if (table) items.push({ label: '复制表格为 TSV', action: () => output('tsv') });
+      if (table) items.push({ label: uiText("main.copy-table-as-tsv"), action: () => output('tsv') });
+      const diagram = figure.closest('.mermaid-block');
+      const targets = table ? [...figure.querySelectorAll('td,th')].map(cell => elementAt(v, cell)).filter(Boolean)
+        : diagram ? diagramTargets(diagram) : [];
+      if (targets.length) items.push({ label: uiText("main.select-comment-object"), action: () => showMenu(targets.map((target, i) => ({
+        label: target.element?.text || target.el.textContent.trim() || uiText("main.elements-1", i + 1),
+        action: () => compose(v, { element: target }),
+      })), point) });
     }
   }
   const blk = inDoc && e.target.closest('[data-line]');
   if (blk) {
     const line = v.lineAt(blk, e.clientY);
-    items.push({ label: `在源码中查看（第 ${line + 1} 行）`, note: '双击', action: () => v.revealSource(line) });
+    items.push({ label: uiText("main.view-in-source-code-line-1", line + 1), note: uiText("main.double-click"), action: () => v.revealSource(line) });
   }
   if (inDoc) {
     const at = { left: e.clientX, right: e.clientX, top: e.clientY, bottom: e.clientY, width: 1, height: 1 };
@@ -1323,26 +1468,26 @@ window.addEventListener('contextmenu', (e) => {
     items.push({ sep: true });
     if (range) {
       const r = range.cloneRange();
-      items.push({ label: '批注选中的文字', kbd: 'Ctrl+Alt+M', action: () => compose(v, { range: r }) });
-      items.push({ label: '建议修改…', action: () => compose(v, { range: r }, null, 'suggestion') });
-      items.push({ label: '提问…', action: () => compose(v, { range: r }, null, 'question') });
+      items.push({ label: uiText("composer.note-selected-text"), kbd: shortcutHint('newComment'), action: () => compose(v, { range: r }) });
+      items.push({ label: uiText("main.suggested-changes"), action: () => compose(v, { range: r }, null, 'suggestion') });
+      items.push({ label: uiText("main.question"), action: () => compose(v, { range: r }, null, 'question') });
     }
-    if (x) items.push({ label: x.kind === 'cell' ? '批注这个单元格' : x.kind === 'node' ? '批注这个节点' : x.kind === 'edge' ? '批注这条连线' : x.kind === 'data' ? '批注这个数据项' : '批注这个标签', action: () => compose(v, { element: x }, at) });
-    if (top) items.push({ label: '批注这一块', action: () => compose(v, { block: top }) });
-    items.push({ label: '添加全文意见…', action: () => compose(v, { document: true }, at) });
+    if (x) items.push({ label: x.kind === 'cell' ? uiText("main.note-this-cell") : x.kind === 'node' ? uiText("main.note-this-node") : x.kind === 'edge' ? uiText("main.note-this-connection") : x.kind === 'data' ? uiText("main.annotate-this-data-entry") : uiText("main.comment-this-label"), action: () => compose(v, { element: x }, at) });
+    if (top) items.push({ label: uiText("composer.note-this-block"), action: () => compose(v, { block: top }) });
+    items.push({ label: uiText("main.add-document-comment"), action: () => compose(v, { document: true }, at) });
     items.push(
       { sep: true },
-      { label: '复制当前章节为长图', action: () => runCommand('copySectionImage') },
-      { label: '复制全文为长图', kbd: 'Ctrl+Shift+I', action: () => runCommand('copyLongImage') },
-      { label: '导出 HTML…', action: () => runCommand('exportHtml') },
-      { label: '导出 Word 文档…', action: () => runCommand('exportDocx') },
-      { label: '导出 PDF…', action: () => runCommand('exportPdf') },
-      { label: '打印…', kbd: 'Ctrl+P', action: () => runCommand('print') },
+      { label: uiText("main.copy-current-section-as-long-image"), action: () => runCommand('copySectionImage') },
+      { label: uiText("main.copy-document-as-long-image"), kbd: shortcutHint('copyLongImage'), action: () => runCommand('copyLongImage') },
+      { label: uiText("main.export-html"), action: () => runCommand('exportHtml') },
+      { label: uiText("main.export-word-document"), action: () => runCommand('exportDocx') },
+      { label: uiText("main.export-pdf"), action: () => runCommand('exportPdf') },
+      { label: uiText("main.print"), kbd: shortcutHint('print'), action: () => runCommand('print') },
     );
   }
-  if (v && v.data) items.push({ sep: true }, { label: '查找…', kbd: 'Ctrl+F', action: () => runCommand('find') });
+  if (v && v.data) items.push({ sep: true }, { label: uiText("main.find"), kbd: shortcutHint('find'), action: () => runCommand('find') });
   if (!items.length) return;
-  showMenu(items, { x: e.clientX, y: e.clientY });
+  showMenu(items, point);
 });
 
 /** 右键所在的顶层块（可以整块批注的） */
@@ -1409,7 +1554,7 @@ async function boot() {
     on('postil://toast', (p) => toast(p.msg, { error: !!p.error })),
     on('postil://close-request', async () => {
       await ready;
-      if (mergeOpen()) { toast('请先完成或取消当前的冲突合并', { ms: 2600 }); return; }
+      if (mergeOpen()) { toast(uiText("main.please-complete-or-cancel-the-current-conflict"), { ms: 2600 }); return; }
       mgr.confirmCloseWindow();
     }),
     on('postil://settings', refreshSettings),
@@ -1557,7 +1702,7 @@ window.__postil = {
   /** 测试用：当前标签的阅读视图，按当前主题和明暗把全部 Mermaid 图画完 */
   drawAllDiagrams: () => { const v = activeView(); return v && v.data ? v.drawAllDiagrams() : null; },
   /** F13 路径与设置重载诊断 */
-  paths: () => ({ welcome: init?.welcomePath || '', settings: init?.settingsPath || '', dataDir: init?.dataDir || '', portable: !!(init && init.portable) }),
+  paths: () => ({ welcome: welcomePath(), settings: init?.settingsPath || '', dataDir: init?.dataDir || '', portable: !!(init && init.portable) }),
   reloadSettings: () => invoke('reload_settings'),
   /** F5 MCP 诊断辅助 */
   readerContext: () => buildReaderContext(mgr, activeView()),

@@ -1,3 +1,4 @@
+import { t as uiText } from './i18n.js';
 import { invoke } from './ipc.js';
 import { readingAvailable } from './reading.js';
 import { el, sleep, textWalker, toast } from './util.js';
@@ -69,9 +70,9 @@ function* speechChunks(text) {
 
 export class ReadingSpeech {
   constructor() {
-    this.bar = el('div', 'reading-speech', { role: 'group', 'aria-label': '朗读控制' });
+    this.bar = el('div', 'reading-speech', { role: 'group', 'aria-label': uiText("reading-speech.speech-control") });
     this.status = el('span', '', { role: 'status' });
-    this.rate = el('select', '', { 'aria-label': '朗读语速' });
+    this.rate = el('select', '', { 'aria-label': uiText("reading-speech.speech-speed") });
     for (const [value, text] of RATES) this.rate.append(el('option', '', { value, text }));
     this.rate.value = '0';
     try {
@@ -81,7 +82,7 @@ export class ReadingSpeech {
     this.rate.addEventListener('change', () => {
       try { localStorage.setItem('postil:reading-rate', this.rate.value); } catch { /* 忽略 */ }
     });
-    const stop = el('button', 'reading-button', { type: 'button', text: '停止朗读' });
+    const stop = el('button', 'reading-button', { type: 'button', text: uiText("main.stop-speaking") });
     stop.addEventListener('click', () => this.stop());
     this.bar.append(this.status, this.rate, stop);
     this.bar.hidden = true;
@@ -102,7 +103,7 @@ export class ReadingSpeech {
     this.stop();
     const session = { view, sequence: view.renderSeq, native: this.platform === 'windows' };
     this.session = session;
-    this.status.textContent = range ? '朗读选中内容' : '朗读全文';
+    this.status.textContent = range ? uiText("main.speak-selection") : uiText("main.speak-full-text");
     this.bar.hidden = false;
     try {
       await this.pendingStop;
@@ -116,7 +117,7 @@ export class ReadingSpeech {
           await this.speak(session, chunk);
         }
       }
-      if (!hasText && this.session === session) toast('没有可朗读的文字');
+      if (!hasText && this.session === session) toast(uiText("reading-speech.no-text-to-read"));
     } catch (e) {
       if (this.session === session) toast(String(e), { error: true });
     } finally {
@@ -138,7 +139,7 @@ export class ReadingSpeech {
     const synth = window.speechSynthesis;
     const voices = synth?.getVoices().filter(v => v.localService) || [];
     const voice = voices.find(v => v.lang.toLowerCase().startsWith(chinese ? 'zh' : 'en')) || voices.find(v => v.default) || voices[0];
-    if (!voice) throw new Error('系统没有可用的离线朗读语音');
+    if (!voice) throw new Error(uiText("reading-speech.no-offline-speaking-voice-available-in-the"));
     await new Promise((resolve, reject) => {
       const utterance = new SpeechSynthesisUtterance(text);
       utterance.voice = voice;
@@ -146,7 +147,7 @@ export class ReadingSpeech {
       utterance.rate = parseFloat(RATES.find(([value]) => rate === value)[1]);
       session.cancel = resolve;
       utterance.onend = resolve;
-      utterance.onerror = () => reject(new Error('系统朗读失败'));
+      utterance.onerror = () => reject(new Error(uiText("reading-speech.system-speak-failed")));
       synth.speak(utterance);
     });
     session.cancel = null;

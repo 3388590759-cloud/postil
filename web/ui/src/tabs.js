@@ -1,5 +1,7 @@
 // 标签管理（F1-01、F1-03）：标签栏、切换、关闭与重新打开、拖动排序、拖出成新窗口 / 合并到别的窗口；
 // 未保存的标签显示圆点，关闭前询问保存（F3-04），拖到别的窗口时未保存的内容跟着走
+import { t as uiText } from './i18n.js';
+import { shortcutHint } from './shortcuts.js';
 import { invoke, log } from './ipc.js';
 import { el, basename, toast } from './util.js';
 import { DocView } from './docview.js';
@@ -56,9 +58,27 @@ export class TabManager {
       if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) { tabsEl.scrollLeft += e.deltaY; e.preventDefault(); }
     }, { passive: false });
     tabsEl.addEventListener('dblclick', (e) => { if (e.target === tabsEl) this.newTab(); });
+    tabsEl.addEventListener('keydown', (e) => this.tabKey(e));
   }
 
   cmd(name) { this.onCommand(name); }
+
+  refreshCopy() {
+    for (const tab of this.tabs) {
+      const text = tab.path ? basename(tab.path) : uiText("tabs.new-tab");
+      tab.el.querySelector('.tab-title').textContent = text;
+      tab.el.setAttribute('aria-label', text);
+      tab.el.title = tab.path || text;
+      const close = tab.el.querySelector('.tab-close');
+      close.setAttribute('aria-label', uiText("ai_cli.close"));
+    }
+    if (this.start.el.isConnected) this.start.refresh();
+    this.refreshShortcutHints();
+  }
+
+  refreshShortcutHints() {
+    for (const tab of this.tabs) tab.el.querySelector('.tab-close').title = shortcutHint('closeTab');
+  }
 
   active() { return this.tabs.find((t) => t.id === this.activeId) || null; }
 
@@ -243,7 +263,7 @@ export class TabManager {
     const t = view.tab;
     if (t.el) {
       t.el.classList.toggle('dirty', view.dirty);
-      t.el.title = (t.path || '新标签页') + (view.dirty ? '（未保存）' : '');
+      t.el.title = (t.path || uiText("tabs.new-tab")) + (view.dirty ? uiText("tabs.unsaved") : '');
     }
     if (t.id === this.activeId) this.onActive(t);
     this.reportDirty();
@@ -275,7 +295,7 @@ export class TabManager {
     const t = view.tab;
     if (t.id === this.activeId) t.seen = Date.now();
     t.el.querySelector('.tab-title').textContent = basename(t.path);
-    t.el.title = t.path + (view.dirty ? '（未保存）' : '');
+    t.el.title = t.path + (view.dirty ? uiText("tabs.unsaved") : '');
     if (t.id === this.activeId) this.onActive(t);
     this.changed(true);
   }
@@ -303,6 +323,8 @@ export class TabManager {
       const on = x === t;
       x.el.classList.toggle('active', on);
       x.el.setAttribute('aria-selected', on ? 'true' : 'false');
+      x.el.tabIndex = on ? 0 : -1;
+      x.el.querySelector('.tab-close').tabIndex = on ? 0 : -1;
       if (x.view) x.view.el.classList.toggle('active', on);
     }
     this.start.el.classList.toggle('active', !t.view);
@@ -438,13 +460,13 @@ export class TabManager {
 
   // ---------- 标签元素 ----------
   tabEl(t) {
-    const e = el('div', 'tab', { role: 'tab', 'data-id': t.id });
+    const e = el('div', 'tab', { role: 'tab', 'data-id': t.id, tabindex: '-1', 'aria-label': t.path ? basename(t.path) : uiText("tabs.new-tab") });
     const title = el('span', 'tab-title');
-    const close = el('button', 'tab-close', { type: 'button', title: '关闭 (Ctrl+W)', 'aria-label': '关闭' });
+    const close = el('button', 'tab-close', { type: 'button', title: shortcutHint('closeTab'), 'aria-label': uiText("ai_cli.close"), tabindex: '-1' });
     close.innerHTML = '<svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg>';
     e.append(title, close);
-    title.textContent = t.path ? basename(t.path) : '新标签页';
-    e.title = t.path || '新标签页';
+    title.textContent = t.path ? basename(t.path) : uiText("tabs.new-tab");
+    e.title = t.path || uiText("tabs.new-tab");
     close.addEventListener('pointerdown', (ev) => ev.stopPropagation());
     close.addEventListener('click', (ev) => { ev.stopPropagation(); this.close(t.id); });
     e.addEventListener('pointerdown', (ev) => this.onPointer(ev, t));
@@ -454,18 +476,38 @@ export class TabManager {
     return e;
   }
 
+  tabKey(e) {
+    if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey || !e.target.matches('.tab')) return;
+    const index = this.tabs.findIndex(t => t.id === e.target.dataset.id);
+    if (index < 0) return;
+    if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+      e.preventDefault();
+      this.tabMenu(this.tabs[index], null);
+      return;
+    }
+    let next = index;
+    if (e.key === 'ArrowRight') next = (index + 1) % this.tabs.length;
+    else if (e.key === 'ArrowLeft') next = (index + this.tabs.length - 1) % this.tabs.length;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = this.tabs.length - 1;
+    else if (e.key !== 'Enter' && e.key !== ' ') return;
+    e.preventDefault();
+    this.activate(this.tabs[next].id);
+    this.tabs[next].el.focus();
+  }
+
   tabMenu(t, ev) {
     const i = this.tabs.indexOf(t);
     showMenu([
-      { label: '关闭', kbd: 'Ctrl+W', action: () => this.close(t.id) },
-      { label: '关闭其他标签', disabled: this.tabs.length < 2, action: () => this.closeOthers(t.id) },
-      { label: '关闭右侧标签', disabled: i === this.tabs.length - 1, action: () => this.closeRight(t.id) },
+      { label: uiText("ai_cli.close"), kbd: shortcutHint('closeTab'), action: () => this.close(t.id) },
+      { label: uiText("tabs.close-other-tabs"), disabled: this.tabs.length < 2, action: () => this.closeOthers(t.id) },
+      { label: uiText("tabs.close-right-tab"), disabled: i === this.tabs.length - 1, action: () => this.closeRight(t.id) },
       { sep: true },
-      { label: '移到新窗口', disabled: this.tabs.length < 2, action: () => this.toNewWindow(t) },
+      { label: uiText("tabs.move-to-new-window"), disabled: this.tabs.length < 2, action: () => this.toNewWindow(t) },
       { sep: true },
-      { label: '复制路径', disabled: !t.path, action: () => navigator.clipboard.writeText(t.path).then(() => toast('已复制路径')) },
-      { label: '在资源管理器中显示', disabled: !t.path, action: () => invoke('reveal_path', { path: t.path }).catch((e) => toast(String(e), { error: true })) },
-    ], { x: ev.clientX, y: ev.clientY });
+      { label: uiText("filetree.copy-path"), disabled: !t.path, action: () => navigator.clipboard.writeText(t.path).then(() => toast(uiText("format-preview.copied-path"))) },
+      { label: uiText("filetree.show-in-resource-manager"), disabled: !t.path, action: () => invoke('reveal_path', { path: t.path }).catch((e) => toast(String(e), { error: true })) },
+    ], ev ? { x: ev.clientX, y: ev.clientY } : t.el);
   }
 
   async toNewWindow(t) {
@@ -509,7 +551,7 @@ export class TabManager {
           tabEl.style.removeProperty('--dx');
           tabEl.classList.add('dragging');
           document.body.classList.add('tab-detaching');
-          ghost.textContent = t.path ? basename(t.path) : '新标签页';
+          ghost.textContent = t.path ? basename(t.path) : uiText("tabs.new-tab");
           ghost.hidden = false;
         }
         ghost.style.transform = `translate(${e.clientX + 14}px, ${e.clientY + 10}px)`;
@@ -553,7 +595,7 @@ export class TabManager {
       t.view.backupVer = null;
       const err = await t.view.writeBackup();
       if (err) {
-        toast(`标签没有移动：未保存的修改没能随它带走（${err}）`, { error: true, ms: 6000 });
+        toast(uiText("tabs.label-not-moved-unsaved-changes-could-not", err), { error: true, ms: 6000 });
         return { action: 'none', error: err };
       }
       state.draftFrom = t.id;
@@ -562,7 +604,7 @@ export class TabManager {
     try {
       r = await invoke('tab_drop', { tab: state, last, cursor, newWindow: forceNew });
     } catch (e) {
-      log('error', `拖出标签失败：${e}`);
+      log('error', uiText("tabs.draging-out-tag-failed-1", e));
       toast(String(e), { error: true });
       return { action: 'none', error: String(e) };
     }

@@ -6,8 +6,8 @@ use serde_json::{json, Map, Value};
 pub fn defaults() -> Value {
     json!({
         "general": {
-            // 界面语言（F13-04，0.8 启用中英切换；0.5 预留配置项）：system 跟随系统 · zh-CN 简体中文 · en English
-            "language": "system"
+            "language": "system",
+            "startup": "restore"
         },
         "editor": {
             // 自动换行（F3-02）
@@ -18,6 +18,8 @@ pub fn defaults() -> Value {
             "autoSaveDelay": 1000,
             "formatToolbar": false,
             "vim": false,
+            "indentSize": 2,
+            "indentStyle": "spaces",
             "imageDirectory": "./assets"
         },
         "comments": {
@@ -25,12 +27,15 @@ pub fn defaults() -> Value {
             "storage": "sidecar",
             // 批注的作者名（F4.1）；空字符串表示用系统用户名
             "author": "",
+            "defaultPriority": "",
             // 复制为提示词的模板（F5.1 ①、PRD §8.4）；空字符串表示默认模板（review.rs 的 DEFAULT_TEMPLATE）
             "promptTemplate": ""
         },
         "follow": {
             // 文件被外部修改时静默自动重载（F6-02）
             "autoReload": true,
+            "discovery": "workspace",
+            "highlight": true,
             "newFile": "notify",
             "jumpToFirst": false,
             "snapshotCount": 50,
@@ -51,6 +56,8 @@ pub fn defaults() -> Value {
             "scheme": "system",
             // 正文最大宽度（F12-02，CSS 像素）
             "contentWidth": 860,
+            "documentScale": 100,
+            "uiScale": 100,
             // 宽表格横向滚动时冻结首列（F12-03）
             "freezeFirstColumn": false,
             "customCss": "",
@@ -60,8 +67,12 @@ pub fn defaults() -> Value {
             // AI 工具作者显示名重命名（F4.1、F5-03）：键为工具标识（如 claude-code、codex、cursor），空字符串表示沿用默认名
             "agentNames": {},
             // 提示词里的 MCP 提醒（§8.4）：auto 已配置任意 AI 工具的 MCP 时启用 · always 总是启用 · never 关闭
-            "promptMcpHint": "auto"
-        }
+            "promptMcpHint": "auto",
+            "confirmCli": "remembered"
+        },
+        "privacy": { "remoteImages": true, "externalLinks": "direct" },
+        "keys": { "preset": "postil", "bindings": {} },
+        "advanced": { "devtools": false }
     })
 }
 
@@ -188,6 +199,9 @@ pub fn sanitize(v: &mut Value) {
     if !gen.get("language").and_then(Value::as_str).is_some_and(|s| ["system", "zh-CN", "en"].contains(&s)) {
         gen.insert("language".into(), def["general"]["language"].clone());
     }
+    if !matches!(gen.get("startup").and_then(Value::as_str), Some("restore" | "start")) {
+        gen.insert("startup".into(), def["general"]["startup"].clone());
+    }
     if !out["editor"].is_object() {
         out["editor"] = def["editor"].clone();
     }
@@ -205,6 +219,12 @@ pub fn sanitize(v: &mut Value) {
     }
     let delay = ed.get("autoSaveDelay").and_then(Value::as_u64).unwrap_or(1000).clamp(200, 60_000);
     ed.insert("autoSaveDelay".into(), json!(delay));
+    if !ed.get("indentSize").and_then(Value::as_u64).is_some_and(|n| (1..=8).contains(&n)) {
+        ed.insert("indentSize".into(), json!(2));
+    }
+    if !matches!(ed.get("indentStyle").and_then(Value::as_str), Some("tabs" | "spaces")) {
+        ed.insert("indentStyle".into(), json!("spaces"));
+    }
     if !out["comments"].is_object() {
         out["comments"] = def["comments"].clone();
     }
@@ -214,6 +234,9 @@ pub fn sanitize(v: &mut Value) {
     }
     let author: String = cm.get("author").and_then(Value::as_str).unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(40).collect();
     cm.insert("author".into(), json!(author));
+    if !matches!(cm.get("defaultPriority").and_then(Value::as_str), Some("" | "must" | "should" | "nice")) {
+        cm.insert("defaultPriority".into(), json!(""));
+    }
     let tpl = cm.get("promptTemplate").and_then(Value::as_str).filter(|s| s.chars().count() <= TEMPLATE_MAX).unwrap_or("").to_string();
     cm.insert("promptTemplate".into(), json!(tpl));
     if !out["follow"].is_object() {
@@ -228,6 +251,12 @@ pub fn sanitize(v: &mut Value) {
     }
     if !fl["jumpToFirst"].is_boolean() {
         fl.insert("jumpToFirst".into(), false.into());
+    }
+    if !matches!(fl["discovery"].as_str(), Some("workspace" | "directory" | "off")) {
+        fl.insert("discovery".into(), def["follow"]["discovery"].clone());
+    }
+    if !fl["highlight"].is_boolean() {
+        fl.insert("highlight".into(), true.into());
     }
     for (key, max) in [("snapshotCount", 1000), ("snapshotDays", 3650)] {
         if !fl[key].as_u64().is_some_and(|v| (1..=max).contains(&v)) {
@@ -246,6 +275,11 @@ pub fn sanitize(v: &mut Value) {
     }
     let width = ap.get("contentWidth").and_then(Value::as_f64).filter(|w| w.is_finite()).map(|w| (w.round().max(0.0) as u64).clamp(WIDTH_MIN, WIDTH_MAX)).unwrap_or(860);
     ap.insert("contentWidth".into(), json!(width));
+    for (field, min, max) in [("documentScale", 80, 160), ("uiScale", 100, 200)] {
+        if !ap.get(field).and_then(Value::as_u64).is_some_and(|n| (min..=max).contains(&n)) {
+            ap.insert(field.into(), json!(100));
+        }
+    }
     if !ap.get("freezeFirstColumn").is_some_and(Value::is_boolean) {
         ap.insert("freezeFirstColumn".into(), def["appearance"]["freezeFirstColumn"].clone());
     }
@@ -278,6 +312,29 @@ pub fn sanitize(v: &mut Value) {
     ai.insert("agentNames".into(), Value::Object(clean_names));
     if !ai.get("promptMcpHint").and_then(Value::as_str).is_some_and(|s| ["auto", "always", "never"].contains(&s)) {
         ai.insert("promptMcpHint".into(), def["ai"]["promptMcpHint"].clone());
+    }
+    if !matches!(ai.get("confirmCli").and_then(Value::as_str), Some("remembered" | "always")) {
+        ai.insert("confirmCli".into(), json!("remembered"));
+    }
+    for key in ["privacy", "keys", "advanced"] {
+        if !out[key].is_object() { out[key] = def[key].clone(); }
+    }
+    if !out["privacy"]["remoteImages"].is_boolean() { out["privacy"]["remoteImages"] = json!(true); }
+    if !matches!(out["privacy"]["externalLinks"].as_str(), Some("direct" | "confirm" | "block")) {
+        out["privacy"]["externalLinks"] = json!("direct");
+    }
+    if !out["advanced"]["devtools"].is_boolean() { out["advanced"]["devtools"] = json!(false); }
+    if !matches!(out["keys"]["preset"].as_str(), Some("postil" | "notepadpp" | "vscode" | "typora")) {
+        out["keys"]["preset"] = json!("postil");
+    }
+    if let Some(bindings) = out["keys"]["bindings"].as_object_mut() {
+        bindings.retain(|_, value| {
+            value.is_null() || value.as_array().is_some_and(|keys| keys.len() <= 12 && keys.iter().all(|key| {
+                key.as_str().is_some_and(|key| !key.is_empty() && key.len() <= 64 && key.is_ascii() && !key.chars().any(char::is_control))
+            }))
+        });
+    } else {
+        out["keys"]["bindings"] = json!({});
     }
     *v = out;
 }
@@ -468,6 +525,7 @@ mod tests {
         let mut v = Value::Null;
         sanitize(&mut v);
         let base = json!({ "theme": "postil", "scheme": "system", "contentWidth": 860, "freezeFirstColumn": false,
+            "documentScale": 100, "uiScale": 100,
             "customCss": "", "bodyFont": "", "headingFont": "", "codeFont": "" });
         assert_eq!(v["appearance"], base);
         assert_eq!(scheme(&v), "system");
@@ -600,7 +658,7 @@ mod tests {
     fn ai_settings_defaults_and_sanitize() {
         let mut v = Value::Null;
         sanitize(&mut v);
-        assert_eq!(v["ai"], json!({ "agentNames": {}, "promptMcpHint": "auto" }));
+        assert_eq!(v["ai"], json!({ "agentNames": {}, "promptMcpHint": "auto", "confirmCli": "remembered" }));
         assert_eq!(prompt_mcp_hint(&v), "auto");
 
         let mut c = json!({
@@ -620,6 +678,6 @@ mod tests {
 
         let mut bad = json!({ "ai": { "promptMcpHint": "invalid", "agentNames": "not-obj" } });
         sanitize(&mut bad);
-        assert_eq!(bad["ai"], json!({ "agentNames": {}, "promptMcpHint": "auto" }));
+        assert_eq!(bad["ai"], json!({ "agentNames": {}, "promptMcpHint": "auto", "confirmCli": "remembered" }));
     }
 }

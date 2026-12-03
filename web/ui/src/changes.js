@@ -1,4 +1,5 @@
 // 把共享行差异映射到已经渲染的块。跟随数据保留在标签中，不改动源码。
+import { t as uiText } from './i18n.js';
 import { el } from './util.js';
 import { invoke, report } from './ipc.js';
 import { settings } from './settings.js';
@@ -22,7 +23,7 @@ export class ChangeMarks {
     this.index = -1;
     this.banner = el('div', 'doc-banner follow-summary', { role: 'status' });
     this.caption = el('span', 'doc-banner-msg');
-    const next = el('button', 'doc-banner-btn', { type: 'button', text: '逐个查看' });
+    const next = el('button', 'doc-banner-btn', { type: 'button', text: uiText("changes.view-each-other") });
     next.onclick = () => this.step(1);
     this.banner.append(this.caption, next);
     this.banner.hidden = true;
@@ -212,7 +213,7 @@ export class ChangeMarks {
     if (!this.banner.hidden) {
       const d = new Date(this.since);
       const pad = n => String(n).padStart(2, '0');
-      this.caption.textContent = `自 ${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())} 以来有 ${count} 处改动`;
+      this.caption.textContent = uiText("changes.5-changes-since-1-2-at-3", pad(d.getMonth()+1), pad(d.getDate()), pad(d.getHours()), pad(d.getMinutes()), count);
     }
   }
 

@@ -1,0 +1,96 @@
+.dlg-mask:has(.dlg-settings, .dlg-palette) {
+  align-items: center; padding: 12px;
+}
+.dlg-settings, .dlg-palette {
+  --panel-font: calc(13px * var(--ui-scale));
+  font-size: var(--panel-font);
+  display: flex; flex-direction: column; max-height: calc(100vh - 24px);
+}
+.dlg.dlg-settings.wide { width: min(880px, calc(100vw - 32px)); }
+.dlg.dlg-palette.wide { width: min(620px, calc(100vw - 32px)); }
+.dlg-settings .dlg-body, .dlg-palette .dlg-body {
+  flex: 1 1 auto; display: flex; flex-direction: column; overflow: hidden; min-height: 0; max-height: none;
+}
+.dlg-settings .dlg-btns, .dlg-palette .dlg-btns { flex: none; }
+.f13-settings, .palette { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; gap: 10px; }
+.f13-frame {
+  display: grid; grid-template-columns: clamp(110px, 23%, 185px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr); flex: 0 1 auto; min-height: 0; height: 460px;
+  border: 1px solid var(--border); border-radius: 8px; overflow: hidden;
+}
+.f13-search, .f13-control {
+  min-width: 0; max-width: 100%; padding: 6px 9px; color: var(--fg); background: var(--bg);
+  border: 1px solid var(--border); border-radius: 6px; font: inherit;
+}
+.f13-search { width: 100%; box-sizing: border-box; }
+.f13-nav { overflow: auto; padding: 8px 6px; border-inline-end: 1px solid var(--border); background: var(--chrome-bg); }
+.f13-nav-btn {
+  width: 100%; display: block; padding: 6px 9px; border: 1px solid transparent; border-radius: 5px;
+  background: transparent; color: var(--muted); font: inherit; text-align: start; cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.f13-nav-btn[aria-current], .f13-nav-btn:hover { background: var(--accent-soft); color: var(--fg); }
+.f13-nav-btn[aria-current] { border-color: var(--border); font-weight: 650; }
+.f13-pane { overflow: auto; padding: 0 16px 12px; }
+.f13-section { padding-top: 12px; }
+.f13-section h3 { font-size: 1.15em; margin: 0 0 5px; }
+.f13-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; padding: 8px 0;
+  border-bottom: 1px solid var(--border); flex-wrap: wrap; overflow-wrap: anywhere;
+}
+.f13-field-heading { min-width: min(100%, 160px); flex: 1 1 160px; }
+.f13-field-heading small { display: block; margin-top: 3px; }
+.f13-control { width: min(100%, 230px); box-sizing: border-box; }
+.f13-control[type="number"] { width: 104px; }
+.f13-check { accent-color: var(--accent); width: 1.15em; height: 1.15em; }
+.f13-muted { color: var(--muted); font-size: .92em; }
+.f13-status { flex: none; min-height: 1.2em; color: var(--muted); }
+.f13-status.error, .f13-key.has-conflict { color: var(--c-danger); }
+.f13-key-heading { margin: 14px 0 0; color: var(--muted); font-size: .92em; }
+.f13-key-actions, .f13-key-list { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.f13-key { display: inline-flex; align-items: center; gap: 2px; }
+.f13-key.has-conflict .sc-kbd { color: inherit; border-color: currentColor; }
+.f13-key-remove { padding: 0 4px; border: 0; color: inherit; background: none; font: inherit; cursor: pointer; }
+.f13-key-row .dlg-btn { padding: 3px 6px; }
+.palette-results { min-height: 0; max-height: 380px; overflow: auto; padding: 2px; }
+.palette-option {
+  display: flex; align-items: center; justify-content: space-between; border: 1px solid transparent;
+  border-radius: 5px; padding: 6px 8px; gap: 8px; cursor: pointer; overflow-wrap: anywhere;
+}
+.palette-option[aria-selected="true"] { border-color: var(--border); background: var(--accent-soft); }
+.palette-option[aria-disabled="true"] { cursor: default; color: var(--muted); }
+.palette-info { min-width: 0; display: grid; gap: 2px; }
+.palette p:empty { display: none; }
+.palette p { margin: 4px 0; }
+.doc.hide-changes .pane-read [data-follow-kind] { box-shadow: none !important; }
+
+/* 界面字号与文档自身的缩放独立。工具栏使用可增长的行高，窄窗口允许横向滚动。 */
+html { --tabbar-h: calc(38px * var(--ui-scale)); --status-h: calc(26px * var(--ui-scale)); }
+#tabbar { font-size: calc(12.5px * var(--ui-scale)); align-items: center; }
+.tab { height: calc(31px * var(--ui-scale)); }
+#modes, #export-btn, #statusbar, .menu-item, .menu-item .kbd, .menu-item .menu-note, .menu-label {
+  font-size: calc(12px * var(--ui-scale));
+}
+#statusbar { overflow: auto hidden; white-space: nowrap; }
+#modes button, #export-btn { min-height: calc(25px * var(--ui-scale)); }
+.dlg-title { font-size: calc(15px * var(--ui-scale)); }
+.dlg-msg, .dlg-btn, .dlg-input { font-size: calc(13px * var(--ui-scale)); }
+.dlg-detail, .dlg-err, .sc-kbd, .sc-name { font-size: calc(12px * var(--ui-scale)); }
+.side-head, .toc-item, .ft-row, .recent-heading, .cmt-card, .cmt-composer, .start-btn {
+  font-size: calc(13px * var(--ui-scale));
+}
+:is(button, a, [tabindex], input, select, textarea, summary):focus-visible {
+  outline: 2px solid var(--accent); outline-offset: -2px;
+}
+
+@media (forced-colors: active) {
+  :root { color-scheme: light dark; --accent: Highlight; --border: ButtonText; --ui-border: ButtonText; }
+  :is(button, a, [tabindex], input, select, textarea, summary):focus-visible { outline-color: Highlight; }
+  :is(.tab.active, .side-tab[aria-selected="true"], .seg button.on, .f13-nav-btn[aria-current],
+      .menu-item:focus-visible, .palette-option[aria-selected="true"]) {
+    forced-color-adjust: none; background: Highlight; color: HighlightText; border-color: Highlight;
+  }
+  :is(.f13-control, .f13-search, .f13-frame, .dlg, .menu, .tab, .cmt-card) { border-color: ButtonText; }
+  :is(.menu-item:disabled, .palette-option[aria-disabled="true"]) { color: GrayText; }
+  .icon-btn svg { stroke: currentColor; }
+}

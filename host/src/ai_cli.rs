@@ -307,7 +307,7 @@ pub async fn ai_cli_prepare<R: Runtime>(
         argv,
         stdin,
         count: prompt.count,
-        trusted: cfg["ai"]["commandTrust"][&scope].as_str() == Some(&signature),
+        trusted: cfg["ai"]["confirmCli"] != "always" && cfg["ai"]["commandTrust"][&scope].as_str() == Some(&signature),
         warning: prompt.template_error,
     };
     let runs = app.state::<Runs>();
@@ -385,12 +385,13 @@ pub async fn ai_cli_start<R: Runtime>(
         {
             return Err("文档、工作区或命令模板已变化，请重新预览".into());
         }
-        if !confirmed
-            && cfg["ai"]["commandTrust"][&plan.trust_scope].as_str() != Some(&plan.signature)
+        let allow_remember = cfg["ai"]["confirmCli"] != "always";
+        if !confirmed && (!allow_remember
+            || cfg["ai"]["commandTrust"][&plan.trust_scope].as_str() != Some(&plan.signature))
         {
             return Err("请先确认本工具在当前工作区的命令".into());
         }
-        if confirmed && remember {
+        if confirmed && remember && allow_remember {
             commands::set_settings(
                 app.clone(),
                 json!({"ai":{"commandTrust":{(&plan.trust_scope): &plan.signature}}}),

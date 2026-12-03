@@ -1,6 +1,7 @@
 // Mermaid：按需加载、按（源码哈希 + 主题 + 明暗）缓存 SVG、串行渲染、错误不影响页面（从 MdReader 0.2 迁移）。
 // F12-04：图按自然尺寸显示、绝不放大（renderOne 把 viewBox 的宽度写成 width，CSS 只允许等比缩小），
 // 图里的文字与正文同号（14px）；F12-06：配色取当前主题的 --mm-* 变量，明暗切换时一起换
+import { t as uiText } from './i18n.js';
 import { esc } from './util.js';
 import { stateTransitions } from './chart-elements.js';
 import { renderChart } from './charts.js';
@@ -35,7 +36,7 @@ function load() {
       const s = document.createElement('script');
       s.src = 'vendor/mermaid.min.js';
       s.onload = () => resolve(window.mermaid);
-      s.onerror = () => { loading = null; reject(new Error('无法加载 Mermaid 库')); };
+      s.onerror = () => { loading = null; reject(new Error(uiText("mermaid.could-not-load-mermaid-library"))); };
       document.head.appendChild(s);
     });
   }
@@ -295,7 +296,7 @@ function sourceLineOffset(code, relative) {
 
 export async function diagnoseMermaid(mm, code) {
   try {
-    if (!code.trim()) throw new Error('图表内容为空');
+    if (!code.trim()) throw new Error(uiText("mermaid.chart-content-is-empty"));
     await mm.parse(code);
     return null;
   } catch (e) {
@@ -305,13 +306,13 @@ export async function diagnoseMermaid(mm, code) {
     let fixed = null;
     const candidate = repairFlowchart(code);
     if (candidate && await mm.parse(candidate, { suppressErrors: true })) fixed = candidate;
-    return { offset, fixed, message: 'Mermaid 语法错误：' + detail };
+    return { offset, fixed, message: uiText("mermaid.mermaid-syntax-error") + detail };
   }
 }
 
 function errorHtml(e, syntax) {
-  const msg = String((e && (e.message || e.str)) || e || '未知错误').trim();
-  return `<div class="mermaid-error ${syntax ? 'mermaid-syntax' : 'mermaid-failed'}"><div class="mermaid-error-title">${syntax ? 'Mermaid 图表语法错误' : 'Mermaid 图表绘制失败'}</div><pre>${esc(msg)}</pre></div>`;
+  const msg = String((e && (e.message || e.str)) || e || uiText("mermaid.unknown-error")).trim();
+  return `<div class="mermaid-error ${syntax ? 'mermaid-syntax' : 'mermaid-failed'}"><div class="mermaid-error-title">${syntax ? uiText("mermaid.mermaid-chart-syntax-error") : uiText("mermaid.mermaid-charting-failed")}</div><pre>${esc(msg)}</pre></div>`;
 }
 
 function pageThemeKey() {
@@ -351,7 +352,7 @@ function showSvg(target, entry) {
   const svg = target.querySelector('svg');
   if (svg && entry.transitions) stateTransitions.set(svg, entry.transitions);
   fitSvg(svg);
-  if (entry.issue) action(target, '已自动修复 · 查看差异', { kind: 'diff', issue: entry.issue });
+  if (entry.issue) action(target, uiText("mermaid.auto-recovered-view-differences"), { kind: 'diff', issue: entry.issue });
 }
 
 async function renderOne(block, key, scheme) {
@@ -418,8 +419,8 @@ async function renderOne(block, key, scheme) {
     target.innerHTML = errorHtml(error, syntax);
     const diagnosis = { offset: issue?.offset || 0, message: issue?.message || String(error) };
     const panel = target.querySelector('.mermaid-error');
-    action(panel, '定位源码', { kind: 'source', issue: diagnosis });
-    action(panel, '复制错误给 AI', { kind: 'copy', issue: diagnosis });
+    action(panel, uiText("lightbox.position-source"), { kind: 'source', issue: diagnosis });
+    action(panel, uiText("mermaid.copy-error-to-ai"), { kind: 'copy', issue: diagnosis });
   }
   block.dataset.rendered = key;
   return true;

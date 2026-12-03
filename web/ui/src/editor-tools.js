@@ -1,25 +1,27 @@
+import { t as uiText } from './i18n.js';
 import { el, toast } from './util.js';
 import { invoke } from './ipc.js';
+import { shortcutHint } from './shortcuts.js';
 
-const actions = [
-  ['bold', '粗体', '粗体（Ctrl+B）'], ['list', '列表', '项目符号列表'],
-  ['table', '表格', '插入表格'], ['formatTable', '对齐表格', '对齐当前表格的竖线'],
-  ['link', '链接', '插入链接（Ctrl+K）'], ['image', '图片', '从文件插入图片'],
-  ['code', '代码块', '插入代码块'], ['mermaid', 'Mermaid', '插入 Mermaid 流程图模板'],
+const actions = () => [
+  ['bold', uiText("editor-tools.bold")], ['list', uiText("anchor.list"), uiText("editor-tools.list-of-bullets")],
+  ['table', uiText("anchor.table"), uiText("editor-tools.insert-table")], ['formatTable', uiText("editor-tools.alignment-table"), uiText("editor-tools.alignment-of-vertical-lines-to-the-current")],
+  ['link', uiText("editor-tools.link")], ['image', uiText("editor-tools.pictures"), uiText("editor-tools.insert-pictures-from-files")],
+  ['code', uiText("anchor.code-block"), uiText("editor-tools.insert-a-code-block")], ['mermaid', 'Mermaid', uiText("editor-tools.insert-mermaid-flowchart-template")],
 ];
 
 export function formatToolbar(doc) {
-  const bar = el('div', 'format-toolbar', { role: 'toolbar', 'aria-label': 'Markdown 格式' });
-  const heading = el('select', '', { 'aria-label': '标题级别', title: '设置或移除标题' });
-  heading.append(el('option', '', { value: '', text: '标题' }));
-  for (let i = 1; i <= 6; i++) heading.append(el('option', '', { value: 'h' + i, text: i + ' 级标题' }));
+  const bar = el('div', 'format-toolbar', { role: 'toolbar', 'aria-label': uiText("editor-tools.markdown-format") });
+  const heading = el('select', '', { 'aria-label': uiText("editor-tools.title-level"), title: uiText("editor-tools.set-or-remove-the-title") });
+  heading.append(el('option', '', { value: '', text: uiText("anchor.title") }));
+  for (let i = 1; i <= 6; i++) heading.append(el('option', '', { value: 'h' + i, text: i + uiText("editor-tools.level-title") }));
   heading.addEventListener('change', () => {
     if (heading.value) doc.format(heading.value);
     heading.value = '';
   });
   bar.append(heading);
-  for (const [id, label, title] of actions) {
-    const button = el('button', '', { type: 'button', text: label, title, 'data-action': id });
+  for (const [id, label, title] of actions()) {
+    const button = el('button', '', { type: 'button', text: label, title: title || label, 'data-action': id });
     button.addEventListener('mousedown', event => event.preventDefault());
     button.addEventListener('click', () => {
       if (id !== 'image') { doc.format(id); return; }
@@ -31,7 +33,16 @@ export function formatToolbar(doc) {
     });
     bar.append(button);
   }
+  updateFormatHints(bar);
   return bar;
+}
+
+export function updateFormatHints(toolbar) {
+  for (const id of ['bold', 'link']) {
+    const button = toolbar.querySelector(`[data-action="${id}"]`);
+    const key = shortcutHint(id);
+    button.title = key ? `${button.textContent} (${key})` : button.textContent;
+  }
 }
 
 function readBase64(blob) {
@@ -87,15 +98,15 @@ async function insertContent(doc, ed, path, marks, content) {
       const image = new Image();
       image.src = URL.createObjectURL(file);
       try { await image.decode(); }
-      catch { throw new Error('不支持的图片格式或图片已损坏'); }
+      catch { throw new Error(uiText("editor-tools.unsupported-picture-format-or-image-is-corrupted")); }
       finally { URL.revokeObjectURL(image.src); }
       const encoded = await readBase64(file);
       const relative = await invoke('save_editor_image', { path, encoded });
       const url = relative.split('/').map(s => encodeURIComponent(s).replace(/\(/g, '%28').replace(/\)/g, '%29')).join('/');
-      links.push('![图片](' + url + ')');
+      links.push(uiText("editor-tools.photo") + url + ')');
     }
     if (doc.disposed || path !== doc.tab.path || ed.cfg.readOnly || marks.some(m => m.touched)) {
-      toast('原插入位置已改变。' + (links.length ? '图片已保存：' + links.join(' ') : '请重新粘贴。'), { ms: 7000 });
+      toast(uiText("editor-tools.existing-insertion-position-changed") + (links.length ? uiText("editor-tools.picture-saved") + links.join(' ') : uiText("editor-tools.please-re-paste")), { ms: 7000 });
       return;
     }
     const insert = typeof content === 'string' ? content : links.join('\n');
@@ -103,6 +114,6 @@ async function insertContent(doc, ed, path, marks, content) {
     const lines = typeof content === 'string' ? content.split(/\r\n?|\n/) : [];
     ed.pasteRanges(marks, lines.length === marks.length ? lines : marks.map(() => insert));
   } catch (e) {
-    toast(String(e) + (links.length ? '。已保存：' + links.join(' ') : ''), { error: true, ms: 7000 });
+    toast(String(e) + (links.length ? uiText("editor-tools.saved") + links.join(' ') : ''), { error: true, ms: 7000 });
   }
 }

@@ -232,6 +232,13 @@ export function diagramAt(block, target) {
   return null;
 }
 
+export function diagramTargets(block) {
+  const svg = block.querySelector('.mermaid-svg > svg');
+  if (!svg) return [];
+  if (!block.dataset.chart) return mermaidIndex(svg).entries.map(entry => ({ ...entry, block }));
+  return Array.from(svg.querySelectorAll('.chart-hit'), el => diagramAt(block, el)).filter(Boolean);
+}
+
 export function findDiagramTarget(block, spec, result) {
   const svg = block.querySelector('.mermaid-svg > svg');
   if (!svg) return null;

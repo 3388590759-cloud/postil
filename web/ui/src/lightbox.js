@@ -1,7 +1,9 @@
 // 看大图（F2-05）：点击图片或 Mermaid 图打开；滚轮以光标为中心缩放，拖动平移，
 // 双击在“适应窗口”和“原始大小”之间切换；Esc、点击空白处或 × 关闭。
 // 工具栏另有“定位源码”（跳到这张图在源码里的位置）和“复制图片”（PNG，可以直接粘贴到微信、Word）
+import { getLanguage, t as uiText } from './i18n.js';
 import { el, toast } from './util.js';
+import { shortcutFor, shortcutHint } from './shortcuts.js';
 
 const MIN = 0.05, MAX = 16;
 /** 复制图片时画布的上限：单边和总像素（WebView 的画布超过上限会直接变空白） */
@@ -20,34 +22,36 @@ let copySeq = 0;
 let clip = null;
 
 function build() {
-  if (box) return;
-  box = el('div', 'lightbox', { role: 'dialog', 'aria-modal': 'true', 'aria-label': '查看大图', tabindex: '-1' });
+  const language = getLanguage();
+  if (box?.lang === language) return;
+  box?.remove();
+  box = el('div', 'lightbox', { lang: language, role: 'dialog', 'aria-modal': 'true', 'aria-label': uiText("lightbox.view-large-charts"), tabindex: '-1' });
   box.hidden = true;
   stage = el('div', 'lb-stage');
   item = el('div', 'lb-item');
   stage.append(item);
   const bar = el('div', 'lb-bar');
-  const btn = (label, title, fn) => {
-    const b = el('button', 'lb-btn', { type: 'button', title, 'aria-label': title, text: label });
-    b.addEventListener('click', (e) => { e.stopPropagation(); fn(); });
+  const btn = (command, label, title) => {
+    const b = el('button', 'lb-btn', { type: 'button', 'data-command': command, 'aria-label': title, text: label });
+    b.addEventListener('click', (e) => { e.stopPropagation(); lightboxCommand(command); });
     return b;
   };
   pct = el('span', 'lb-pct');
-  srcBtn = btn('定位源码', '在源码中查看 (S)', gotoSource);
-  copyBtn = btn('复制图片', '复制为 PNG 图片 (Ctrl+C)', () => { copyImage(); });
+  srcBtn = btn('lightboxSource', uiText("lightbox.position-source"), uiText("lightbox.view-in-source"));
+  copyBtn = btn('lightboxCopy', uiText("lightbox.copy-image"), uiText("lightbox.copying-as-png-picture"));
   bar.append(
-    btn('−', '缩小 (-)', () => zoomBy(1 / 1.25)),
+    btn('lightboxZoomOut', '−', uiText("lightbox.zoom-out")),
     pct,
-    btn('+', '放大 (+)', () => zoomBy(1.25)),
-    btn('适应', '适应窗口 (0)', fit),
-    btn('1:1', '原始大小 (1)', actual),
+    btn('lightboxZoomIn', '+', uiText("lightbox.zoom-in")),
+    btn('lightboxFit', uiText("lightbox.adaptation"), uiText("lightbox.adapt-to-window")),
+    btn('lightboxActual', '1:1', uiText("lightbox.original-size")),
     el('span', 'lb-sep'),
     srcBtn,
     copyBtn,
     el('span', 'lb-sep'),
-    btn('×', '关闭 (Esc)', closeLightbox),
+    btn('lightboxClose', '×', uiText("ai_cli.close")),
   );
-  const hint = el('div', 'lb-hint', { text: '滚轮缩放 · 拖动平移 · 双击切换适应窗口 / 原始大小 · Esc 关闭' });
+  const hint = el('div', 'lb-hint', { text: uiText("lightbox.roller-zoom-direction-keys-or-drag-and") });
   box.append(stage, bar, hint);
   document.body.append(box);
 
@@ -189,7 +193,11 @@ export function openLightbox(src, opts = {}) {
   owner = opts.owner || null;
   onSource = typeof opts.onSource === 'function' ? opts.onSource : null;
   srcBtn.hidden = !onSource;
-  copyBtn.textContent = '复制图片';
+  copyBtn.textContent = uiText("lightbox.copy-image");
+  for (const button of box.querySelectorAll('button[data-command]')) {
+    const key = shortcutHint(button.dataset.command);
+    button.title = button.getAttribute('aria-label') + (key ? ` (${key})` : '');
+  }
   lastFocus = document.activeElement;
   box.hidden = false;
   fit();
@@ -229,7 +237,7 @@ function loadImage(url, cors) {
     const img = new Image();
     if (cors) img.crossOrigin = 'anonymous';
     img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('图片加载失败'));
+    img.onerror = () => reject(new Error(uiText("export.failed-to-load-the-picture")));
     img.src = url;
   });
 }
@@ -244,7 +252,7 @@ async function toPng(src) {
     cors = !/^(data|blob):/i.test(url);
   } else {
     const svg = src.querySelector('.mermaid-svg svg');
-    if (!svg) throw new Error('图表还没有画好');
+    if (!svg) throw new Error(uiText("lightbox.the-chart-s-not-ready-yet"));
     const vb = svg.viewBox && svg.viewBox.baseVal;
     const r = svg.getBoundingClientRect();
     w = vb && vb.width ? vb.width : r.width;
@@ -269,7 +277,7 @@ async function toPng(src) {
   if (bg) { ctx.fillStyle = bg; ctx.fillRect(0, 0, cw, ch); }
   ctx.drawImage(img, 0, 0, cw, ch);
   const blob = await new Promise((resolve, reject) => {
-    try { canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('图片太大'))), 'image/png'); } catch (e) { reject(e); }
+    try { canvas.toBlob((b) => (b ? resolve(b) : reject(new Error(uiText("lightbox.it-s-too-big")))), 'image/png'); } catch (e) { reject(e); }
   });
   return { blob, w: cw, h: ch };
 }
@@ -290,16 +298,17 @@ export async function copyImage(src = origin) {
     if (stale()) return null;
     lastCopy = { w, h, bytes: blob.size, at: Date.now() };
     if (copyBtn && src === origin) {
-      copyBtn.textContent = '已复制';
-      setTimeout(() => { if (copyBtn && copyBtn.textContent === '已复制') copyBtn.textContent = '复制图片'; }, 1400);
+      const copied = uiText("comments.copied");
+      copyBtn.textContent = copied;
+      setTimeout(() => { if (copyBtn && copyBtn.textContent === copied) copyBtn.textContent = uiText("lightbox.copy-image"); }, 1400);
     }
-    toast(`已复制图片（${w} × ${h}）`);
+    toast(uiText("lightbox.photos-copied-1-x-2", w, h));
     return lastCopy;
   } catch (e) {
     if (stale()) return null;
     const msg = e && e.name === 'SecurityError'
-      ? '这张图片来自网络，对方不允许读取，无法复制为图片'
-      : '复制图片失败：' + ((e && e.message) || e);
+      ? uiText("lightbox.this-picture-comes-from-the-internet-it")
+      : uiText("lightbox.copy-failed") + ((e && e.message) || e);
     toast(msg, { error: true });
     return null;
   }
@@ -308,20 +317,32 @@ export async function copyImage(src = origin) {
 /** 灯箱打开时由全局快捷键处理调用；返回 true 表示已处理 */
 export function lightboxKey(e) {
   if (!lightboxOpen()) return false;
-  const k = e.key;
-  if (k === 'Escape') closeLightbox();
-  else if (k === '+' || k === '=' || e.code === 'NumpadAdd') zoomBy(1.25);
-  else if (k === '-' || k === '_' || e.code === 'NumpadSubtract') zoomBy(1 / 1.25);
-  else if (k === '0' || e.code === 'Numpad0') fit();
-  else if (k === '1' || e.code === 'Numpad1') actual();
-  else if ((k === 's' || k === 'S') && !(e.ctrlKey || e.metaKey)) gotoSource();
-  else if ((e.ctrlKey || e.metaKey) && e.code === 'KeyC') copyImage();
-  else if (k === 'ArrowLeft') { st.x += 60; apply(); }
-  else if (k === 'ArrowRight') { st.x -= 60; apply(); }
-  else if (k === 'ArrowUp') { st.y += 60; apply(); }
-  else if (k === 'ArrowDown') { st.y -= 60; apply(); }
-  else if (!(e.ctrlKey || e.metaKey)) return true; // 其他按键吞掉，不传给底下的文档
-  else return false;
+  if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const controls = [...box.querySelectorAll('button:not([hidden]):not(:disabled)')];
+    const current = controls.indexOf(document.activeElement);
+    const next = current < 0 ? (e.shiftKey ? controls.length - 1 : 0) : (current + (e.shiftKey ? -1 : 1) + controls.length) % controls.length;
+    controls[next]?.focus();
+    return true;
+  }
+  return lightboxCommand(shortcutFor(e, ['lightbox']));
+}
+
+export function lightboxCommand(action) {
+  if (!lightboxOpen()) return false;
+  switch (action) {
+    case 'lightboxClose': closeLightbox(); break;
+    case 'lightboxZoomIn': zoomBy(1.25); break;
+    case 'lightboxZoomOut': zoomBy(1 / 1.25); break;
+    case 'lightboxFit': fit(); break;
+    case 'lightboxActual': actual(); break;
+    case 'lightboxSource': gotoSource(); break;
+    case 'lightboxCopy': copyImage(); break;
+    case 'lightboxLeft': st.x += 60; apply(); break;
+    case 'lightboxRight': st.x -= 60; apply(); break;
+    case 'lightboxUp': st.y += 60; apply(); break;
+    case 'lightboxDown': st.y -= 60; apply(); break;
+    default: return false;
+  }
   return true;
 }
 

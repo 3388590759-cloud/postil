@@ -1,0 +1,64 @@
+{
+  "schema": "https://postil.dev/schema/comments-v1.json",
+  "version": 1,
+  "file": "Welcome to Postil.md",
+  "comments": [
+    {
+      "id": "c_welcome_01",
+      "kind": "comment",
+      "priority": "must",
+      "status": "open",
+      "scope": "range",
+      "anchor": {
+        "quote": "can take thirty minutes",
+        "prefix": "collecting feedback by hand ",
+        "suffix": ". Select the first sample comment",
+        "line": 16,
+        "endLine": 16,
+        "heading": "Try the review workflow"
+      },
+      "thread": [
+        {
+          "id": "m_welcome_01a",
+          "author": { "name": "Postil Tour", "kind": "human" },
+          "at": "2026-12-03T10:00:00+08:00",
+          "body": "Can we mark this figure as an example and explain how Postil keeps the review in one window?"
+        },
+        {
+          "id": "m_welcome_01b",
+          "author": { "name": "Claude Code", "kind": "agent", "client": "claude-code" },
+          "at": "2026-12-03T10:02:00+08:00",
+          "body": "Sample AI reply: I'd describe it as an illustration and point readers to the comments panel."
+        }
+      ],
+      "createdAt": "2026-12-03T10:00:00+08:00",
+      "updatedAt": "2026-12-03T10:02:00+08:00"
+    },
+    {
+      "id": "c_welcome_02",
+      "kind": "suggestion",
+      "priority": "should",
+      "status": "open",
+      "scope": "range",
+      "anchor": {
+        "quote": "copy and paste the whole paragraph into another window",
+        "prefix": "Reviewers can ",
+        "suffix": ". Select",
+        "line": 17,
+        "endLine": 17,
+        "heading": "Try the review workflow"
+      },
+      "suggestion": { "replace": "select the passage and add a comment in Postil" },
+      "thread": [
+        {
+          "id": "m_welcome_02a",
+          "author": { "name": "Postil Tour", "kind": "human" },
+          "at": "2026-12-03T10:01:00+08:00",
+          "body": "Apply the suggestion to replace the marked phrase in your draft. You can undo the change at any time before saving."
+        }
+      ],
+      "createdAt": "2026-12-03T10:01:00+08:00",
+      "updatedAt": "2026-12-03T10:01:00+08:00"
+    }
+  ]
+}

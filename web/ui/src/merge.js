@@ -4,9 +4,11 @@
 // - 改到同一处的冲突块逐处选择：用我的 / 用磁盘的 / 两者都保留（可切换顺序）/ 手动编辑
 // - 底部操作：全部用我的 / 全部用磁盘的 / 重置（恢复自动合并） / 另存为… / 取消 / 完成
 // - 打开期间若磁盘文件再次被外部修改，顶部即时提醒并提供“刷新比对”
+import { t as uiText } from './i18n.js';
 import { invoke } from './ipc.js';
 import { el, basename, pathKey } from './util.js';
 import { eolString } from './editor.js';
+import { matchesShortcut, shortcutHint } from './shortcuts.js';
 
 /** 未改动上下文保留行数（前后各留几行，中间更长的折叠） */
 const CTX = 3;
@@ -76,7 +78,7 @@ function renderLines(lines, startLine, { peerLines = null, emptyLabel = '', line
   const frag = document.createDocumentFragment();
   if (!lines || !lines.length) {
     const row = el('div', 'mg-line mg-empty');
-    row.append(el('span', 'mg-ln', { text: '' }), el('span', 'mg-txt mg-empty-hint', { text: emptyLabel || '（此处无内容）' }));
+    row.append(el('span', 'mg-ln', { text: '' }), el('span', 'mg-txt mg-empty-hint', { text: emptyLabel || uiText("merge.no-content-here") }));
     frag.append(row);
     return frag;
   }
@@ -87,8 +89,8 @@ function renderLines(lines, startLine, { peerLines = null, emptyLabel = '', line
     const peer = canPair ? peerLines[i].text : (lines.length === 1 && peerLines && peerLines.length === 1 ? peerLines[0].text : null);
     row.append(ln, renderLineText(lines[i].text, peer, markClass));
     if (canPair && lines[i].eol !== peerLines[i].eol) {
-      const label = { '\n': 'LF', '\r\n': 'CRLF', '\r': 'CR', '': '无末尾换行' }[lines[i].eol];
-      row.append(el('span', 'mg-empty-hint', { text: label, title: '行尾' }));
+      const label = { '\n': 'LF', '\r\n': 'CRLF', '\r': 'CR', '': uiText("merge.no-end-line-break") }[lines[i].eol];
+      row.append(el('span', 'mg-empty-hint', { text: label, title: uiText("merge.end-of-line") }));
     }
     frag.append(row);
   }
@@ -274,25 +276,25 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
     const box = el('div', 'merge-dlg', {
       role: 'dialog',
       'aria-modal': 'true',
-      'aria-label': `冲突合并：${name}`,
+      'aria-label': uiText("merge.conflict-merge-1", name),
     });
 
     // ---------- 顶栏 ----------
     const head = el('div', 'mg-head');
     const headTop = el('div', 'mg-head-top');
     const titleWrap = el('div', 'mg-title-wrap');
-    const titleEl = el('h2', 'mg-title', { text: `冲突合并：${name}` });
+    const titleEl = el('h2', 'mg-title', { text: uiText("merge.conflict-merge-1", name) });
     const summaryEl = el('div', 'mg-summary');
     titleWrap.append(titleEl, summaryEl);
 
     const nav = el('div', 'mg-nav');
-    const prevBtn = el('button', 'mg-nav-btn', { type: 'button', 'data-nav': 'prev', title: '上一处冲突 (Alt+↑)', text: '◀ 上一处' });
+    const prevBtn = el('button', 'mg-nav-btn', { type: 'button', 'data-nav': 'prev', title: shortcutHint('mergePrev'), text: uiText("merge.the-last-one") });
     const navPos = el('span', 'mg-nav-pos');
-    const nextBtn = el('button', 'mg-nav-btn', { type: 'button', 'data-nav': 'next', title: '下一处冲突 (Alt+↓)', text: '下一处 ▶' });
+    const nextBtn = el('button', 'mg-nav-btn', { type: 'button', 'data-nav': 'next', title: shortcutHint('mergeNext'), text: uiText("merge.next-one") });
     nav.append(prevBtn, navPos, nextBtn);
     nav.hidden = conflicts.length === 0;
 
-    const closeBtn = el('button', 'icon-btn mg-close', { type: 'button', title: '取消 (Esc)', 'aria-label': '关闭' });
+    const closeBtn = el('button', 'icon-btn mg-close', { type: 'button', title: uiText("merge.cancel"), 'aria-label': uiText("ai_cli.close") });
     closeBtn.innerHTML = '<svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg>';
     closeBtn.addEventListener('click', () => close({ action: 'cancel' }));
 
@@ -309,35 +311,35 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
       return n;
     };
     for (const old of leftovers) {
-      const draft = el('textarea', 'mg-custom-input', { 'aria-label': '上一轮手写稿', readonly: 'readonly' });
+      const draft = el('textarea', 'mg-custom-input', { 'aria-label': uiText("merge.previous-round-of-handwritten-manuscripts"), readonly: 'readonly' });
       draft.value = old.state.customText;
-      addNotice('warn', `原第 ${old.line} 行的冲突已变化，可复制上一轮手写稿。`, draft);
+      addNotice('warn', uiText("merge.the-conflict-in-the-former-line-1", old.line), draft);
     }
     if (!plan.hasBase) {
-      addNotice('warn', '缺少上次保存时的基准版本（例如来自旧版恢复备份），所有差异都需要手动选择。');
+      addNotice('warn', uiText("merge.without-a-last-saved-version-of-the"));
     }
     if (plan.diskLossy) {
-      addNotice('warn', `磁盘版本按 ${plan.diskEncoding} 解码时存在无法识别的字节（显示为 \uFFFD），保存前请核对。`);
+      addNotice('warn', uiText("merge.unidentifiable-bytes-as-shown-exist-when-disk", plan.diskEncoding));
     }
     if (localEncoding && plan.diskEncoding && (plan.diskEncoding !== localEncoding || !!plan.diskBom !== !!localBom)) {
       const encLabel = (e, b) => e + (b ? ' BOM' : '');
-      addNotice('info', `磁盘编码已变化：${encLabel(localEncoding, localBom)} → ${encLabel(plan.diskEncoding, plan.diskBom)}，完成后将按 ${encLabel(targetEncoding, targetBom)} 保存。`);
+      addNotice('info', uiText("merge.the-disk-code-has-been-changed-1", encLabel(localEncoding, localBom), encLabel(plan.diskEncoding, plan.diskBom), encLabel(targetEncoding, targetBom)));
     }
     if (localEol && plan.diskEol && plan.diskEol !== localEol && !eolOverride) {
-      addNotice('info', `磁盘换行符已变化：${localEol} → ${plan.diskEol}。`);
+      addNotice('info', uiText("merge.line-breaks-changed-1-2", localEol, plan.diskEol));
     }
     let diskChangedNotice = false;
     let diskChangedEl = null;
     const showDiskChanged = (kind = 'modified') => {
       const msg = kind === 'deleted'
-        ? '磁盘上的文件刚刚已被删除或移走。'
-        : '磁盘上的文件刚刚又被其他程序修改了，建议刷新比对最新版本。';
+        ? uiText("merge.the-files-on-the-disk-have-just")
+        : uiText("merge.the-document-on-the-disk-had-just");
       if (diskChangedEl) {
         diskChangedEl.querySelector('.mg-notice-msg').textContent = msg;
         return;
       }
       diskChangedNotice = true;
-      const btn = el('button', 'mg-notice-btn', { type: 'button', 'data-act': 'refresh', text: '刷新比对' });
+      const btn = el('button', 'mg-notice-btn', { type: 'button', 'data-act': 'refresh', text: uiText("merge.refresh-match") });
       btn.addEventListener('click', () => close({ action: 'refresh' }));
       diskChangedEl = addNotice('danger', msg, btn);
       notices.hidden = false;
@@ -348,9 +350,9 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
     // ---------- 三栏列头 ----------
     const cols = el('div', 'mg-cols');
     cols.append(
-      el('div', 'mg-col-head mg-col-ours', { text: '我的修改（未保存）' }),
-      el('div', 'mg-col-head mg-col-mid', { text: '合并结果（最终将保存）' }),
-      el('div', 'mg-col-head mg-col-theirs', { text: '磁盘上的版本（外部修改）' }),
+      el('div', 'mg-col-head mg-col-ours', { text: uiText("merge.my-changes-unsaved") }),
+      el('div', 'mg-col-head mg-col-mid', { text: uiText("merge.merge-results-finally-to-be-saved") }),
+      el('div', 'mg-col-head mg-col-theirs', { text: uiText("merge.version-on-disk-external-changes") }),
     );
 
     // ---------- 正文滚动区 ----------
@@ -384,7 +386,7 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
 
     function buildCollapseBar(lines, oStart, tStart) {
       const wrap = el('div', 'mg-fold', { 'data-fold-lines': String(lines.length) });
-      const btn = el('button', 'mg-fold-btn', { type: 'button', text: `⋯ 展开 ${lines.length} 行未改动内容 ⋯` });
+      const btn = el('button', 'mg-fold-btn', { type: 'button', text: uiText("merge.expand-1-lines-unchanged", lines.length) });
       btn.addEventListener('click', () => {
         wrap.replaceWith(buildEqualRows(lines, oStart, tStart));
         renumberMiddle();
@@ -444,15 +446,15 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
       const bLines = h.baseLines || [];
 
       if (h.kind === 'ours') {
-        left.append(renderLines(oLines, h.oursStart, { peerLines: bLines, emptyLabel: '（我删除了此处）', lineClass: 'mg-line-ours', markClass: 'mg-chg-ours' }));
-        right.append(renderLines(tLines, h.theirsStart, { emptyLabel: '（磁盘未改动 / 无）', lineClass: 'mg-line-muted' }));
+        left.append(renderLines(oLines, h.oursStart, { peerLines: bLines, emptyLabel: uiText("merge.i-ve-deleted-this"), lineClass: 'mg-line-ours', markClass: 'mg-chg-ours' }));
+        right.append(renderLines(tLines, h.theirsStart, { emptyLabel: uiText("merge.disk-unchanged-none"), lineClass: 'mg-line-muted' }));
       } else if (h.kind === 'theirs') {
-        left.append(renderLines(oLines, h.oursStart, { emptyLabel: '（我未改动 / 无）', lineClass: 'mg-line-muted' }));
-        right.append(renderLines(tLines, h.theirsStart, { peerLines: bLines, emptyLabel: '（磁盘删除了此处）', lineClass: 'mg-line-theirs', markClass: 'mg-chg-theirs' }));
+        left.append(renderLines(oLines, h.oursStart, { emptyLabel: uiText("merge.i-haven-t-changed-none"), lineClass: 'mg-line-muted' }));
+        right.append(renderLines(tLines, h.theirsStart, { peerLines: bLines, emptyLabel: uiText("merge.disk-deleted"), lineClass: 'mg-line-theirs', markClass: 'mg-chg-theirs' }));
       } else {
         // both_same
-        left.append(renderLines(oLines, h.oursStart, { emptyLabel: '（两边均已删除）', lineClass: 'mg-line-same' }));
-        right.append(renderLines(tLines, h.theirsStart, { emptyLabel: '（两边均已删除）', lineClass: 'mg-line-same' }));
+        left.append(renderLines(oLines, h.oursStart, { emptyLabel: uiText("merge.both-deleted"), lineClass: 'mg-line-same' }));
+        right.append(renderLines(tLines, h.theirsStart, { emptyLabel: uiText("merge.both-deleted"), lineClass: 'mg-line-same' }));
       }
 
       const paintMid = () => {
@@ -460,35 +462,35 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
         acts.replaceChildren();
         mid.replaceChildren();
         if (h.kind === 'both_same') {
-          tag.textContent = '已自动合并 · 两边修改一致';
-          mid.append(renderLines(h.mergedLines, null, { emptyLabel: '（两边均已删除）', lineClass: 'mg-line-same' }));
+          tag.textContent = uiText("merge.it-s-automatically-merged-both-sides-agree");
+          mid.append(renderLines(h.mergedLines, null, { emptyLabel: uiText("merge.both-deleted"), lineClass: 'mg-line-same' }));
           return;
         }
         const pick = st.choice || h.kind;
         const overridden = pick !== h.kind;
         sec.classList.toggle('is-overridden', overridden);
         if (h.kind === 'ours') {
-          tag.textContent = overridden ? '已改用磁盘原内容（放弃此处修改）' : '已自动合并 · 我的修改';
+          tag.textContent = overridden ? uiText("merge.changed-to-original-disk-content-released") : uiText("merge.automatically-merge-my-changes");
           const toggle = el('button', 'mg-hbtn subtle', {
             type: 'button',
             'data-pick': overridden ? 'ours' : 'theirs',
-            text: overridden ? '恢复自动合并' : '放弃此处修改',
+            text: overridden ? uiText("merge.restore-automatic-merge") : uiText("merge.discard-this-change"),
           });
           toggle.addEventListener('click', () => { st.choice = overridden ? 'ours' : 'theirs'; paintMid(); syncStatus(); });
           acts.append(toggle);
         } else {
-          tag.textContent = overridden ? '已改用我的原内容（忽略此处磁盘改动）' : '已自动合并 · 磁盘版本';
+          tag.textContent = overridden ? uiText("merge.changed-to-my-original-content-regarding-disk") : uiText("merge.automatically-merge-the-disk-version");
           const toggle = el('button', 'mg-hbtn subtle', {
             type: 'button',
             'data-pick': overridden ? 'theirs' : 'ours',
-            text: overridden ? '恢复自动合并' : '忽略磁盘改动',
+            text: overridden ? uiText("merge.restore-automatic-merge") : uiText("merge.ignore-disk-changes"),
           });
           toggle.addEventListener('click', () => { st.choice = overridden ? 'theirs' : 'ours'; paintMid(); syncStatus(); });
           acts.append(toggle);
         }
         const chosenLines = linesForHunk(h, st, plan.defaultEol);
         mid.append(renderLines(chosenLines, null, {
-          emptyLabel: pick === 'ours' ? '（删除此处）' : '（采用磁盘：此处无内容）',
+          emptyLabel: pick === 'ours' ? uiText("merge.delete") : uiText("merge.appliced-disk-nothing-here"),
           lineClass: pick === 'ours' ? 'mg-line-ours' : 'mg-line-theirs',
         }));
       };
@@ -508,7 +510,7 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
         tabindex: '-1',
       });
       const bar = el('div', 'mg-hbar');
-      const label = el('span', 'mg-htag', { text: `冲突 ${cIndex + 1} / ${conflicts.length}` });
+      const label = el('span', 'mg-htag', { text: uiText("merge.conflict-1-2", cIndex + 1, conflicts.length) });
       const pill = el('span', 'mg-hpill');
       const acts = el('div', 'mg-hacts');
 
@@ -517,17 +519,17 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
         b.addEventListener('click', () => pickConflict(h, pick));
         return b;
       };
-      const btnOurs = mkBtn('ours', '用我的');
-      const btnTheirs = mkBtn('theirs', '用磁盘的');
-      const btnBoth = mkBtn('both', '两者都保留');
-      const btnSwap = el('button', 'mg-hbtn subtle', { type: 'button', 'data-act': 'swap', title: '切换保留顺序' });
+      const btnOurs = mkBtn('ours', uiText("merge.use-mine"));
+      const btnTheirs = mkBtn('theirs', uiText("merge.with-a-disk"));
+      const btnBoth = mkBtn('both', uiText("merge.both-of-them"));
+      const btnSwap = el('button', 'mg-hbtn subtle', { type: 'button', 'data-act': 'swap', title: uiText("merge.toggle-the-order-of-reservations") });
       btnSwap.addEventListener('click', () => {
         const st = states.get(h.id);
         st.order = st.order === 'ours-first' ? 'theirs-first' : 'ours-first';
         paint();
         syncStatus();
       });
-      const btnCustom = mkBtn('custom', '手动编辑');
+      const btnCustom = mkBtn('custom', uiText("merge.manual-edit"));
       acts.append(btnOurs, btnTheirs, btnBoth, btnSwap, btnCustom);
       bar.append(label, pill, acts);
 
@@ -538,8 +540,8 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
 
       const oLines = h.oursLines || [];
       const tLines = h.theirsLines || [];
-      left.append(renderLines(oLines, h.oursStart, { peerLines: tLines, emptyLabel: '（我的修改：删除了此处）', lineClass: 'mg-line-ours', markClass: 'mg-chg-ours' }));
-      right.append(renderLines(tLines, h.theirsStart, { peerLines: oLines, emptyLabel: '（磁盘版本：删除了此处）', lineClass: 'mg-line-theirs', markClass: 'mg-chg-theirs' }));
+      left.append(renderLines(oLines, h.oursStart, { peerLines: tLines, emptyLabel: uiText("merge.my-change-deleted-here"), lineClass: 'mg-line-ours', markClass: 'mg-chg-ours' }));
+      right.append(renderLines(tLines, h.theirsStart, { peerLines: oLines, emptyLabel: uiText("merge.disk-version-deleted"), lineClass: 'mg-line-theirs', markClass: 'mg-chg-theirs' }));
 
       let textarea = null;
 
@@ -554,25 +556,25 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
         }
         btnSwap.hidden = st.choice !== 'both';
         if (st.choice === 'both') {
-          btnSwap.textContent = st.order === 'ours-first' ? '我的在前 ⇄' : '磁盘在前 ⇄';
+          btnSwap.textContent = st.order === 'ours-first' ? uiText("merge.mine-s-in-front-of-you") : uiText("merge.the-disk-is-in-front");
         }
         pill.className = 'mg-hpill' + (resolved ? ' resolved' : ' pending');
         pill.textContent = !resolved
-          ? '待选择'
+          ? uiText("merge.to-be-selected")
           : st.choice === 'ours'
-            ? '已选：用我的'
+            ? uiText("merge.selected-use-mine")
             : st.choice === 'theirs'
-              ? '已选：用磁盘的'
+              ? uiText("merge.selected-disk")
               : st.choice === 'both'
-                ? (st.order === 'ours-first' ? '已选：两者都保留（我的在前）' : '已选：两者都保留（磁盘在前）')
-                : '已选：手动编辑';
+                ? (st.order === 'ours-first' ? uiText("merge.selected-both-retained-my-previous") : uiText("merge.selected-both-disk-in-front"))
+                : uiText("merge.selected-manual-editing");
 
         if (st.choice === 'custom') {
           if (!textarea || !mid.contains(textarea)) {
             mid.replaceChildren();
             textarea = el('textarea', 'mg-custom-input', {
               spellcheck: 'false',
-              'aria-label': `冲突 ${cIndex + 1} 手动编辑合并结果`,
+              'aria-label': uiText("merge.conflict-1-manually-edits-merge-results", cIndex + 1),
             });
             textarea.value = st.customText ?? '';
             const resize = () => {
@@ -594,20 +596,20 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
         textarea = null;
         mid.replaceChildren();
         if (!resolved) {
-          mid.append(el('div', 'mg-pending-box', { text: '此处存在冲突：请在上方选择“用我的”“用磁盘的”“两者都保留”或“手动编辑”' }));
+          mid.append(el('div', 'mg-pending-box', { text: uiText("merge.there-is-a-conflict-here-please-select") }));
           return;
         }
         if (st.choice === 'both') {
           const firstOurs = st.order !== 'theirs-first';
-          const a = firstOurs ? { lines: oLines, cls: 'mg-line-ours', empty: '（我的修改：无内容）' } : { lines: tLines, cls: 'mg-line-theirs', empty: '（磁盘版本：无内容）' };
-          const b = firstOurs ? { lines: tLines, cls: 'mg-line-theirs', empty: '（磁盘版本：无内容）' } : { lines: oLines, cls: 'mg-line-ours', empty: '（我的修改：无内容）' };
+          const a = firstOurs ? { lines: oLines, cls: 'mg-line-ours', empty: uiText("merge.my-change-no-content") } : { lines: tLines, cls: 'mg-line-theirs', empty: uiText("merge.disk-version-no-content") };
+          const b = firstOurs ? { lines: tLines, cls: 'mg-line-theirs', empty: uiText("merge.disk-version-no-content") } : { lines: oLines, cls: 'mg-line-ours', empty: uiText("merge.my-change-no-content") };
           if (a.lines.length) mid.append(renderLines(a.lines, null, { lineClass: a.cls }));
           if (b.lines.length) mid.append(renderLines(b.lines, null, { lineClass: b.cls }));
-          if (!a.lines.length && !b.lines.length) mid.append(renderLines([], null, { emptyLabel: '（均无内容）' }));
+          if (!a.lines.length && !b.lines.length) mid.append(renderLines([], null, { emptyLabel: uiText("merge.none-content") }));
         } else {
           const chosen = linesForHunk(h, st, plan.defaultEol);
           mid.append(renderLines(chosen, null, {
-            emptyLabel: st.choice === 'ours' ? '（采用我的修改：删除此处）' : '（采用磁盘版本：删除此处）',
+            emptyLabel: st.choice === 'ours' ? uiText("merge.with-my-change-delete-here") : uiText("merge.a-disk-version-delete-here"),
             lineClass: st.choice === 'ours' ? 'mg-line-ours' : 'mg-line-theirs',
           }));
         }
@@ -643,7 +645,7 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
       if (node) body.append(node);
     });
     if (!body.childElementCount) {
-      body.append(el('div', 'mg-empty-doc', { text: '两个版本均为空文件。' }));
+      body.append(el('div', 'mg-empty-doc', { text: uiText("merge.both-versions-are-empty-files") }));
     }
 
     // ---------- 底栏（PRD §9.2：全部用我的 / 全部用磁盘的 / 完成） ----------
@@ -652,26 +654,26 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
     const allOursBtn = el('button', 'dlg-btn', {
       type: 'button',
       'data-act': 'all-ours',
-      text: '全部用我的',
-      title: conflicts.length ? '所有冲突块均采用“我的修改”（保留无冲突的自动合并）' : '整篇采用“我的修改”',
+      text: uiText("merge.use-all-of-mine"),
+      title: conflicts.length ? uiText("merge.all-conflict-blocks-are-subject-to-my") : uiText("merge.use-my-change-throughout-the-text"),
     });
     const allTheirsBtn = el('button', 'dlg-btn', {
       type: 'button',
       'data-act': 'all-theirs',
-      text: '全部用磁盘的',
-      title: conflicts.length ? '所有冲突块均采用“磁盘上的版本”（保留无冲突的自动合并）' : '整篇采用“磁盘上的版本”',
+      text: uiText("merge.all-on-disks"),
+      title: conflicts.length ? uiText("merge.all-conflict-blocks-use-version-on-disk") : uiText("merge.use-model-on-disk-as-a-whole"),
     });
     const resetBtn = el('button', 'dlg-btn', {
       type: 'button',
       'data-act': 'reset',
-      text: conflicts.length ? '重置选择' : '恢复自动合并',
+      text: conflicts.length ? uiText("merge.reset-selection") : uiText("merge.restore-automatic-merge"),
     });
     footLeft.append(allOursBtn, allTheirsBtn, resetBtn);
 
     const footRight = el('div', 'mg-foot-right');
-    const saveAsBtn = el('button', 'dlg-btn', { type: 'button', 'data-act': 'saveas', text: '另存为…', title: '把我的未保存修改存成另一个文件，不改动原磁盘文件' });
-    const cancelBtn = el('button', 'dlg-btn', { type: 'button', 'data-act': 'cancel', text: '取消' });
-    const finishBtn = el('button', 'dlg-btn primary', { type: 'button', 'data-act': 'finish', text: '完成' });
+    const saveAsBtn = el('button', 'dlg-btn', { type: 'button', 'data-act': 'saveas', text: uiText("docview.save-as"), title: uiText("merge.save-my-unsaved-changes-into-another-file") });
+    const cancelBtn = el('button', 'dlg-btn', { type: 'button', 'data-act': 'cancel', text: uiText("ai_cli.cancel") });
+    const finishBtn = el('button', 'dlg-btn primary', { type: 'button', 'data-act': 'finish', text: uiText("merge.completed") });
     footRight.append(saveAsBtn, cancelBtn, finishBtn);
     foot.append(footLeft, footRight);
 
@@ -797,17 +799,17 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
       const left = total - done;
       const parts = [];
       if (total > 0) {
-        parts.push(left > 0 ? `${left} 处冲突待解决（已选 ${done}/${total}）` : `全部 ${total} 处冲突已解决`);
+        parts.push(left > 0 ? uiText("merge.1-conflict-pending-selected-2-3", left, done, total) : uiText("merge.all-1-conflicts-resolved", total));
       } else if (autoCount > 0) {
-        parts.push('无冲突，已自动合并');
+        parts.push(uiText("merge.no-conflicts-automatically-merged"));
       } else {
-        parts.push('两边文本内容一致，无冲突');
+        parts.push(uiText("merge.the-text-on-both-sides-is-identical"));
       }
       const autoParts = [];
-      if (plan.stats?.autoOurs) autoParts.push(`我的修改 ${plan.stats.autoOurs} 处`);
-      if (plan.stats?.autoTheirs) autoParts.push(`磁盘修改 ${plan.stats.autoTheirs} 处`);
-      if (plan.stats?.autoBoth) autoParts.push(`两边一致 ${plan.stats.autoBoth} 处`);
-      if (autoParts.length) parts.push(`自动合并：${autoParts.join(' · ')}`);
+      if (plan.stats?.autoOurs) autoParts.push(uiText("merge.my-modification-1", plan.stats.autoOurs));
+      if (plan.stats?.autoTheirs) autoParts.push(uiText("merge.disk-changes-1", plan.stats.autoTheirs));
+      if (plan.stats?.autoBoth) autoParts.push(uiText("merge.1", plan.stats.autoBoth));
+      if (autoParts.length) parts.push(uiText("merge.automatically-merge-1", autoParts.join(' · ')));
       summaryEl.textContent = parts.join('　|　');
       summaryEl.className = 'mg-summary ' + (left > 0 ? 'has-conflict' : 'clean');
       box.classList.toggle('all-resolved', left === 0);
@@ -815,7 +817,7 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
       if (total > 0) navPos.textContent = `${Math.max(0, activeConflictIdx) + 1} / ${total}`;
       resetBtn.disabled = !anyModifiedFromDefault();
       finishBtn.disabled = left > 0;
-      finishBtn.textContent = left > 0 ? `完成（还有 ${left} 处未选）` : '完成';
+      finishBtn.textContent = left > 0 ? uiText("merge.completed-and-unselected-1", left) : uiText("merge.completed");
     }
 
     function tryFinish() {
@@ -843,16 +845,17 @@ export function openMergeDialog({ path, plan, localEncoding, localBom, localEol,
         close({ action: 'cancel' });
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      if (matchesShortcut('mergeFinish', e)) {
         e.preventDefault();
         e.stopPropagation();
         tryFinish();
         return;
       }
-      if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && conflictOrder.length) {
+      const next = matchesShortcut('mergeNext', e);
+      if (conflictOrder.length && (next || matchesShortcut('mergePrev', e))) {
         e.preventDefault();
         e.stopPropagation();
-        setActiveConflict(activeConflictIdx + (e.key === 'ArrowDown' ? 1 : -1), { focus: true });
+        setActiveConflict(activeConflictIdx + (next ? 1 : -1), { focus: true });
         return;
       }
       if (e.key === 'Tab' && !e.ctrlKey && !e.altKey && !e.metaKey) {

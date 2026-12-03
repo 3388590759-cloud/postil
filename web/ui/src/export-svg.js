@@ -1,4 +1,5 @@
 // 单图文件使用静态 SVG。阅读器里的外部引擎结果继续以隔离图片显示。
+import { t as uiText } from './i18n.js';
 const SVG = 'http://www.w3.org/2000/svg';
 const XLINK = 'http://www.w3.org/1999/xlink';
 const XHTML = 'http://www.w3.org/1999/xhtml';
@@ -14,7 +15,7 @@ const presentation = new Set([
 
 function readSvg(xml) {
   const root = new DOMParser().parseFromString(xml, 'image/svg+xml').documentElement;
-  if (root.localName !== 'svg' || root.namespaceURI !== SVG) throw new Error('图表未返回有效的 SVG');
+  if (root.localName !== 'svg' || root.namespaceURI !== SVG) throw new Error(uiText("export-svg.chart-does-not-return-valid-svg"));
   return root;
 }
 
@@ -33,7 +34,7 @@ export function stripSvgMetadata(root) {
 
 export function standaloneChart(figure, kind) {
   const uri = figure.querySelector(':scope > image')?.getAttribute('href');
-  if (!uri?.startsWith(VECTOR_IMAGE_PREFIX)) throw new Error('图表没有可导出的矢量内容');
+  if (!uri?.startsWith(VECTOR_IMAGE_PREFIX)) throw new Error(uiText("export-svg.chart-does-not-have-a-vector-content"));
   const root = readSvg(decodeURIComponent(uri.slice(VECTOR_IMAGE_PREFIX.length)));
   stripSvgMetadata(root);
   const palette = new Map();

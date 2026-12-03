@@ -1,4 +1,5 @@
 // Keep the full table and sort/filter work off the UI thread. Send only the visible rows.
+import { setLanguage, t as uiText } from './i18n.js';
 function parse(text, delimiter, limit = Infinity) {
   const rows = [];
   let row = [], parts = [], start = 0, i = 0, line = 1, quotedAt = 0;
@@ -30,12 +31,12 @@ function parse(text, delimiter, limit = Infinity) {
       quotedAt = line;
       start = i + 1;
     } else if (closed && c !== ' ' && c !== '\t') {
-      throw { line, message: '引号字段结束后应为分隔符或换行' };
+      throw { line, message: uiText("delimited_worker.quoted-fields-should-be-separator-or-line") };
     }
     i++;
   }
   if (rows.length === limit) return rows;
-  if (quoted) throw { line: quotedAt, message: '引号字段缺少结束引号' };
+  if (quoted) throw { line: quotedAt, message: uiText("delimited_worker.quote-fields-missing-end-quotes") };
   if (row.length || start < text.length || closed) { field(); rows.push(row); }
   return rows;
 }
@@ -93,6 +94,7 @@ self.onmessage = ({ data }) => {
   try {
     if (type === 'parse') {
       revision = data.revision;
+      setLanguage(data.locale);
       order = [];
       const delimiter = data.delimiter || delimiterOf(data.text, data.preferred);
       rows = parse(data.text, delimiter);

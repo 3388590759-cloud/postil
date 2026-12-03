@@ -1,11 +1,11 @@
 import { invoke } from './ipc.js';
 import { el } from './util.js';
+import { getLanguage, t as uiText } from './i18n.js';
 
-const GROUPS = [
-  ['opened', '最近打开', '还没有打开过文件'],
-  ['modified', '最近被修改', '还没有记录到文件修改'],
+const groups = () => [
+  ['opened', uiText("recent.recently-opened"), uiText("recent.file-not-opened-yet")],
+  ['modified', uiText("recent.recently-modified"), uiText("recent.no-file-changes-recorded-yet")],
 ];
-const dateFormat = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
 
 export class RecentFiles {
   constructor(box, openFile) {
@@ -30,10 +30,10 @@ export class RecentFiles {
     if (this.loading) { this.pending = true; return; }
     this.loading = true;
     try {
-      const lists = await Promise.all(GROUPS.map(([group]) => invoke('recent_files', { group, limit: 50 })));
+      const lists = await Promise.all(groups().map(([group]) => invoke('recent_files', { group, limit: 50 })));
       if (this.active) this.render(lists);
     } catch (error) {
-      if (this.active) this.box.replaceChildren(el('p', 'recent-empty', { role: 'status', text: '读取最近文件失败：' + String(error) }));
+      if (this.active) this.box.replaceChildren(el('p', 'recent-empty', { role: 'status', text: uiText("recent.load-failed") + String(error) }));
     } finally {
       this.loading = false;
       if (this.pending) { this.pending = false; this.refresh(); }
@@ -41,9 +41,12 @@ export class RecentFiles {
   }
 
   render(lists) {
+    this.lists = lists;
+    const locale = getLanguage();
+    const dateFormat = new Intl.DateTimeFormat(locale, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
     const focused = this.box.contains(document.activeElement) ? document.activeElement : null;
     this.box.querySelector('[role="status"]')?.remove();
-    GROUPS.forEach(([group, title, empty], i) => {
+    groups().forEach(([group, title, empty], i) => {
       let section = this.box.querySelector(`[data-group="${group}"]`);
       if (!section) {
         section = el('section', 'recent-section', { 'aria-label': title, 'data-group': group });
@@ -51,6 +54,9 @@ export class RecentFiles {
         this.box.append(section);
       }
       const placeholder = section.querySelector('.recent-empty');
+      section.setAttribute('aria-label', title);
+      section.querySelector('.recent-heading').textContent = title;
+      placeholder.textContent = empty;
       placeholder.hidden = !!lists[i].length;
       const rows = new Map([...section.querySelectorAll('button')].map(row => [row.dataset.path, row]));
       const keep = new Set(lists[i].map(item => item.path));
@@ -62,12 +68,13 @@ export class RecentFiles {
           row = el('button', 'recent-file', { type: 'button', 'data-path': path, title: path });
           row.append(el('span', 'recent-name', { text: name }), el('time', 'recent-time'), el('span', 'recent-dir', { text: dir }));
         }
-        if (row.dataset.at !== String(at)) {
+        if (row.dataset.at !== String(at) || row.dataset.locale !== locale) {
           row.dataset.at = String(at);
+          row.dataset.locale = locale;
           const date = new Date(at);
           const time = row.querySelector('time');
           time.dateTime = date.toISOString();
-          time.title = date.toLocaleString();
+          time.title = date.toLocaleString(locale);
           time.textContent = dateFormat.format(date);
         }
         if (row !== previous.nextElementSibling) previous.after(row);
@@ -75,5 +82,9 @@ export class RecentFiles {
       }
     });
     if (focused?.isConnected && focused !== document.activeElement) focused.focus({ preventScroll: true });
+  }
+
+  refreshCopy() {
+    if (this.lists) this.render(this.lists);
   }
 }

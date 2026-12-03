@@ -96,12 +96,60 @@ $$
 <summary>展开查看：常用技巧与折叠块演示</summary>
 
 - **双击跳源码**：在阅读视图里双击任意段落、表格或代码块，都会直接定位到源码对应的行。
-- **单文件 JSON 设置**：按 `Ctrl+,` 或从 `⋯ → 帮助… → 打开设置文件` 可直接打开 `settings.json`，保存后立即生效。
+- **设置与快捷键**：按 `Ctrl+,` 打开图形设置，可搜索选项、切换语言或设定键位。按 `Ctrl+Shift+,` 打开 `settings.json`。按 `Ctrl+Shift+P` 搜索并执行命令。
 - **便携模式**：在 `postil.exe` 旁边放置名为 `portable` 的空文件，所有配置与会话都会保存在程序旁的 `data\` 目录里。
 
 </details>
 
 [^1]: 批注默认保存在文档同目录的隐藏文件夹 `.postil/<文件名>.comments.json` 中，原文保持干净，Git diff 零污染。
+
+### 扩展语法和图表
+
+==重点==、x^2^、H~2~O 与 #审阅 标签，也可用 `[TOC]` 插入文档目录。
+
+> [!NOTE]-
+> 这是一条可折叠的 Obsidian 提示。
+
+::: warning
+这是一个 Typora 风格的自定义容器。
+:::
+
+<details>
+<summary>展开查看文内目录、相对链接与 Obsidian 嵌入</summary>
+
+[TOC]
+
+[相对链接跳到快速开始](欢迎使用%20Postil.md#快速开始)
+
+[[欢迎使用 Postil#快速开始|双链跳到快速开始]]
+
+![[assets/postil-icon.png]]
+
+</details>
+
+```dot
+digraph { rankdir=LR; 打开 -> 阅读 -> 批注 }
+```
+
+```markmap
+# 审阅
+## 评论
+## 修改建议
+## 提问
+```
+
+```echarts
+{"xAxis":{"data":["待处理","已解决"]},"yAxis":{},"series":[{"type":"bar","data":[2,3]}]}
+```
+
+PlantUML 可在「隐私与安全」设置中配置本地 Java 与 JAR，或授权指定服务器。
+
+```plantuml
+@startuml
+读者 -> Postil: 打开文档
+Postil --> 读者: 显示预览
+@enduml
+```
 
 ## 快速开始
 

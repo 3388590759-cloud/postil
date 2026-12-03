@@ -1,6 +1,7 @@
 // 左侧栏（F9-01）：文档目录、文件夹树、当前文档的批注和最近文件。
 // 开关、宽度和当前面板按窗口记住（F9-04，存在会话里）；新窗口沿用最近一次的设置。
 // 窗口很窄时侧栏浮在正文上面，点目录项、树里的文件或点别处就收起，不挤占正文。
+import { t as uiText } from './i18n.js';
 import { el, textWalker } from './util.js';
 import { CommentList } from './commentlist.js';
 import { FileTree } from './filetree.js';
@@ -40,10 +41,10 @@ function headingText(h) {
 }
 
 /** [面板, 标签上的字, 提示] */
-const TABS = [['toc', '目录', '目录：文档大纲'], ['files', '文件', '文件：文件夹树'], ['comments', '批注', '批注：批注列表'], ['recent', '最近', '最近文件']];
-const PANELS = TABS.map(([panel]) => panel);
+const tabsCopy = () => [['toc', uiText("export-layout.outline"), uiText("sidebar.outline-document-headings")], ['files', uiText("sidebar.files"), uiText("sidebar.files-folder-tree")], ['comments', uiText("composer.comments"), uiText("sidebar.comments-document-comments")], ['recent', uiText("sidebar.recent"), uiText("main.recent-files")]];
+const PANELS = tabsCopy().map(([panel]) => panel);
 /** 头部按钮：[动作, 提示, 只在哪个面板显示] */
-const ACTS = [['expand', '全部展开', 'toc'], ['collapse', '全部折叠', 'toc'], ['locate', '定位当前文件', 'files'], ['ft-collapse', '全部折叠', 'files'], ['close', '收起侧栏 (Ctrl+B)', '']];
+const actionsCopy = () => [['expand', uiText("sidebar.expand-all"), 'toc'], ['collapse', uiText("filetree.collapse-all"), 'toc'], ['locate', uiText("filetree.reveal-current-file"), 'files'], ['ft-collapse', uiText("filetree.collapse-all"), 'files'], ['close', uiText("main.hide-sidebar"), '']];
 
 export class Sidebar {
   /**
@@ -69,32 +70,33 @@ export class Sidebar {
     this.floatOpen = false;
 
     const head = el('div', 'side-head');
-    const tabs = el('div', 'side-tabs', { role: 'tablist', 'aria-label': '侧栏面板' });
+    const tabs = el('div', 'side-tabs', { role: 'tablist', 'aria-label': uiText("sidebar.sidebar-panels") });
     this.tabBtns = {};
-    for (const [panel, label, title] of TABS) {
+    for (const [panel, label, title] of tabsCopy()) {
       const b = el('button', 'side-tab', { type: 'button', role: 'tab', 'data-panel': panel, title, 'aria-label': label });
       const ico = el('span', 'side-ico');
       ico.innerHTML = ICON[panel];
       b.append(ico, el('span', 'side-tab-label', { text: label }), el('span', 'side-badge'));
-      if (panel === 'files') b.append(el('span', 'side-dot', { title: '有新增或修改的文件' }));
+      if (panel === 'files') b.append(el('span', 'side-dot', { title: uiText("sidebar.files-were-added-or-changed") }));
       b.addEventListener('click', () => this.setPanel(panel, true));
       tabs.append(b);
       this.tabBtns[panel] = b;
     }
     head.append(tabs, el('span', 'side-fill'));
-    for (const [act, title, panel] of ACTS) {
+    for (const [act, title, panel] of actionsCopy()) {
       const b = el('button', 'icon-btn', { type: 'button', title, 'aria-label': title, 'data-act': act, 'data-for': panel });
       b.innerHTML = ICON[act === 'ft-collapse' ? 'collapse' : act];
       b.addEventListener('click', () => this.command(act));
       head.append(b);
     }
-    this.toc = el('div', 'toc', { role: 'tree', 'aria-label': '文档目录' });
+    this.toc = el('div', 'toc', { role: 'tree', 'aria-label': uiText("shortcuts.document-outline") });
     this.toc.addEventListener('click', (e) => this.onClick(e));
-    this.cbox = el('div', 'cmt-panel', { role: 'tabpanel', 'aria-label': '批注' });
+    this.toc.addEventListener('keydown', (e) => this.onKey(e));
+    this.cbox = el('div', 'cmt-panel', { role: 'tabpanel', 'aria-label': uiText("composer.comments") });
     this.clist = new CommentList(this.cbox, { getView: getView || (() => this.view), compose: compose || (() => {}) });
-    this.fbox = el('div', 'ft-panel', { role: 'tabpanel', 'aria-label': '文件' });
+    this.fbox = el('div', 'ft-panel', { role: 'tabpanel', 'aria-label': uiText("sidebar.files") });
     const fo = files || {};
-    this.rbox = el('div', 'recent-panel', { role: 'tabpanel', 'aria-label': '最近文件' });
+    this.rbox = el('div', 'recent-panel', { role: 'tabpanel', 'aria-label': uiText("main.recent-files") });
     this.recent = new RecentFiles(this.rbox, async (path) => {
       if (await fo.openRecent(path)) {
         if (this.floating) this.closeFloat();
@@ -112,8 +114,18 @@ export class Sidebar {
       onMarks: (n) => this.tabBtns.files.classList.toggle('has-dot', n > 0),
       afterOpen: () => { if (this.floating) this.closeFloat(); },
     });
-    const grip = el('div', 'side-resizer', { title: '拖动调整宽度' });
+    const grip = el('div', 'side-resizer', { title: uiText("sidebar.resize-sidebar"), role: 'separator', tabindex: '0',
+      'aria-label': uiText("sidebar.sidebar-width"), 'aria-orientation': 'vertical' });
     grip.addEventListener('pointerdown', (e) => this.resize(e));
+    grip.addEventListener('keydown', (e) => {
+      if (!['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+      e.preventDefault();
+      this.width = clampW(this.width + (e.key === 'ArrowLeft' ? -16 : 16));
+      grip.setAttribute('aria-valuenow', String(this.width));
+      this.apply();
+      this.save();
+      this.onLayout();
+    });
     this.el.append(head, this.toc, this.fbox, this.cbox, this.rbox, grip);
     this.applyPanel();
 
@@ -163,6 +175,33 @@ export class Sidebar {
     if (ui.railOpen === on) return;
     ui.railOpen = on;
     this.save();
+  }
+
+  refreshCopy() {
+    this.el.querySelector('.side-tabs').setAttribute('aria-label', uiText("sidebar.sidebar-panels"));
+    for (const [panel, label, title] of tabsCopy()) {
+      const button = this.tabBtns[panel];
+      button.title = title;
+      button.setAttribute('aria-label', label);
+      button.querySelector('.side-tab-label').textContent = label;
+    }
+    for (const [act, title] of actionsCopy()) {
+      const button = this.el.querySelector(`[data-act="${act}"]`);
+      button.title = title;
+      button.setAttribute('aria-label', title);
+    }
+    this.toc.setAttribute('aria-label', uiText("shortcuts.document-outline"));
+    this.cbox.setAttribute('aria-label', uiText("composer.comments"));
+    this.fbox.setAttribute('aria-label', uiText("sidebar.files"));
+    this.rbox.setAttribute('aria-label', uiText("main.recent-files"));
+    this.el.querySelector('.side-dot').title = uiText("sidebar.files-were-added-or-changed");
+    const grip = this.el.querySelector('.side-resizer');
+    grip.setAttribute('aria-label', uiText("sidebar.sidebar-width"));
+    grip.title = uiText("sidebar.resize-sidebar");
+    this.ftree.render();
+    this.recent.refreshCopy();
+    this.seq = -1;
+    this.refresh();
   }
 
   // ---------- 面板 ----------
@@ -377,7 +416,7 @@ export class Sidebar {
       if (parent >= 0) this.items[parent].kids = true;
       const line = Number(h.getAttribute('data-line'));
       this.items.push({
-        el: h, level, depth: Math.min(stack.length, level - min), text: headingText(h) || '（无标题文字）',
+        el: h, level, depth: Math.min(stack.length, level - min), text: headingText(h) || uiText("export-layout.untitled-text"),
         line: Number.isFinite(line) ? line : null, key: h.id || 'i' + i, parent, kids: false,
       });
       stack.push(i);
@@ -396,10 +435,10 @@ export class Sidebar {
     this.rows.clear();
     this.cur = -1;
     let empty = '';
-    if (!v || (!v.data && !v.error)) empty = '打开文档后，这里显示它的目录';
+    if (!v || (!v.data && !v.error)) empty = uiText("sidebar.when-the-document-is-opened-this-shows");
     else if (v.error) empty = '';
-    else if (v.gated) empty = '文档较大，渲染后显示目录';
-    else if (!this.items.length) empty = '这份文档没有标题';
+    else if (v.gated) empty = uiText("sidebar.large-document-display-directory-after-rendering");
+    else if (!this.items.length) empty = uiText("sidebar.this-document-has-no-title");
     if (empty || !this.items.length) {
       box.replaceChildren(...(empty ? [el('div', 'toc-empty', { text: empty })] : []));
       return;
@@ -408,7 +447,8 @@ export class Sidebar {
     const frag = document.createDocumentFragment();
     this.items.forEach((it, i) => {
       if (this.hiddenByFold(i) >= 0) return;
-      const row = el('div', 'toc-item', { role: 'treeitem', 'data-i': String(i), 'aria-level': String(it.depth + 1), title: it.text });
+      const row = el('div', 'toc-item', { role: 'treeitem', 'data-i': String(i), 'aria-level': String(it.depth + 1), title: it.text,
+        tabindex: this.rows.size === 0 ? '0' : '-1' });
       row.style.setProperty('--depth', String(it.depth));
       const tw = el('span', 'toc-tw');
       if (it.kids) {
@@ -416,7 +456,7 @@ export class Sidebar {
         row.classList.add('has-kids');
         row.classList.toggle('folded', f);
         row.setAttribute('aria-expanded', f ? 'false' : 'true');
-        tw.title = f ? '展开' : '折叠';
+        tw.title = f ? uiText("filetree.expand") : uiText("filetree.collapse");
       }
       row.append(tw, el('span', 'toc-text', { text: it.text }));
       this.rows.set(i, row);
@@ -432,8 +472,8 @@ export class Sidebar {
       const item = this.items[i];
       const read = !!readSections?.has(readSectionKeys?.get(item.el));
       row.classList.toggle('toc-visited', read);
-      row.setAttribute('aria-label', read ? `${item.text}（已读）` : item.text);
-      row.title = read ? `${item.text}（已读）` : item.text;
+      row.setAttribute('aria-label', read ? uiText("sidebar.1-read", item.text) : item.text);
+      row.title = read ? uiText("sidebar.1-read", item.text) : item.text;
     }
   }
 
@@ -451,6 +491,35 @@ export class Sidebar {
       return;
     }
     this.go(i);
+  }
+
+  onKey(e) {
+    if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    const row = e.target.closest('.toc-item');
+    if (!row) return;
+    const rows = [...this.rows.keys()];
+    const id = Number(row.dataset.i);
+    const item = this.items[id];
+    let next = id;
+    const pos = rows.indexOf(id);
+    if (e.key === 'ArrowDown') next = rows[pos + 1] ?? id;
+    else if (e.key === 'ArrowUp') next = rows[pos - 1] ?? id;
+    else if (e.key === 'Home') next = rows[0];
+    else if (e.key === 'End') next = rows.at(-1);
+    else if (e.key === 'Enter' || e.key === ' ') this.go(id);
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      const folded = this.folded();
+      const collapse = e.key === 'ArrowLeft';
+      if (item.kids && folded.has(item.key) !== collapse) {
+        if (collapse) folded.add(item.key); else folded.delete(item.key);
+        this.renderList();
+        this.updateCurrent();
+      } else if (collapse && item.parent != null && this.rows.has(item.parent)) next = item.parent;
+      else if (!collapse && item.kids && !folded.has(item.key)) next = rows[pos + 1] ?? id;
+    } else return;
+    e.preventDefault();
+    for (const [i, el] of this.rows) el.tabIndex = i === next ? 0 : -1;
+    this.rows.get(next)?.focus();
   }
 
   go(i) {

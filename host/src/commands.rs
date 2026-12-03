@@ -33,8 +33,9 @@ pub struct InitData {
     user: String,
     /// 各已打开文档当前的监视方式（path_key → native | poll | off）
     watch_status: HashMap<String, crate::watch::WatchMode>,
-    /// 内置欢迎文档的绝对路径（F13-01）：前端据此安全识别欢迎文档并启用文末动作按钮
-    welcome_path: String,
+    /// 内置欢迎文档的绝对路径，用于安全识别并启用文末动作按钮。
+    welcome_paths: [String; 2],
+    log_path: String,
     /// 设置文件 settings.json 的绝对路径（F13-03 JSON 通道）
     settings_path: String,
 }
@@ -74,7 +75,8 @@ pub fn init_window<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>) -> R
         settings: c.settings.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         user: system_user(),
         watch_status: app.state::<Arc<Watch>>().watch_modes(),
-        welcome_path: crate::welcome::welcome_doc_string(&c.paths),
+        welcome_paths: crate::welcome::welcome_paths(&c.paths),
+        log_path: path_string(&c.paths.log_file()),
         settings_path: path_string(&c.paths.settings_file()),
     };
     drop(st);
@@ -285,16 +287,18 @@ pub async fn open_paths<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>,
 #[tauri::command]
 pub async fn pick_and_open<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, folder: Option<bool>) -> Result<(), String> {
     let label = window.label().to_string();
+    let lang = crate::locale::for_app(&app);
+    let text = |key| crate::locale::text(lang, key);
     let mut d = app.dialog().file().set_parent(&window);
     let picked: Vec<String> = if folder.unwrap_or(false) {
-        d = d.set_title("选择作为工作区的文件夹");
+        d = d.set_title(text("pickWorkspace"));
         d.blocking_pick_folder().and_then(|p| p.into_path().ok()).map(|p| vec![path_string(&p)]).unwrap_or_default()
     } else {
         d = d
-            .set_title("打开文件")
+            .set_title(text("openFile"))
             .add_filter("Markdown", &["md", "markdown", "mdown", "mkd", "mdx"])
-            .add_filter("图表、数据和其他文档", &["mmd", "mermaid", "dot", "gv", "csv", "tsv", "json", "yaml", "yml", "log", "txt", "html"])
-            .add_filter("所有文件", &["*"]);
+            .add_filter(text("documentTypes"), &["mmd", "mermaid", "dot", "gv", "csv", "tsv", "json", "yaml", "yml", "log", "txt", "html"])
+            .add_filter(text("allFiles"), &["*"]);
         d.blocking_pick_files()
             .unwrap_or_default()
             .into_iter()
@@ -443,7 +447,7 @@ pub async fn merge_prepare(req: crate::merge::MergePrepareReq) -> Result<crate::
 pub async fn save_dialog<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, path: String) -> Option<String> {
     let p = Path::new(&path);
     let ext = p.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "md".into());
-    let mut d = app.dialog().file().set_parent(&window).set_title("另存为");
+    let mut d = app.dialog().file().set_parent(&window).set_title(crate::locale::text(crate::locale::for_app(&app), "saveAs"));
     if let Some(dir) = p.parent().filter(|d| d.is_dir()) {
         d = d.set_directory(dir);
     }
@@ -479,6 +483,28 @@ pub fn get_settings<R: Runtime>(app: AppHandle<R>) -> Value {
     core(&app).settings.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+#[tauri::command]
+pub async fn open_devtools<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>) -> Result<(), String> {
+    let lang = crate::locale::for_app(&app);
+    if get_settings(app)["advanced"]["devtools"] != true {
+        return Err(crate::locale::text(lang, "devtoolsOff").into());
+    }
+    #[cfg(windows)]
+    {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        window.with_webview(move |webview| {
+            let result = unsafe { webview.controller().CoreWebView2().and_then(|core| core.OpenDevToolsWindow()) };
+            let _ = send.send(result.map_err(|error| error.to_string()));
+        }).map_err(|error| error.to_string())?;
+        receive.await.map_err(|error| error.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        Err(crate::locale::text(lang, "devtoolsUnavailable").into())
+    }
+}
+
 /// 修改设置：patch 深度合并进现有设置，写盘，通知所有窗口。超出范围、不能静默改回默认值的（太长的提示词模板）直接拒绝
 #[tauri::command]
 pub async fn set_settings<R: Runtime>(app: AppHandle<R>, patch: Value, expect_template: Option<crate::settings::TemplateEdit>) -> Result<Value, String> {
@@ -501,14 +527,16 @@ pub struct ReloadSettingsRes {
 
 fn commit_settings<R: Runtime>(app: &AppHandle<R>, v: Value, warning: Option<String>) -> ReloadSettingsRes {
     let c = core(app);
-    let (changed, scheme_changed) = {
+    let (changed, scheme_changed, discovery_changed) = {
         let mut s = c.settings.lock().unwrap_or_else(|e| e.into_inner());
         let changed = *s != v;
         let sc = crate::settings::scheme(&s) != crate::settings::scheme(&v);
+        let discovery_changed = s["follow"]["discovery"] != v["follow"]["discovery"];
         if changed { *s = v.clone(); }
-        (changed, sc)
+        (changed, sc, discovery_changed)
     };
     if scheme_changed { wm::apply_theme_all(app, &crate::settings::scheme(&v)); }
+    if discovery_changed { wm::sync_watch(app); }
     if changed { wm::broadcast(app, wm::EV_SETTINGS, v.clone(), None); }
     ReloadSettingsRes { settings: v, adjusted: warning.is_some(), warning, changed }
 }
@@ -530,11 +558,16 @@ pub async fn reload_settings<R: Runtime>(app: AppHandle<R>) -> Result<ReloadSett
 
 /// 打开内置欢迎文档（F13-01）；reset = true 时恢复内置原文与两条示例批注
 #[tauri::command]
-pub async fn open_welcome<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, reset: Option<bool>, expected_review: Option<String>) -> Result<crate::welcome::EnsureResult, String> {
+pub async fn open_welcome<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, reset: Option<bool>, expected_review: Option<String>, language: Option<String>) -> Result<crate::welcome::EnsureResult, String> {
     let c = core(&app);
     let paths = c.paths.clone();
     let do_reset = reset.unwrap_or(false);
-    let res = tauri::async_runtime::spawn_blocking(move || crate::welcome::ensure(&paths, do_reset, expected_review.as_deref()))
+    let language = match language.as_deref() {
+        Some(crate::locale::ZH) => crate::locale::ZH,
+        Some(crate::locale::EN) => crate::locale::EN,
+        _ => crate::locale::for_app(&app),
+    };
+    let res = tauri::async_runtime::spawn_blocking(move || crate::welcome::ensure_for_language(&paths, language, do_reset, expected_review.as_deref()))
         .await
         .map_err(|e| e.to_string())??;
     let _ = app.asset_protocol_scope().allow_directory(crate::welcome::welcome_dir(&c.paths), true);
@@ -688,13 +721,18 @@ pub fn check_uri(url: &str) -> Result<String, String> {
 pub async fn open_uri<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>, url: String) -> Result<bool, String> {
     let scheme = check_uri(&url)?;
     let u = url.trim().to_string();
-    if !matches!(scheme.as_str(), "http" | "https" | "mailto") {
+    let lang = crate::locale::for_app(&app);
+    let text = |key| crate::locale::text(lang, key);
+    let settings = get_settings(app.clone());
+    let policy = settings["privacy"]["externalLinks"].as_str();
+    if policy == Some("block") { return Err(text("externalBlocked").into()); }
+    if policy == Some("confirm") || !matches!(scheme.as_str(), "http" | "https" | "mailto") {
         let ok = app
             .dialog()
-            .message(format!("用系统中注册的程序打开这个链接？\n\n{u}"))
-            .title("打开外部链接")
+            .message(format!("{}\n\n{u}", text("confirmLink")))
+            .title(text("openLink"))
             .parent(&window)
-            .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom("打开".into(), "取消".into()))
+            .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom(text("open").into(), text("cancel").into()))
             .blocking_show();
         if !ok {
             return Ok(false);
@@ -711,12 +749,14 @@ pub async fn open_local<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>,
     if !p.exists() {
         return Err(format!("找不到：{path}"));
     }
+    let lang = crate::locale::for_app(&app);
+    let text = |key| crate::locale::text(lang, key);
     let ok = app
         .dialog()
-        .message(format!("用系统默认程序打开这个文件？\n\n{path}"))
-        .title("打开外部文件")
+        .message(format!("{}\n\n{path}", text("confirmLocal")))
+        .title(text("openLocal"))
         .parent(&window)
-        .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom("打开".into(), "取消".into()))
+        .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom(text("open").into(), text("cancel").into()))
         .blocking_show();
     if ok {
         app.opener().open_path(&path, None::<&str>).map_err(|e| e.to_string())?;
@@ -1056,20 +1096,22 @@ pub async fn export_save_dialog<R: Runtime>(
     suffix: Option<String>,
 ) -> Option<String> {
     let (title, filter_name, exts, ext): (&str, &str, &[&str], &str) = match kind.as_str() {
-        "html" => ("导出 HTML", "HTML 网页", &["html", "htm"], "html"),
-        "docx" => ("导出 Word", "Word 文档", &["docx"], "docx"),
-        "pdf" => ("导出 PDF", "PDF 文档", &["pdf"], "pdf"),
-        "png" => ("导出长图", "PNG 图片", &["png"], "png"),
-        "figure-png" => ("另存为 PNG", "PNG 图片", &["png"], "png"),
-        "figure-svg" => ("另存为 SVG", "SVG 矢量图", &["svg"], "svg"),
+        "html" => ("exportHtml", "htmlFile", &["html", "htm"], "html"),
+        "docx" => ("exportWord", "wordFile", &["docx"], "docx"),
+        "pdf" => ("exportPdf", "pdfFile", &["pdf"], "pdf"),
+        "png" => ("exportImage", "pngFile", &["png"], "png"),
+        "figure-png" => ("savePng", "pngFile", &["png"], "png"),
+        "figure-svg" => ("saveSvg", "svgFile", &["svg"], "svg"),
         _ => return None,
     };
     let (dir, name) = crate::export::default_export_target(&path, suffix.as_deref().unwrap_or(""), ext);
-    let mut d = app.dialog().file().set_parent(&window).set_title(title).set_file_name(&name);
+    let lang = crate::locale::for_app(&app);
+    let text = |key| crate::locale::text(lang, key);
+    let mut d = app.dialog().file().set_parent(&window).set_title(text(title)).set_file_name(&name);
     if let Some(folder) = dir {
         d = d.set_directory(folder);
     }
-    d = d.add_filter(filter_name, exts).add_filter("所有文件", &["*"]);
+    d = d.add_filter(text(filter_name), exts).add_filter(text("allFiles"), &["*"]);
     d.blocking_save_file().and_then(|f| f.into_path().ok()).map(|p| path_string(&p))
 }
 

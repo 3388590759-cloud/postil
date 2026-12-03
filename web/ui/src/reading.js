@@ -1,8 +1,10 @@
+import { t as uiText } from './i18n.js';
 import { appearance } from './appearance.js';
 import { invoke } from './ipc.js';
 import { renderMermaidBlocks } from './mermaid.js';
 import { parseMarkdown, slugify } from './render.js';
 import { el, hash, nextFrame, openDetails, pathKey, toast } from './util.js';
+import { shortcutFor } from './shortcuts.js';
 
 const HEADINGS = ':scope > :is(h1,h2,h3,h4)';
 const FOCUS_BLOCKS = 'p,li,h1,h2,h3,h4,h5,h6,pre,table,summary,.mermaid-block,.math-block';
@@ -133,7 +135,7 @@ export class ReadingView {
     this.scroll = () => { this.pinned = null; this.schedule(); };
     this.resize = new ResizeObserver(this.schedule);
     this.progress = el('div', 'reading-progress', {
-      role: 'progressbar', 'aria-label': '阅读进度', 'aria-valuemin': '0', 'aria-valuemax': '100',
+      role: 'progressbar', 'aria-label': uiText("reading.reading-progress"), 'aria-valuemin': '0', 'aria-valuemax': '100',
     });
     this.progress.hidden = true;
     document.body.append(this.progress);
@@ -253,10 +255,10 @@ export class ReadingView {
       if (same) return;
     }
     const v = this.view;
-    if (!this.available()) { toast('请先打开并渲染 Markdown 文档'); return; }
+    if (!this.available()) { toast(uiText("reading.open-and-render-the-markdown-document-first")); return; }
     if (v.stale) v.update();
     const slides = mode === 'present' ? slidesFor(v) : [];
-    if (mode === 'present' && !slides.length) { toast('文档没有可演示的正文'); return; }
+    if (mode === 'present' && !slides.length) { toast(uiText("reading.document-does-not-have-a-demonstrationable-body")); return; }
     const position = mode === 'present' && v.tab.mode !== 'source' ? { top: v.read.scrollTop, seq: v.renderSeq } : null;
     if (position) v.userTouched = true;
     this.transition = true;
@@ -280,7 +282,7 @@ export class ReadingView {
       }
       this.update();
     } catch (e) {
-      toast(`无法进入全屏：${e}`, { error: true });
+      toast(uiText("reading.unable-to-access-full-screen-1", e), { error: true });
     } finally {
       this.transition = false;
     }
@@ -316,7 +318,7 @@ export class ReadingView {
         if (view === this.view && view.renderSeq === position.seq) view.read.scrollTop = position.top;
       }
     } catch (e) {
-      toast(`无法恢复窗口：${e}`, { error: true });
+      toast(uiText("reading.cannot-restore-window-1", e), { error: true });
     } finally {
       this.transition = false;
     }
@@ -326,16 +328,16 @@ export class ReadingView {
     this.slides = slides;
     this.index = 0;
     this.showNotes = false;
-    const layer = el('section', 'reading-presentation', { role: 'dialog', 'aria-modal': 'true', 'aria-label': '演示模式' });
+    const layer = el('section', 'reading-presentation', { role: 'dialog', 'aria-modal': 'true', 'aria-label': uiText("main.presentation-mode") });
     this.layer = layer;
-    this.slide = el('article', 'content reading-slide', { tabindex: '0', 'aria-label': '当前幻灯片' });
-    this.notes = el('aside', 'reading-notes', { 'aria-label': '演讲者备注' });
+    this.slide = el('article', 'content reading-slide', { tabindex: '0', 'aria-label': uiText("reading.current-slide") });
+    this.notes = el('aside', 'reading-notes', { 'aria-label': uiText("reading.remarks-by-presenters") });
     this.counter = el('span', 'reading-page-count', { 'aria-live': 'polite' });
-    this.prev = button('‹', () => this.step(-1), '上一页');
-    this.next = button('›', () => this.step(1), '下一页');
-    this.noteButton = button('演讲者备注', () => this.toggleNotes());
+    this.prev = button('‹', () => this.step(-1), uiText("reading.previous-page"));
+    this.next = button('›', () => this.step(1), uiText("reading.next-page"));
+    this.noteButton = button(uiText("reading.remarks-by-presenters"), () => this.toggleNotes());
     const controls = el('footer', 'reading-slide-controls');
-    controls.append(this.prev, this.counter, this.next, this.noteButton, button('退出演示', () => this.exit()));
+    controls.append(this.prev, this.counter, this.next, this.noteButton, button(uiText("reading.quit-presentation"), () => this.exit()));
     layer.append(this.slide, this.notes, controls);
     this.inert = [...document.body.children].filter(n => !n.inert && !n.matches('script,style'));
     for (const node of this.inert) node.inert = true;
@@ -420,10 +422,14 @@ export class ReadingView {
 
   key(e) {
     if (!this.mode) return false;
-    if (e.key === 'Escape' || (this.mode === 'focus' && e.key === 'F11')) this.exit();
-    else if (this.mode === 'present' && ['ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown'].includes(e.key)) {
-      this.step(['ArrowLeft', 'ArrowUp'].includes(e.key) ? -1 : 1);
-    } else if (this.mode === 'present' && e.code === 'KeyN' && !e.ctrlKey && !e.altKey && !e.metaKey) this.toggleNotes();
+    return this.command(shortcutFor(e, ['reading', this.mode]));
+  }
+
+  command(action) {
+    if (action === 'leaveReading') this.exit();
+    else if (action === 'slidePrev') this.step(-1);
+    else if (action === 'slideNext') this.step(1);
+    else if (action === 'slideNotes') this.toggleNotes();
     else return false;
     return true;
   }

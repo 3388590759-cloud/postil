@@ -1,3 +1,4 @@
+import { t as uiText } from './i18n.js';
 import { invoke } from './ipc.js';
 import { settings } from './settings.js';
 import { el, extname, fmtInt, toast } from './util.js';
@@ -16,14 +17,14 @@ export class TextControls {
     this.locked = false;
     this.generation = 0;
     this.bar = el('div', 'format-view-bar f10-text-bar');
-    this.readOnly = this.button('只读', () => {
+    this.readOnly = this.button(uiText("main.read-only"), () => {
       this.locked = !this.locked;
       this.sync();
     });
     if (type === 'log') {
-      this.prev = this.button('上一块', () => this.openPage((this.result?.index ?? 0) - 1));
-      this.next = this.button('下一块', () => this.openPage((this.result?.index ?? 0) + 1));
-      this.jump = el('input', 'f10-log-jump', { type: 'number', min: '1', placeholder: '块号', 'aria-label': '块号，回车跳转' });
+      this.prev = this.button(uiText("text-view.previous"), () => this.openPage((this.result?.index ?? 0) - 1));
+      this.next = this.button(uiText("text-view.next-one"), () => this.openPage((this.result?.index ?? 0) + 1));
+      this.jump = el('input', 'f10-log-jump', { type: 'number', min: '1', placeholder: uiText("text-view.block-number"), 'aria-label': uiText("text-view.block-number-jump-back-in-the-car") });
       this.jump.addEventListener('keydown', e => {
         if (e.key !== 'Enter' || !this.result || !this.jump.value) return;
         e.preventDefault();
@@ -31,8 +32,8 @@ export class TextControls {
         this.openPage(Math.max(0, Math.min(this.result.pages - 1, index)));
       });
       this.bar.append(this.jump);
-      this.end = this.button('到末尾', () => this.goEnd());
-      this.tail = this.button('跟随末尾', () => this.setFollow(!this.follow));
+      this.end = this.button(uiText("text-view.to-the-end"), () => this.goEnd());
+      this.tail = this.button(uiText("text-view.follow-the-end"), () => this.setFollow(!this.follow));
       this.status = el('span', 'format-view-info', { role: 'status' });
       this.bar.append(this.status);
     }
@@ -71,7 +72,7 @@ export class TextControls {
     this.result = null;
     if (!this.view.data?.paged) this.page = 0;
     this.sync();
-    if (this.status) this.status.textContent = this.view.data?.paged ? '正在读取日志…' : '';
+    if (this.status) this.status.textContent = this.view.data?.paged ? uiText("text-view.reading-log") : '';
   }
 
   setFollow(value) {
@@ -153,7 +154,7 @@ export class TextControls {
       this.jump.value = this.page == null ? '' : page.index + 1;
       v.clearExternalState();
       delete this.status.dataset.error;
-      const block = this.page == null ? '文件末尾' : '第 ' + fmtInt(page.index + 1) + ' / ' + fmtInt(page.pages) + ' 块';
+      const block = this.page == null ? uiText("text-view.end-of-document") : uiText("export.i-don-t-think-so") + fmtInt(page.index + 1) + ' / ' + fmtInt(page.pages) + uiText("text-view.blocks");
       const size = (page.size / 1024 / 1024).toFixed(1) + ' MB';
       this.status.textContent = block + ' · ' + size;
       const logPage = this.page ?? -1;

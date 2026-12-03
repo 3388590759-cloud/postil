@@ -1,4 +1,5 @@
 // 工作区双链与文档嵌入。每次渲染单独解析，过期的异步结果不再写入视图。
+import { t as uiText } from './i18n.js';
 import { invoke, fileSrc } from './ipc.js';
 import { basename, dirname, pathKey } from './util.js';
 import { documentAnchor, renderMarkdown, splitHash, toLocalPath } from './render.js';
@@ -72,7 +73,7 @@ export function exportWikiLinks(content, source, output) {
 function fragmentOf(dom, part) {
   if (!part) return dom;
   const target = documentAnchor(dom, part);
-  if (!target) throw new Error('找不到片段 ' + part);
+  if (!target) throw new Error(uiText("wiki.snippet-not-found") + part);
   if (part.startsWith('^') || !target.matches(heading)) {
     const block = document.createDocumentFragment();
     block.append(target);
@@ -148,10 +149,10 @@ function problem(node, message) {
 // 目标可能在阅读期间才被创建、重命名或变得重名。点击时再按当前工作区核实一次。
 export async function wikiDestination(view, node) {
   const context = linkSources.get(node);
-  if (!context) throw new Error(node.title || '无法解析双链');
+  if (!context) throw new Error(node.title || uiText("wiki.could-not-parse-the-double-chain"));
   const [name, part] = splitHash(refOf(node));
   const hit = name ? (await invoke('wiki_resolve', { ...context, names: [name] }))[name] : { path: context.source };
-  if (!hit?.path) throw new Error(hit?.error || '文件不存在');
+  if (!hit?.path) throw new Error(hit?.error || uiText("wiki.file-not-found"));
   const anchor = part ? '#' + encodeURIComponent(part) : '';
   return anchor && pathKey(hit.path) === pathKey(view.tab.path) ? anchor : fileHref(hit.path, view.tab.path) + anchor;
 }
@@ -217,7 +218,7 @@ export async function populateWiki(view, sequence, snapshotOnly = false) {
       const watchKey = JSON.stringify([root, path, name]);
       const hit = name ? targets[name] : { path };
       if (!hit?.path) {
-        problem(node, hit?.error || '文件不存在');
+        problem(node, hit?.error || uiText("wiki.file-not-found"));
         // 已显示的文件被外部删除后，继续监听它重新出现。
         if (view.wikiRefs?.has(watchKey)) watchRefs.set(watchKey, view.wikiRefs.get(watchKey));
         continue;
@@ -245,10 +246,10 @@ export async function populateWiki(view, sequence, snapshotOnly = false) {
       }
       const key = pathKey(hit.path);
       const identity = key + '#' + part;
-      if (ancestors.has(identity)) { problem(node, '循环嵌入'); continue; }
-      if (ancestors.size > 8 || ++expanded > 128) { problem(node, '嵌入层数或数量超过上限'); continue; }
+      if (ancestors.has(identity)) { problem(node, uiText("wiki.loop-dock")); continue; }
+      if (ancestors.size > 8 || ++expanded > 128) { problem(node, uiText("wiki.number-of-embedded-layers-or-quantities-above")); continue; }
       try {
-        if (expandedChars > maxExpandedChars) throw new Error('嵌入内容总量超过上限，请直接打开阅读');
+        if (expandedChars > maxExpandedChars) throw new Error(uiText("wiki.the-total-content-embedded-exceeds-the-maximum"));
         let text;
         if (key === pathKey(source)) text = hostText;
         else {
@@ -258,7 +259,7 @@ export async function populateWiki(view, sequence, snapshotOnly = false) {
         }
         if (!current()) return;
         expandedChars += text.length;
-        if (expandedChars > maxExpandedChars) throw new Error('嵌入内容总量超过上限，请直接打开阅读');
+        if (expandedChars > maxExpandedChars) throw new Error(uiText("wiki.the-total-content-embedded-exceeds-the-maximum"));
         const fragment = fragmentOf(renderMarkdown(text, dirname(hit.path), true), part);
         localize(fragment, hit.path, source);
         const chain = new Set(ancestors).add(identity);

@@ -3,30 +3,31 @@
 // --user-content-max 和 freeze-col 类上，主题或明暗变了通知订阅者（各文档视图重画 Mermaid 图），
 // 宽度或冻结首列变了通知重新判断宽表格。代码高亮和源码编辑器的配色都来自主题变量，跟着 CSS 自动切换。
 // 窗口标题栏的明暗由 Rust 按同一设置切换（wm::apply_theme_all）
+import { t as uiText } from './i18n.js';
 import { settings, onSettings } from './settings.js';
 import { invoke } from './ipc.js';
 import { toast } from './util.js';
 
 /** 内置主题；设置里写了不认识的主题（更新版本加的）按默认主题显示 */
 export const THEMES = [
-  { id: 'postil', label: 'Postil', note: '默认' },
-  { id: 'github', label: 'GitHub 风' },
-  { id: 'reading', label: '长文阅读' },
-  { id: 'report', label: '正式报告' },
+  { id: 'postil', label: 'Postil', get note() { return uiText("appearance.default"); } },
+  { id: 'github', get label() { return uiText("appearance.github-wind"); } },
+  { id: 'reading', get label() { return uiText("appearance.reading-in-long-text"); } },
+  { id: 'report', get label() { return uiText("appearance.official-report"); } },
 ];
 export const SCHEMES = [
-  { id: 'system', label: '跟随系统' },
-  { id: 'light', label: '亮色' },
-  { id: 'dark', label: '暗色' },
+  { id: 'system', get label() { return uiText("appearance.follow-system"); } },
+  { id: 'light', get label() { return uiText("appearance.light"); } },
+  { id: 'dark', get label() { return uiText("appearance.dark"); } },
 ];
 /** 正文最大宽度（CSS 像素），与 Rust settings.rs 的范围一致 */
 export const WIDTH_MIN = 560;
 export const WIDTH_MAX = 1600;
 export const WIDTH_DEFAULT = 860;
 export const WIDTH_PRESETS = [
-  { width: 720, label: '较窄' },
-  { width: 860, label: '标准' },
-  { width: 1040, label: '较宽' },
+  { width: 720, get label() { return uiText("appearance.it-s-narrower"); } },
+  { width: 860, get label() { return uiText("appearance.standard"); } },
+  { width: 1040, get label() { return uiText("appearance.broader"); } },
 ];
 
 /**
@@ -136,6 +137,7 @@ export function applyAppearance() {
 function paint(settings, change) {
   const d = document.documentElement;
   d.style.setProperty('--user-content-max', `${appearance.width}px`);
+  d.style.setProperty('--ui-scale', (settings.uiScale || 100) / 100);
   d.classList.toggle('freeze-col', appearance.freeze);
   if (d.classList.contains('export-prepare')) return;
   d.dataset.theme = appearance.theme;

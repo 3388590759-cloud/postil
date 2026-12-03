@@ -3,7 +3,9 @@
 //   匹配用 CSS Custom Highlight API 标出来，不改动文档 DOM（不影响增量渲染、行号映射和复制）
 // - 源码编辑器（源码模式，或分屏时焦点在编辑器里）：用 CodeMirror 的搜索，可以展开替换行（Ctrl+H），
 //   支持正则替换（$1 引用分组）；匹配高亮由编辑器画
+import { t as uiText } from './i18n.js';
 import { $, textWalker, toast } from './util.js';
+import { shortcutFor } from './shortcuts.js';
 
 // .callout-title .ct-en：提示卡片的英文标题，主题里隐藏着，不能算匹配（否则计数里有看不见的结果）。
 // 范围与主题一致：正文里同名、看得见的元素照常查找
@@ -47,17 +49,13 @@ export class FindBar {
       this.timer = setTimeout(() => this.search({ keep: false }), 120);
     });
     this.input.addEventListener('keydown', (e) => {
-      if (e.isComposing) return;
+      const action = shortcutFor(e, ['findText']);
       // 查找词刚改过、还没来得及查：这次 Enter 只是查出来并停在第一个
-      if (e.key === 'Enter') { e.preventDefault(); if (!this.flushInput()) this.step(e.shiftKey ? -1 : 1); }
-      else if (e.key === 'Escape') { e.preventDefault(); this.close(); }
-      else if (e.altKey && (e.code === 'KeyC' || e.code === 'KeyR')) { e.preventDefault(); this.toggle(e.code === 'KeyC' ? 'caseSensitive' : 'regex'); }
+      if (action) { e.preventDefault(); if (!this.flushInput()) this.step(action === 'findShiftEnter' ? -1 : 1); }
     });
     this.replaceInput.addEventListener('keydown', (e) => {
-      if (e.isComposing) return;
-      if (e.key === 'Enter') { e.preventDefault(); if ((e.ctrlKey || e.metaKey) && e.altKey) this.replaceAll(); else this.replaceOne(); }
-      else if (e.key === 'Escape') { e.preventDefault(); this.close(); }
-      else if (e.altKey && (e.code === 'KeyC' || e.code === 'KeyR')) { e.preventDefault(); this.toggle(e.code === 'KeyC' ? 'caseSensitive' : 'regex'); }
+      const action = shortcutFor(e, ['replaceText']);
+      if (action) { e.preventDefault(); if (action === 'replaceAll') this.replaceAll(); else this.replaceOne(); }
     });
     this.caseBtn.addEventListener('click', () => this.toggle('caseSensitive'));
     this.reBtn.addEventListener('click', () => this.toggle('regex'));
@@ -123,7 +121,7 @@ export class FindBar {
     this.box.classList.toggle('editor', this.target === 'editor');
     this.expandBtn.hidden = !this.canReplace();
     if (!this.canReplace()) this.showReplace(false);
-    this.input.placeholder = this.target === 'editor' ? '在源码中查找' : '查找';
+    this.input.placeholder = this.target === 'editor' ? uiText("find.find-in-source") : uiText("find.find");
   }
 
   /** 现在应该查哪一边：源码模式查编辑器，阅读模式查阅读视图，分屏时沿用打开时的选择 */
@@ -231,7 +229,7 @@ export class FindBar {
     try {
       return new RegExp(this.opts.regex ? q : q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags);
     } catch (e) {
-      this.error = '正则有误';
+      this.error = uiText("find.there-s-been-a-mistake");
       return null;
     }
   }
@@ -298,7 +296,7 @@ export class FindBar {
     }
     this.edView = v;
     const valid = ed.setFind({ search: this.query, caseSensitive: this.opts.caseSensitive, regexp: this.opts.regex, replace: this.replaceInput.value });
-    if (this.query && !valid) this.error = '正则有误';
+    if (this.query && !valid) this.error = uiText("find.there-s-been-a-mistake");
     // 从正在看的位置开始
     if (this.query && valid && !keep) ed.findFrom(ed.viewportStart());
     this.refreshEditor();
@@ -313,7 +311,7 @@ export class FindBar {
       this.idx = info.index;
       this.capped = info.capped;
       this.ecurrent = info.current;
-      if (!info.valid && this.query) this.error = '正则有误';
+      if (!info.valid && this.query) this.error = uiText("find.there-s-been-a-mistake");
     }
     this.paint();
   }
@@ -334,7 +332,7 @@ export class FindBar {
     ed.setFind({ search: this.input.value, caseSensitive: this.opts.caseSensitive, regexp: this.opts.regex, replace: this.replaceInput.value });
     const n = ed.replaceAll();
     this.refreshEditor();
-    toast(n ? `已替换 ${n} 处` : '没有可替换的内容', { ms: 1600 });
+    toast(n ? uiText("find.replaced-1", n) : uiText("find.no-replaceable-contents"), { ms: 1600 });
   }
 
   /** 从视口顶部往下的第一个匹配（没有就从头开始），这样查找从正在读的位置开始 */
@@ -412,7 +410,7 @@ export class FindBar {
     const n = this.matches();
     let t = '';
     if (this.error) t = this.error;
-    else if (this.input.value && !n) t = '无结果';
+    else if (this.input.value && !n) t = uiText("find.no-result");
     else if (n) t = `${this.idx >= 0 ? this.idx + 1 : '?'}/${n}${this.capped ? '+' : ''}`;
     this.count.textContent = t;
     this.box.classList.toggle('none', !!this.input.value && !n);

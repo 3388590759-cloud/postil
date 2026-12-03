@@ -10,11 +10,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const DOC_NAME: &str = "欢迎使用 Postil.md";
+const EN_DOC_NAME: &str = "Welcome to Postil.md";
 const ICON_REL: &str = "assets/postil-icon.png";
 const META_NAME: &str = ".meta.json";
 
 const DOC_BYTES: &[u8] = include_bytes!("../assets/welcome/欢迎使用 Postil.md");
 const COMMENTS_BYTES: &[u8] = include_bytes!("../assets/welcome/comments.json");
+const EN_DOC_BYTES: &[u8] = include_bytes!("../assets/welcome/Welcome to Postil.md");
+const EN_COMMENTS_BYTES: &[u8] = include_bytes!("../assets/welcome/comments.en.json");
 const ICON_BYTES: &[u8] = include_bytes!("../icons/128x128@2x.png");
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -38,14 +41,24 @@ pub fn welcome_dir(paths: &Paths) -> PathBuf {
     paths.welcome_dir()
 }
 
-pub fn welcome_doc_path(paths: &Paths) -> PathBuf {
-    welcome_dir(paths).join(DOC_NAME)
+fn path_for_language(paths: &Paths, language: &str) -> PathBuf {
+    welcome_dir(paths).join(if language == crate::locale::EN { EN_DOC_NAME } else { DOC_NAME })
 }
 
-pub fn welcome_doc_string(paths: &Paths) -> String {
-    path_string(&welcome_doc_path(paths))
+#[cfg(test)]
+fn welcome_doc_path(paths: &Paths) -> PathBuf {
+    path_for_language(paths, crate::locale::ZH)
 }
 
+pub fn welcome_doc_string(paths: &Paths, language: &str) -> String {
+    path_string(&path_for_language(paths, language))
+}
+
+pub fn welcome_paths(paths: &Paths) -> [String; 2] {
+    [welcome_doc_string(paths, crate::locale::ZH), welcome_doc_string(paths, crate::locale::EN)]
+}
+
+#[cfg(test)]
 fn meta_path(paths: &Paths) -> PathBuf {
     welcome_dir(paths).join(META_NAME)
 }
@@ -94,14 +107,24 @@ fn rollback(changes: &[Change<'_>], mut error: String) -> String {
 }
 
 /// 普通打开只升级仍为内置原件的资源。重置时在同一把批注锁内处理整组文件。
-pub fn ensure(paths: &Paths, reset: bool, expected_review: Option<&str>) -> Result<EnsureResult, String> {
+#[cfg(test)]
+fn ensure(paths: &Paths, reset: bool, expected_review: Option<&str>) -> Result<EnsureResult, String> {
+    ensure_for_language(paths, crate::locale::ZH, reset, expected_review)
+}
+
+pub fn ensure_for_language(paths: &Paths, language: &str, reset: bool, expected_review: Option<&str>) -> Result<EnsureResult, String> {
     let dir = welcome_dir(paths);
-    let doc = welcome_doc_path(paths);
+    let doc = path_for_language(paths, language);
     let icon = dir.join(ICON_REL);
-    let meta_path = meta_path(paths);
+    let (doc_bytes, comments_bytes, meta) = if language == crate::locale::EN {
+        (EN_DOC_BYTES, EN_COMMENTS_BYTES, ".meta.en.json")
+    } else {
+        (DOC_BYTES, COMMENTS_BYTES, META_NAME)
+    };
+    let meta_path = dir.join(meta);
     let sidecar = crate::comments::sidecar_path(&doc).ok_or("无效的欢迎文档路径")?;
-    let doc_hash = crate::docs::hash_bytes(DOC_BYTES);
-    let comments_hash = crate::docs::hash_bytes(COMMENTS_BYTES);
+    let doc_hash = crate::docs::hash_bytes(doc_bytes);
+    let comments_hash = crate::docs::hash_bytes(comments_bytes);
     let mut result = EnsureResult { path: path_string(&doc), wrote_doc: false, wrote_comments: false };
     if !reset && doc.is_file() && icon.is_file() {
         if let Some(meta) = previous(&meta_path)?.and_then(|b| serde_json::from_slice::<Meta>(&b).ok()) {
@@ -118,7 +141,7 @@ pub fn ensure(paths: &Paths, reset: bool, expected_review: Option<&str>) -> Resu
     let mut meta = old_meta.as_deref().and_then(|b| serde_json::from_slice::<Meta>(b).ok()).unwrap_or_default();
     let old_comments = previous(&sidecar)?;
     let untouched = |bytes: &Option<Vec<u8>>, hash: &str| bytes.as_ref().is_some_and(|b| crate::docs::hash_bytes(b) == hash);
-    let partial = old_meta.is_none() && old_doc.as_deref() == Some(DOC_BYTES) && old_icon.as_deref() == Some(ICON_BYTES);
+    let partial = old_meta.is_none() && old_doc.as_deref() == Some(doc_bytes) && old_icon.as_deref() == Some(ICON_BYTES);
     let install_doc = reset || old_doc.is_none() || (meta.doc_hash != doc_hash && untouched(&old_doc, &meta.doc_hash));
     let install_comments = reset || ((old_doc.is_none() || partial) && old_comments.is_none())
         || (meta.comments_hash != comments_hash && untouched(&old_comments, &meta.comments_hash));
@@ -128,15 +151,15 @@ pub fn ensure(paths: &Paths, reset: bool, expected_review: Option<&str>) -> Resu
     }
     if install_doc || partial {
         meta.doc_hash = doc_hash;
-        if old_doc.as_deref() != Some(DOC_BYTES) {
-            changes.push(Change { path: &doc, old: old_doc.as_deref(), new: DOC_BYTES });
+        if old_doc.as_deref() != Some(doc_bytes) {
+            changes.push(Change { path: &doc, old: old_doc.as_deref(), new: doc_bytes });
             result.wrote_doc = true;
         }
     }
     if install_comments {
         meta.comments_hash = comments_hash;
-        if old_comments.as_deref() != Some(COMMENTS_BYTES) {
-            changes.push(Change { path: &sidecar, old: old_comments.as_deref(), new: COMMENTS_BYTES });
+        if old_comments.as_deref() != Some(comments_bytes) {
+            changes.push(Change { path: &sidecar, old: old_comments.as_deref(), new: comments_bytes });
             result.wrote_comments = true;
         }
     }
@@ -198,6 +221,27 @@ mod tests {
             let line = c["anchor"]["line"].as_u64().unwrap() as usize;
             let src_line = md.lines().nth(line - 1).expect("行号有效");
             assert!(src_line.contains(q), "第 {line} 行不包含原文「{q}」：{src_line}");
+        }
+    }
+
+    #[test]
+    fn english_welcome_keeps_an_independent_document_and_two_anchors() {
+        let paths = tmp_paths("english");
+        let zh = ensure(&paths, false, None).unwrap();
+        let en = ensure_for_language(&paths, crate::locale::EN, false, None).unwrap();
+        assert_ne!(en.path, zh.path);
+        let en_path = Path::new(&en.path);
+        let text = fs::read_to_string(en_path).unwrap();
+        assert!(text.contains("# Welcome to Postil"));
+        let sidecar = crate::comments::sidecar_path(en_path).unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&fs::read(sidecar).unwrap()).unwrap();
+        assert_eq!(document["file"], EN_DOC_NAME);
+        let comments = document["comments"].as_array().unwrap();
+        assert_eq!(comments.len(), 2);
+        for comment in comments {
+            let anchor = &comment["anchor"];
+            let line = anchor["line"].as_u64().unwrap() as usize;
+            assert!(text.lines().nth(line - 1).unwrap().contains(anchor["quote"].as_str().unwrap()));
         }
     }
 

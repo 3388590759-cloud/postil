@@ -83,7 +83,7 @@ pub async fn read_custom_css<R: Runtime>(app: AppHandle<R>, expected: String) ->
 
 #[tauri::command]
 pub async fn pick_custom_css<R: Runtime>(app: AppHandle<R>, window: WebviewWindow<R>) -> Result<Option<String>, String> {
-    let picked = app.dialog().file().set_parent(&window).set_title("选择自定义 CSS")
+    let picked = app.dialog().file().set_parent(&window).set_title(crate::locale::text(crate::locale::for_app(&app), "pickCss"))
         .add_filter("CSS", &["css"]).blocking_pick_file();
     let Some(path) = picked.and_then(|p| p.into_path().ok()) else { return Ok(None); };
     let path = path_string(&path);

@@ -7,7 +7,12 @@ export {
   EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, dropCursor,
   highlightSpecialChars, scrollPastEnd, Decoration, ViewPlugin, rectangularSelection, crosshairCursor,
 } from '@codemirror/view';
-export { history, defaultKeymap, historyKeymap, indentWithTab, undo, redo, selectAll, undoDepth, redoDepth } from '@codemirror/commands';
+export {
+  history, defaultKeymap, historyKeymap, undo, redo, selectAll, undoDepth, redoDepth,
+  moveLineUp, moveLineDown, copyLineUp, copyLineDown, addCursorAbove, addCursorBelow, insertBlankLine,
+  selectLine, selectParentSyntax, indentLess, indentMore, indentSelection, deleteLine, cursorMatchingBracket,
+  toggleComment, toggleBlockComment, toggleTabFocusMode, insertNewlineAndIndent, undoSelection, redoSelection,
+} from '@codemirror/commands';
 export {
   bracketMatching, syntaxHighlighting, HighlightStyle, indentOnInput, LanguageDescription, indentUnit, syntaxTree,
 } from '@codemirror/language';
@@ -15,7 +20,7 @@ export {
   search, SearchQuery, setSearchQuery, getSearchQuery, findNext, findPrevious, replaceNext, replaceAll,
   openSearchPanel, closeSearchPanel, searchPanelOpen, selectMatches, selectNextOccurrence,
 } from '@codemirror/search';
-export { markdown, markdownLanguage } from '@codemirror/lang-markdown';
+export { markdown, markdownLanguage, insertNewlineContinueMarkup, deleteMarkupBackward } from '@codemirror/lang-markdown';
 export { json } from '@codemirror/lang-json';
 export { yaml, yamlFrontmatter } from '@codemirror/lang-yaml';
 export { languages } from '@codemirror/language-data';

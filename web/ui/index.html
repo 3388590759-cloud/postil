@@ -13,53 +13,54 @@
 <link rel="stylesheet" href="themes/reading.css">
 <link rel="stylesheet" href="themes/report.css">
 <link rel="stylesheet" href="themes/app.css">
+<link rel="stylesheet" href="themes/settings.css">
 <link rel="stylesheet" href="themes/print.css">
 </head>
 <body>
 <header id="tabbar">
-  <button id="side-btn" class="icon-btn" type="button" title="侧栏 (Ctrl+B)" aria-label="侧栏">
+  <button id="side-btn" data-shortcut="sidebar" class="icon-btn" type="button" data-copy-title="chrome.sidebar" data-copy-label="chrome.sidebar">
     <svg viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M9 4.5v15"/></svg>
   </button>
-  <div id="tabs" role="tablist" aria-label="标签"></div>
-  <button id="tab-new" class="icon-btn" type="button" title="新建标签 (Ctrl+N)" aria-label="新建标签">
+  <div id="tabs" role="tablist" data-copy-label="cards.tabs"></div>
+  <button id="tab-new" data-shortcut="newTab" class="icon-btn" type="button" data-copy-title="main.new-tab" data-copy-label="main.new-tab">
     <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
   </button>
   <div class="tabbar-fill"></div>
-  <button id="cmt-btn" class="icon-btn" type="button" title="批注栏" aria-label="批注栏" disabled>
+  <button id="cmt-btn" class="icon-btn" type="button" data-copy-title="main.comments-panel" data-copy-label="main.comments-panel" disabled>
     <svg viewBox="0 0 24 24"><path d="M5 5h14a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 16h-8l-4.5 3.5V16H5a1.5 1.5 0 0 1-1.5-1.5v-8A1.5 1.5 0 0 1 5 5z"/><path d="M8 9.5h8M8 12.5h5"/></svg>
   </button>
-  <div id="modes" class="seg" role="group" aria-label="视图模式">
-    <button type="button" data-mode="read" title="阅读 (Ctrl+E)">阅读</button>
-    <button type="button" data-mode="source" title="源码 (Ctrl+E)">源码</button>
-    <button type="button" data-mode="split" title="分屏 (Ctrl+\)">分屏</button>
+  <div id="modes" class="seg" role="group" data-copy-label="chrome.view-modes">
+    <button type="button" data-mode="read" data-shortcut="toggleSource" data-copy-title="main.reading" data-copy="main.reading"></button>
+    <button type="button" data-mode="source" data-shortcut="toggleSource" data-copy-title="docview.source" data-copy="docview.source"></button>
+    <button type="button" data-mode="split" data-shortcut="split" data-copy-title="main.split" data-copy="main.split"></button>
   </div>
-  <button id="export-btn" type="button" title="导出与打印" aria-label="导出" aria-haspopup="menu" disabled>
-    <span>导出</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg>
+  <button id="export-btn" type="button" data-copy-title="shortcuts.export-print" data-copy-label="settings-panel.export" aria-haspopup="menu" disabled>
+    <span data-copy="settings-panel.export"></span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg>
   </button>
-  <button id="menu-btn" class="icon-btn" type="button" title="菜单" aria-label="菜单">
+  <button id="menu-btn" class="icon-btn" type="button" data-copy-title="chrome.menu" data-copy-label="chrome.menu">
     <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/></svg>
   </button>
 </header>
 
 <div id="main">
-  <aside id="sidebar" aria-label="侧栏"></aside>
+  <aside id="sidebar" data-copy-label="chrome.sidebar"></aside>
   <main id="views">
     <div id="findbar" role="search" hidden>
-      <button id="find-expand" class="icon-btn" type="button" title="替换 (Ctrl+H)" aria-label="显示替换" aria-expanded="false" hidden><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
+      <button id="find-expand" data-shortcut="replace" class="icon-btn" type="button" data-copy-title="chrome.replace" data-copy-label="chrome.show-replacement-field" aria-expanded="false" hidden><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
       <div class="fb-rows">
         <div class="fb-row">
-          <input id="find-input" type="text" placeholder="查找" spellcheck="false" autocomplete="off" aria-label="查找">
+          <input id="find-input" type="text" data-copy-placeholder="find.find" spellcheck="false" autocomplete="off" data-copy-label="find.find">
           <span id="find-count" aria-live="polite"></span>
-          <button id="find-case" class="fb-toggle" type="button" title="区分大小写 (Alt+C)" aria-pressed="false">Aa</button>
-          <button id="find-regex" class="fb-toggle" type="button" title="正则表达式 (Alt+R)" aria-pressed="false">.*</button>
-          <button id="find-prev" class="icon-btn" type="button" title="上一个 (Shift+F3)" aria-label="上一个"><svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></button>
-          <button id="find-next" class="icon-btn" type="button" title="下一个 (F3)" aria-label="下一个"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
-          <button id="find-close" class="icon-btn" type="button" title="关闭 (Esc)" aria-label="关闭"><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg></button>
+          <button id="find-case" data-shortcut="findCase" class="fb-toggle" type="button" data-copy-title="shortcuts.case-sensitive" aria-pressed="false">Aa</button>
+          <button id="find-regex" data-shortcut="findRegex" class="fb-toggle" type="button" data-copy-title="shortcuts.regular-expression" aria-pressed="false">.*</button>
+          <button id="find-prev" data-shortcut="findPrev" class="icon-btn" type="button" data-copy-title="chrome.previous" data-copy-label="chrome.previous"><svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></button>
+          <button id="find-next" data-shortcut="findNext" class="icon-btn" type="button" data-copy-title="chrome.next" data-copy-label="chrome.next"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
+          <button id="find-close" class="icon-btn" type="button" data-copy-title="ai_cli.close" data-copy-label="ai_cli.close"><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg></button>
         </div>
         <div id="replace-row" class="fb-row" hidden>
-          <input id="replace-input" type="text" placeholder="替换为（正则可用 $1 引用分组）" spellcheck="false" autocomplete="off" aria-label="替换为">
-          <button id="replace-one" class="fb-btn" type="button" title="替换当前这处并找下一个 (Enter)">替换</button>
-          <button id="replace-all" class="fb-btn" type="button" title="全部替换 (Ctrl+Alt+Enter)">全部替换</button>
+          <input id="replace-input" type="text" data-copy-placeholder="chrome.replace-placeholder" spellcheck="false" autocomplete="off" data-copy-label="composer.replace-with">
+          <button id="replace-one" data-shortcut="replaceOne" class="fb-btn" type="button" data-copy-title="chrome.replace-current-and-next" data-copy="chrome.replace"></button>
+          <button id="replace-all" data-shortcut="replaceAll" class="fb-btn" type="button" data-copy-title="shortcuts.replace-all" data-copy="shortcuts.replace-all"></button>
         </div>
       </div>
     </div>
@@ -67,23 +68,23 @@
 </div>
 
 <footer id="statusbar">
-  <button id="sb-enc" class="sb-item" type="button" title="编码：点击以其他编码重新打开"></button>
-  <button id="sb-eol" class="sb-item" type="button" title="换行符"></button>
-  <span id="sb-ro" class="sb-item sb-badge" title="这种文件只能查看"></span>
-  <button id="sb-mode" class="sb-item" type="button" title="切换阅读 / 源码 (Ctrl+E)"></button>
-  <button id="sb-pos" class="sb-item" type="button" title="光标位置：点击转到行 (Ctrl+G)"></button>
+  <button id="sb-enc" class="sb-item" type="button" data-copy-title="chrome.encoding-click-to-reopen-with-another-encoding"></button>
+  <button id="sb-eol" class="sb-item" type="button" data-copy-title="chrome.line-break"></button>
+  <span id="sb-ro" class="sb-item sb-badge" data-copy-title="chrome.this-file-can-only-be-viewed"></span>
+  <button id="sb-mode" data-shortcut="toggleSource" class="sb-item" type="button" data-copy-title="shortcuts.toggle-reading-source"></button>
+  <button id="sb-pos" data-shortcut="gotoLine" class="sb-item" type="button" data-copy-title="chrome.cursor-position"></button>
   <span id="sb-words" class="sb-item"></span>
-  <div id="follow-notice" role="status" hidden><span></span><button type="button" class="doc-banner-btn">打开</button></div>
-  <button id="sb-notices" class="sb-item" type="button" title="新文件通知中心"></button>
-  <button id="sb-follow" class="sb-item" type="button" title="AI 跟随状态"></button>
-  <button id="sb-cmt" class="sb-item" type="button" title="待处理的批注：点击打开批注列表"></button>
+  <div id="follow-notice" role="status" hidden><span></span><button type="button" class="doc-banner-btn" data-copy="filetree.open"></button></div>
+  <button id="sb-notices" class="sb-item" type="button" data-copy-title="shortcuts.new-file-notifications"></button>
+  <button id="sb-follow" class="sb-item" type="button" data-copy-title="main.ai-follow-status"></button>
+  <button id="sb-cmt" class="sb-item" type="button" data-copy-title="main.open-comments-tooltip"></button>
   <span class="sb-fill"></span>
-  <button id="sb-zoom" class="sb-item" type="button" title="缩放：点击恢复 100%"></button>
+  <button id="sb-zoom" class="sb-item" type="button" data-copy-title="chrome.document-zoom-click-to-reset-to-100"></button>
 </footer>
 
 <div id="menu" class="menu" role="menu" hidden></div>
 <div id="tab-ghost" hidden></div>
-<div id="drop-overlay" hidden><div>松开以打开<small>文件在新标签中打开，文件夹设为工作区</small></div></div>
+<div id="drop-overlay" hidden><div><span data-copy="chrome.drop-to-open"></span><small data-copy="chrome.files-open-in-new-tabs-folders-open"></small></div></div>
 <div id="toast" role="status"></div>
 <div id="linktip" aria-hidden="true"></div>
 

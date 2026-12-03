@@ -1,4 +1,5 @@
 // F5.4 从批注发起命令行审阅。宿主负责生成并锁定待执行的参数，页面只选择、确认和展示。
+import { t as uiText } from './i18n.js';
 import { invoke } from './ipc.js';
 import { ask } from './dialog.js';
 import { el, basename, toast } from './util.js';
@@ -19,7 +20,7 @@ function field(parent, title, input) {
 }
 
 function toolSelect(items, current) {
-  const select = el('select', 'dlg-input', { 'aria-label': 'AI 工具' });
+  const select = el('select', 'dlg-input', { 'aria-label': uiText("ai_cli.ai-tools") });
   for (const [id, name] of items) select.append(el('option', '', { value: id, text: name }));
   if (items.some(([id]) => id === current)) select.value = current;
   return select;
@@ -27,16 +28,16 @@ function toolSelect(items, current) {
 
 export async function manageTemplates() {
   const form = el('div', 'cli-fields');
-  const select = field(form, '自定义模板', toolSelect([['', '添加新工具…'], ...custom().map(([id, t]) => [id, t.name])], ''));
-  const name = field(form, '工具名称', el('input', 'dlg-input'));
-  const program = field(form, '可执行程序或解释器（名称或绝对路径）', el('input', 'dlg-input', { spellcheck: 'false' }));
-  const args = field(form, '参数（每行一个，路径无需加引号）', el('textarea', 'dlg-input cli-mono', { rows: 4, spellcheck: 'false' }));
-  const stdin = field(form, '标准输入（留空表示不传内容）', el('textarea', 'dlg-input cli-mono', { rows: 2, spellcheck: 'false' }));
-  const encoding = field(form, '输出编码', el('select', 'dlg-input'));
-  for (const [value, text] of [['utf-8', 'UTF-8'], ['gbk', 'GBK（简体中文）']]) {
+  const select = field(form, uiText("ai_cli.custom-templates"), toolSelect([['', uiText("ai_cli.add-new-tool")], ...custom().map(([id, t]) => [id, t.name])], ''));
+  const name = field(form, uiText("ai_cli.tool-name"), el('input', 'dlg-input'));
+  const program = field(form, uiText("ai_cli.executable-program-or-interpreter-name-or-absolute"), el('input', 'dlg-input', { spellcheck: 'false' }));
+  const args = field(form, uiText("ai_cli.parameters-one-per-row-path-without-quotation"), el('textarea', 'dlg-input cli-mono', { rows: 4, spellcheck: 'false' }));
+  const stdin = field(form, uiText("ai_cli.standard-input-screen-means-no-content"), el('textarea', 'dlg-input cli-mono', { rows: 2, spellcheck: 'false' }));
+  const encoding = field(form, uiText("ai_cli.output-encoding"), el('select', 'dlg-input'));
+  for (const [value, text] of [['utf-8', 'UTF-8'], ['gbk', uiText("ai_cli.gbk-simplified-chinese")]]) {
     encoding.append(el('option', '', { value, text }));
   }
-  form.append(el('p', 'dlg-detail', { text: '参数和标准输入支持 {prompt} 审阅意见、{file} 文件路径、{dir} 文档目录、{workspace} 工作目录。长提示词建议放在标准输入。' }));
+  form.append(el('p', 'dlg-detail', { text: uiText("ai_cli.parameters-and-standard-input-support-prompt-review") }));
   let original, displayed;
   const values = () => ({ name: name.value, program: program.value, args: args.value, stdin: stdin.value, outputEncoding: encoding.value });
   const load = () => {
@@ -52,17 +53,17 @@ export async function manageTemplates() {
   select.onchange = load;
   load();
   for (;;) {
-    const r = await ask({ kind: 'cli-templates', title: 'AI 命令行模板', body: form, wide: true, cancel: 'cancel',
-      buttons: [{ id: 'cancel', label: '取消' }, { id: 'reset', label: '恢复每次确认' }, { id: 'delete', label: '删除模板' }, { id: 'save', label: '保存', primary: true }] });
+    const r = await ask({ kind: 'cli-templates', title: uiText("ai_cli.ai-command-templates"), body: form, wide: true, cancel: 'cancel',
+      buttons: [{ id: 'cancel', label: uiText("ai_cli.cancel") }, { id: 'reset', label: uiText("ai_cli.reset-remembered-approvals") }, { id: 'delete', label: uiText("ai_cli.remove-template") }, { id: 'save', label: uiText("ai_cli.save"), primary: true }] });
     try {
       if (r.id === 'cancel') return;
       if (r.id === 'reset') {
         await setSettings({ ai: { commandTrust: null } });
-        toast('所有工具和工作区已恢复每次确认');
+        toast(uiText("ai_cli.remembered-approvals-cleared-for-all-tools-and"));
         return;
       }
-      if (r.id === 'delete' && !select.value) { toast('请选择要删除的自定义工具'); continue; }
-      if (r.id === 'save' && (!name.value.trim() || !program.value.trim())) { toast('请填写工具名称和可执行程序'); continue; }
+      if (r.id === 'delete' && !select.value) { toast(uiText("ai_cli.select-a-custom-tool-to-delete")); continue; }
+      if (r.id === 'save' && (!name.value.trim() || !program.value.trim())) { toast(uiText("ai_cli.please-fill-in-the-name-of-the")); continue; }
       const id = select.value || ('custom-' + crypto.randomUUID());
       let value = null;
       if (r.id === 'save') {
@@ -77,7 +78,7 @@ export async function manageTemplates() {
       }
       await setSettings({ ai: { commandTemplates: { [id]: value } } }, { id, original });
       if (value) lastTool = id;
-      toast(value ? '已保存命令行模板' : '已删除命令行模板');
+      toast(value ? uiText("ai_cli.saved-command-line-template") : uiText("ai_cli.deleted-command-line-template"));
       return;
     } catch (e) { toast(String(e), { error: true }); }
   }
@@ -123,35 +124,36 @@ function replayScript(p) {
 async function confirm(p) {
   const form = el('div', 'cli-fields');
   const command = p.argv.map(nativeArgument).join(' ');
-  form.append(el('p', 'cli-cwd', { text: '工作目录　' + p.cwd }), el('p', 'cli-cwd', { text: '文档　' + p.file + '　·　' + p.count + ' 条待处理批注' }));
-  const preview = field(form, '可执行程序与参数', el('textarea', 'dlg-input cli-mono', { readonly: '', rows: 3, spellcheck: 'false' }));
+  form.append(el('p', 'cli-cwd', { text: uiText("ai_cli.working-directory") + p.cwd }), el('p', 'cli-cwd', { text: uiText("ai_cli.document") + p.file + '　·　' + p.count + uiText("ai_cli.notes-to-be-processed") }));
+  const preview = field(form, uiText("ai_cli.executable-procedures-and-parameters"), el('textarea', 'dlg-input cli-mono', { readonly: '', rows: 3, spellcheck: 'false' }));
   preview.value = command;
   if (p.stdin) {
-    field(form, '标准输入', el('textarea', 'dlg-input cli-mono', { readonly: '', rows: 5, spellcheck: 'false' })).value = p.stdin;
+    field(form, uiText("ai_cli.standard-inputs"), el('textarea', 'dlg-input cli-mono', { readonly: '', rows: 5, spellcheck: 'false' })).value = p.stdin;
   }
-  const copy = el('button', 'ai-mini-btn', { type: 'button', text: '复制命令和工作目录' });
+  const copy = el('button', 'ai-mini-btn', { type: 'button', text: uiText("ai_cli.copy-commands-and-work-directories") });
   copy.onclick = () => {
-    writeClip(replayScript(p)).then(() => toast('已复制 PowerShell 命令'), e => toast(String(e), { error: true }));
+    writeClip(replayScript(p)).then(() => toast(uiText("ai_cli.copied-powershell-command")), e => toast(String(e), { error: true }));
   };
   const check = el('input', '', { type: 'checkbox' });
   const label = el('label', 'cli-remember');
-  label.append(check, document.createTextNode('以后不再询问此工具（仅当前工作区）'));
-  form.append(copy, el('p', 'cli-warning', { text: 'AI 工具可能修改文档以外的文件。' }), label);
-  const r = await ask({ kind: 'cli-confirm', title: '运行 ' + p.tool, body: form, wide: true, cancel: 'cancel',
-    buttons: [{ id: 'cancel', label: '取消' }, { id: 'run', label: '运行', primary: true }] });
+  label.append(check, document.createTextNode(uiText("ai_cli.remember-approval-for-this-tool-in-this")));
+  form.append(copy, el('p', 'cli-warning', { text: uiText("ai_cli.the-ai-tool-may-modify-files-other") }));
+  if (settings.ai.confirmCli !== 'always') form.append(label);
+  const r = await ask({ kind: 'cli-confirm', title: uiText("ai_cli.run") + p.tool, body: form, wide: true, cancel: 'cancel',
+    buttons: [{ id: 'cancel', label: uiText("ai_cli.cancel") }, { id: 'run', label: uiText("ai_cli.run-2"), primary: true }] });
   return { ok: r.id === 'run', remember: check.checked };
 }
 
 function panel(p) {
   document.querySelector('#ai-output')?.remove();
-  const box = el('section', '', { id: 'ai-output', 'aria-label': 'AI 命令行输出' });
+  const box = el('section', '', { id: 'ai-output', 'aria-label': uiText("ai_cli.ai-command-line-output") });
   const head = el('header', 'cli-head');
   const title = el('strong', '', { text: p.tool + ' · ' + basename(p.file), title: p.file });
-  const state = el('span', 'cli-state', { role: 'status', text: '运行中' });
-  const stop = el('button', 'ai-mini-btn', { type: 'button', text: '停止' });
-  const close = el('button', 'ai-mini-btn', { type: 'button', text: '关闭' });
+  const state = el('span', 'cli-state', { role: 'status', text: uiText("ai_cli.running") });
+  const stop = el('button', 'ai-mini-btn', { type: 'button', text: uiText("ai_cli.stop") });
+  const close = el('button', 'ai-mini-btn', { type: 'button', text: uiText("ai_cli.close") });
   close.hidden = true;
-  const log = el('pre', 'cli-log', { tabindex: '0', 'aria-label': '标准输出和标准错误' });
+  const log = el('pre', 'cli-log', { tabindex: '0', 'aria-label': uiText("ai_cli.standard-output-and-standard-error") });
   const summary = el('div', 'cli-result');
   const result = el('div', 'cli-scroll');
   result.append(log, summary);
@@ -161,7 +163,7 @@ function panel(p) {
   close.onclick = () => box.remove();
   stop.onclick = async () => {
     stop.disabled = true;
-    state.textContent = '正在停止…';
+    state.textContent = uiText("ai_cli.stopping");
     try { await invoke('ai_cli_stop', { id: p.id }); }
     catch (e) { stop.disabled = false; toast(String(e), { error: true }); }
   };
@@ -185,13 +187,13 @@ function panel(p) {
     done(r, error) {
       stop.hidden = true;
       close.hidden = false;
-      state.textContent = error ? '未完成' : r.stopped ? '已停止' : r.code === 0 ? '已完成' : '退出码 ' + (r.code ?? '未知');
+      state.textContent = error ? uiText("ai_cli.not-completed") : r.stopped ? uiText("ai_cli.stopped") : r.code === 0 ? uiText("ai_cli.completed") : uiText("ai_cli.exit-code") + (r.code ?? uiText("ai_cli.unknown"));
       if (error) { summary.textContent = String(error); return; }
-      const removed = r.removed ? '　·　已移除并记入历史 ' + r.removed + ' 条' : '';
-      summary.append(el('p', '', { text: '已解决 ' + (r.resolved ?? '未知') + ' / ' + p.count + ' 条批注' + removed + '　·　工作目录内 ' + r.files.length + ' 个文件有变化' }));
+      const removed = r.removed ? uiText("ai_cli.removed-and-recorded-in-history") + r.removed + uiText("ai_cli.article") : '';
+      summary.append(el('p', '', { text: uiText("ai_cli.solved") + (r.resolved ?? uiText("ai_cli.unknown")) + ' / ' + p.count + uiText("ai_cli.notes") + removed + uiText("ai_cli.in-the-work-folder") + r.files.length + uiText("ai_cli.there-s-been-a-change-in-the") }));
       if (r.files.length) {
         const details = el('details');
-        details.append(el('summary', '', { text: '查看变动文件' }), el('pre', '', { text: r.files.map(f => f.kind + '　' + f.path).join('\n') }));
+        details.append(el('summary', '', { text: uiText("ai_cli.view-changed-files") }), el('pre', '', { text: r.files.map(f => f.kind + '　' + f.path).join('\n') }));
         summary.append(details);
       }
       for (const warning of r.warnings) summary.append(el('p', 'cli-warning', { text: warning }));
@@ -201,33 +203,33 @@ function panel(p) {
 }
 
 export async function runAi(cm) {
-  if (active) { toast('本窗口已有 AI 任务正在运行'); return; }
+  if (active) { toast(uiText("ai_cli.this-window-already-has-ai-jobs-running")); return; }
   if (selecting || !cm?.canHandOff()) return;
   selecting = true;
   let pending;
   try {
     const path = cm.path;
-    if (!(await cm.readyForAi('命令行提示词')) || cm.v.disposed || cm.path !== path) return;
+    if (!(await cm.readyForAi(uiText("ai_cli.command-line-phrasing"))) || cm.v.disposed || cm.path !== path) return;
     const text = cm.v.dirty ? cm.v.text() : null;
     for (;;) {
       const select = toolSelect([...builtin, ...custom().map(([id, t]) => [id, t.name])], lastTool);
       const form = el('div', 'cli-fields');
-      field(form, '命令行工具', select);
-      const r = await ask({ kind: 'cli-tools', title: '让 AI 处理', body: form, cancel: 'cancel',
-        buttons: [{ id: 'cancel', label: '取消' }, { id: 'manage', label: '管理模板…' }, { id: 'next', label: '使用此工具', primary: true }] });
+      field(form, uiText("ai_cli.command-line-tool"), select);
+      const r = await ask({ kind: 'cli-tools', title: uiText("ai_cli.run-ai-tool"), body: form, cancel: 'cancel',
+        buttons: [{ id: 'cancel', label: uiText("ai_cli.cancel") }, { id: 'manage', label: uiText("ai_cli.manage-templates") }, { id: 'next', label: uiText("ai_cli.use-this-tool"), primary: true }] });
       if (r.id === 'cancel') return;
       if (r.id === 'manage') { await manageTemplates(); continue; }
       lastTool = select.value;
       break;
     }
     const valid = () => !cm.v.disposed && cm.path === path && (cm.v.dirty ? cm.v.text() : null) === text;
-    if (!valid()) throw new Error('文档已变化，请重新选择工具');
+    if (!valid()) throw new Error(uiText("ai_cli.document-has-changed-re-select-tool"));
     const p = await invoke('ai_cli_prepare', { path, tool: lastTool, pageHash: cm.v.dirty ? null : cm.v.data.hash, locs: cm.v.dirty ? {} : cm.aiLocs() });
     pending = p.id;
     if (p.warning) toast(p.warning, { error: true });
     const answer = p.trusted ? { ok: true, remember: false } : await confirm(p);
     if (!answer.ok) return;
-    if (!valid()) throw new Error('文档已变化，请重新选择工具');
+    if (!valid()) throw new Error(uiText("ai_cli.document-has-changed-re-select-tool"));
     const view = panel(p);
     active = p.id;
     pending = null;

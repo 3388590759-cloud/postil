@@ -1,7 +1,8 @@
 // 将阅读视图转换为外部编辑器可粘贴的标准块。只处理导出副本。
+import { t as uiText } from './i18n.js';
 import { appendPngFallback } from './export-svg.js';
 
-export const platformNames = { wechat: '微信公众号', feishu: '飞书', dingtalk: '钉钉', notion: 'Notion' };
+export const platformNames = { get wechat() { return uiText("export-platform.we-believe-in-the-public-domain"); }, get feishu() { return uiText("export-platform.flying-book"); }, get dingtalk() { return uiText("export-platform.nail"); }, notion: 'Notion' };
 const tableCell = 'td,th';
 const tableRows = 'tr,thead,tbody,tfoot';
 
@@ -152,7 +153,7 @@ export async function tableFigure(table, rasterize, withFallback) {
   const ns = 'http://www.w3.org/2000/svg';
   const bounds = table.getBoundingClientRect();
   const w = Math.ceil(bounds.width), h = Math.ceil(bounds.height);
-  if (!w || !h) throw new Error('表格没有可导出的内容');
+  if (!w || !h) throw new Error(uiText("export-platform.table-has-no-exportable-contents"));
   table.style.margin = '0';
   table.style.width = w + 'px';
   const root = document.createElementNS(ns, 'svg');

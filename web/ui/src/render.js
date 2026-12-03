@@ -1,4 +1,6 @@
 // Markdown → 安全 HTML：markdown-it 插件链 + 源码行号 + 提示卡片 + 中文换行 + DOMPurify
+import { t as uiText } from './i18n.js';
+import { settings } from './settings.js';
 // 从 MdReader 0.2 迁移；本地资源改走 Tauri 的 asset 协议，链接点击由 docview.js 统一处理
 import { esc, hash } from './util.js';
 import { useExtensions } from './markdown_extensions.js';
@@ -308,7 +310,7 @@ function fenceRenderer(tokens, idx, options, env) {
   const n = code.split('\n').length;
   const ln = n > 1 ? `<div class="ln" aria-hidden="true">${Array.from({ length: n }, (_, i) => i + 1).join('\n')}</div>` : '';
   const label = lang || 'text';
-  return `<div class="code-block" data-line="${line}" data-line-end="${end}"><div class="code-head"><span class="code-lang">${esc(label)}</span><button class="code-copy" type="button">复制</button></div>` +
+  return uiText("render.3-copy", line, end, esc(label)) +
     `<div class="code-body">${ln}<pre><code class="hljs${lang ? ' language-' + esc(lang) : ''}">${html}</code></pre></div></div>\n`;
 }
 
@@ -399,7 +401,7 @@ function createMd() {
   r.table_close = (tokens, idx, o, env, self) => self.renderToken(tokens, idx, o) + '</div>\n';
   r.front_matter = (tokens, idx) => {
     const t = tokens[idx];
-    return `<details class="front-matter" data-line="0"><summary>文档信息</summary><pre>${esc(t.meta || '')}</pre></details>\n`;
+    return uiText("render.document-information", esc(t.meta || ''));
   };
   return md;
 }
@@ -407,7 +409,14 @@ function createMd() {
 // ---------- 净化 ----------
 let sanitizeBase = '';
 DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
-  if (node.nodeName === 'IMG' && data.attrName === 'src') data.attrValue = resourceUrl(data.attrValue, sanitizeBase);
+  const name = data.attrName;
+  if (!settings.privacy?.remoteImages) {
+    const remote = /(?:^|[\s,])(?:https?:)?\/\/(?!asset\.localhost\/)/i.test(data.attrValue.trim());
+    if ((['src', 'srcset', 'poster', 'background'].includes(name) || (node.nodeName.toLowerCase() === 'image' && name.endsWith('href'))) &&
+        remote) data.keepAttr = false;
+    if (name === 'style') data.keepAttr = false;
+  }
+  if (data.keepAttr && node.nodeName === 'IMG' && name === 'src') data.attrValue = resourceUrl(data.attrValue, sanitizeBase);
   // 链接一律由页面拦截处理，不允许在新窗口打开
   if (node.nodeName === 'A' && data.attrName === 'target') data.keepAttr = false;
 });

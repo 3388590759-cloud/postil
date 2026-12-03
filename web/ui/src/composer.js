@@ -4,25 +4,28 @@
 // - Ctrl+Alt+M：对当前选区或光标所在的块新建批注（源码模式按编辑器光标所在的行）
 // - 新建批注的输入框浮在批注对象旁边：类型（批注 / 建议修改 / 提问）、优先级、意见；修改建议另填替换文字。
 //   Ctrl+Enter 提交，Esc 取消
+import { t as uiText } from './i18n.js';
 import { el, toast } from './util.js';
 import { drafts } from './rail.js';
 import { topBlock, blockLines } from './anchor.js';
 import { diagramAt } from './chart-elements.js';
 import { autosize, targetLabel } from './cards.js';
+import { settings } from './settings.js';
+import { matchesShortcut, shortcutHint } from './shortcuts.js';
 
 const SHOW_DELAY = 150;
 /** 可以整块批注的顶层块（分隔线、大文档提示不行） */
 const NO_BLOCK = 'hr, .doc-gate, .doc-error';
 const TOOLS = [
-  { kind: 'comment', label: '批注', kbd: 'Ctrl+Alt+M' },
-  { kind: 'question', label: '提问' },
-  { kind: 'suggestion', label: '建议修改' },
-  { kind: 'copy', label: '复制' },
+  { kind: 'comment', get label() { return uiText("composer.comments"); }, command: 'newComment' },
+  { kind: 'question', get label() { return uiText("comments.question"); } },
+  { kind: 'suggestion', get label() { return uiText("composer.suggested-changes"); } },
+  { kind: 'copy', get label() { return uiText("ai_setup.copy"); } },
 ];
 const PLACEHOLDER = {
-  comment: '写下意见…',
-  question: '想问什么？AI 会在回复里回答',
-  suggestion: '说明理由（可以不写）',
+  get comment() { return uiText("composer.write-your-opinion"); },
+  get question() { return uiText("composer.what-do-you-want-to-know"); },
+  get suggestion() { return uiText("composer.justification-may-not"); },
 };
 
 /** 源码行（从 0 开始）所在的顶层块 */
@@ -55,13 +58,14 @@ export class Composer {
   constructor({ getView, reveal }) {
     this.getView = getView;
     this.reveal = reveal || (() => {});
-    this.tools = el('div', 'cmt-tools', { role: 'toolbar', 'aria-label': '批注选中的文字' });
+    this.tools = el('div', 'cmt-tools', { role: 'toolbar', 'aria-label': uiText("composer.note-selected-text") });
     for (const t of TOOLS) {
-      this.tools.append(el('button', 'cmt-tool', { type: 'button', 'data-kind': t.kind, text: t.label, title: t.kbd ? `${t.label} (${t.kbd})` : t.label }));
+      const key = shortcutHint(t.command);
+      this.tools.append(el('button', 'cmt-tool', { type: 'button', 'data-kind': t.kind, text: t.label, title: key ? `${t.label} (${key})` : t.label }));
     }
-    this.blockBtn = el('button', 'cmt-blockbtn', { type: 'button', title: '批注这一块 (Ctrl+Alt+M)', 'aria-label': '批注这一块' });
+    this.blockBtn = el('button', 'cmt-blockbtn', { type: 'button', 'aria-label': uiText("composer.note-this-block") });
     this.blockBtn.innerHTML = '<svg viewBox="0 0 24 24"><path d="M5 5h14a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 16h-8l-4.5 3.5V16H5a1.5 1.5 0 0 1-1.5-1.5v-8A1.5 1.5 0 0 1 5 5z"/><path d="M12 8v5M9.5 10.5h5"/></svg>';
-    this.box = el('div', 'cmt-composer', { role: 'dialog', 'aria-label': '新建批注' });
+    this.box = el('div', 'cmt-composer', { role: 'dialog', 'aria-label': uiText("composer.add-comment") });
     this.tools.hidden = true;
     this.blockBtn.hidden = true;
     this.box.hidden = true;
@@ -99,6 +103,24 @@ export class Composer {
     this.box.addEventListener('keydown', (e) => this.onKey(e));
     this.box.addEventListener('click', (e) => this.onBoxClick(e));
     this.box.addEventListener('input', (e) => { if (e.target.matches('textarea')) { autosize(e.target); this.err(''); } });
+  }
+
+  refreshCopy() {
+    this.tools.setAttribute('aria-label', uiText("composer.note-selected-text"));
+    this.blockBtn.setAttribute('aria-label', uiText("composer.note-this-block"));
+    this.box.setAttribute('aria-label', uiText("composer.add-comment"));
+    this.refreshHints();
+  }
+
+  refreshHints() {
+    for (const t of TOOLS) {
+      const button = this.tools.querySelector(`[data-kind="${t.kind}"]`);
+      const hint = shortcutHint(t.command);
+      button.textContent = t.label;
+      button.title = hint ? `${t.label} (${hint})` : t.label;
+    }
+    const hint = shortcutHint('newComment');
+    this.blockBtn.title = uiText("composer.note-this-block") + (hint ? ` (${hint})` : '');
   }
 
   isOpen() { return !this.box.hidden; }
@@ -201,7 +223,7 @@ export class Composer {
     if (how.document) return { scope: 'document', anchor: null };
     if (how.range) {
       const r = cm.anchorForRange(how.range);
-      if (!r) { toast('选中的地方没有可以批注的正文文字'); return null; }
+      if (!r) { toast(uiText("composer.there-is-no-body-text-to-comment")); return null; }
       if (r.error) { toast(r.error, { error: true, ms: 5000 }); return null; }
       return { scope: 'range', anchor: r.anchor, range: cm.index().range(r.a, r.b) };
     }
@@ -222,7 +244,7 @@ export class Composer {
     if (!range) return;
     if (kind === 'copy') {
       const text = String(window.getSelection());
-      navigator.clipboard.writeText(text).then(() => toast('已复制', { ms: 1200 }), () => toast('复制失败', { error: true }));
+      navigator.clipboard.writeText(text).then(() => toast(uiText("comments.copied"), { ms: 1200 }), () => toast(uiText("ai_setup.copy-failed"), { error: true }));
       return;
     }
     const t = this.targetFor(v, { range });
@@ -239,7 +261,7 @@ export class Composer {
     if (src) blk = blockForLine(v, v.editor.cursor().line);
     else if (this.lastBlock && this.lastBlock.view === v && this.lastBlock.el.isConnected) blk = this.lastBlock.el;
     else blk = blockForLine(v, Math.floor(v.currentLine()));
-    if (!blk) { toast('这里没有可以批注的内容'); return; }
+    if (!blk) { toast(uiText("composer.there-s-nothing-here-to-comment-on")); return; }
     const t = this.targetFor(v, { block: blk });
     if (t) this.open(v, t, kind, src ? v.editor.cursorRect() : null);
   }
@@ -251,15 +273,15 @@ export class Composer {
    */
   open(v, target, kind = 'comment', at = null) {
     const cm = v.cmts;
-    if (cm.error) { toast('批注文件格式有误，为免覆盖它，暂时不能添加批注', { error: true, ms: 5000 }); return; }
-    if (cm.readonly) { toast('批注文件是更新版本的 Postil 写的，这个版本只能查看', { error: true, ms: 5000 }); return; }
+    if (cm.error) { toast(uiText("composer.comment-file-is-misformatted-and-cannot-be"), { error: true, ms: 5000 }); return; }
+    if (cm.readonly) { toast(uiText("comments.the-comment-file-is-written-by-an"), { error: true, ms: 5000 }); return; }
     if (!v.tab.path) return;
     if (target.scope !== 'range' && kind === 'suggestion') kind = 'comment';
     this.close();
     this.hideTools();
     this.blockBtn.hidden = true;
     window.getSelection()?.removeAllRanges();
-    this.cur = { view: v, target, kind, priority: null, at, baseHash: v.baseHash };
+    this.cur = { view: v, target, kind, priority: settings.comments.defaultPriority || null, at, baseHash: v.baseHash };
     drafts.view = v;
     drafts.range = target.range || null;
     drafts.el = target.el || null;
@@ -276,35 +298,37 @@ export class Composer {
     const c = this.cur;
     const t = c.target;
     const box = this.box;
-    const quote = t.scope === 'document' ? '全文意见' : (t.anchor && (t.anchor.element ? labelOf(t.anchor) : t.anchor.quote)) || '';
+    const quote = t.scope === 'document' ? uiText("cards.document-comment") : (t.anchor && (t.anchor.element ? labelOf(t.anchor) : t.anchor.quote)) || '';
     box.replaceChildren();
     const head = el('div', 'cc-head');
     const kinds = el('div', 'seg cc-kinds');
-    for (const [k, label] of [['comment', '批注'], ['suggestion', '建议修改'], ['question', '提问']]) {
+    for (const [k, label] of [['comment', uiText("composer.comments")], ['suggestion', uiText("composer.suggested-changes")], ['question', uiText("comments.question")]]) {
       const b = el('button', k === c.kind ? 'on' : '', { type: 'button', 'data-kind': k, text: label });
-      if (k === 'suggestion' && t.scope !== 'range') { b.disabled = true; b.title = '只有选中的文字可以建议修改'; }
+      if (k === 'suggestion' && t.scope !== 'range') { b.disabled = true; b.title = uiText("composer.only-selected-text-can-be-suggested-for"); }
       kinds.append(b);
     }
     const prio = el('div', 'cc-prio');
-    for (const [k, label] of [['must', '必改'], ['should', '建议'], ['could', '可选']]) {
-      prio.append(el('button', `cc-p p-${k}${c.priority === k ? ' on' : ''}`, { type: 'button', 'data-prio': k, text: label, title: `优先级：${label}（再点一次取消）` }));
+    for (const [k, label] of [['must', uiText("comments.required")], ['should', uiText("comments.suggested")], ['could', uiText("comments.optional")]]) {
+      prio.append(el('button', `cc-p p-${k}${c.priority === k ? ' on' : ''}`, { type: 'button', 'data-prio': k, text: label, title: uiText("composer.priority-1-telecut-again", label) }));
     }
     head.append(kinds, prio);
     box.append(head);
     box.append(el('div', 'cc-quote' + (t.scope === 'document' ? ' whole' : ''), { text: quote, title: quote }));
     if (c.kind === 'suggestion') {
-      box.append(el('div', 'cc-label', { text: '改为' }));
-      const rep = el('textarea', 'cc-replace', { rows: '2', spellcheck: 'false', 'aria-label': '替换为' });
+      box.append(el('div', 'cc-label', { text: uiText("cards.was-replaced-by") }));
+      const rep = el('textarea', 'cc-replace', { rows: '2', spellcheck: 'false', 'aria-label': uiText("composer.replace-with") });
       rep.value = c.replace ?? (t.anchor ? t.anchor.quote : '');
       box.append(rep);
     }
-    const body = el('textarea', 'cc-body', { rows: '3', spellcheck: 'false', placeholder: PLACEHOLDER[c.kind], 'aria-label': '意见' });
+    const body = el('textarea', 'cc-body', { rows: '3', spellcheck: 'false', placeholder: PLACEHOLDER[c.kind], 'aria-label': uiText("composer.observations") });
     body.value = c.body || '';
     box.append(body);
     const foot = el('div', 'cc-foot');
-    foot.append(el('span', 'cc-err'), el('span', 'cmt-hint', { text: 'Ctrl+Enter 提交 · Esc 取消' }),
-      el('button', 'cmt-btn', { type: 'button', 'data-act': 'cancel', text: '取消' }),
-      el('button', 'cmt-btn primary', { type: 'button', 'data-act': 'submit', text: '提交' }));
+    const submitKey = shortcutHint('submitComment');
+    const hint = submitKey ? uiText("composer.ctrl-enter-commit-esc-cancel", submitKey) : uiText("composer.esc-cancels");
+    foot.append(el('span', 'cc-err'), el('span', 'cmt-hint', { text: hint }),
+      el('button', 'cmt-btn', { type: 'button', 'data-act': 'cancel', text: uiText("ai_cli.cancel") }),
+      el('button', 'cmt-btn primary', { type: 'button', 'data-act': 'submit', text: uiText("composer.submit") }));
     box.append(foot);
     for (const ta of box.querySelectorAll('textarea')) requestAnimationFrame(() => autosize(ta));
   }
@@ -361,7 +385,7 @@ export class Composer {
   onKey(e) {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); this.close(); return; }
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); e.stopPropagation(); this.submit(); return; }
+    if (matchesShortcut('submitComment', e)) { e.preventDefault(); e.stopPropagation(); this.submit(); return; }
     // 输入框里的按键不交给应用的快捷键（Ctrl+B 等）
     e.stopPropagation();
   }
@@ -378,8 +402,8 @@ export class Composer {
     const t = c.target;
     const body = (c.body || '').trim();
     const replace = c.kind === 'suggestion' ? (c.replace ?? (t.anchor ? t.anchor.quote : '')) : null;
-    if (c.kind !== 'suggestion' && !body) { this.err('请写下意见'); this.box.querySelector('.cc-body').focus(); return; }
-    if (c.kind === 'suggestion' && t.anchor && replace === t.anchor.quote) { this.err('替换文字和原文一样'); this.box.querySelector('.cc-replace').focus(); return; }
+    if (c.kind !== 'suggestion' && !body) { this.err(uiText("composer.please-write-your-opinion")); this.box.querySelector('.cc-body').focus(); return; }
+    if (c.kind === 'suggestion' && t.anchor && replace === t.anchor.quote) { this.err(uiText("composer.replace-text-with-original")); this.box.querySelector('.cc-replace').focus(); return; }
     const v = c.view;
     this.submitting = true;
     let id = null;
@@ -427,8 +451,8 @@ export class Composer {
 
 function labelOf(an) {
   const e = an.element;
-  if (e.type === 'table-cell') return `${e.row === 0 ? '表头' : `第 ${e.row} 行`}第 ${e.col + 1} 列：${e.text || ''}`;
-  if (e.type === 'mermaid-node') return `节点 ${e.id}：${e.text || ''}`;
-  if (e.type === 'mermaid-edge') return `连线 ${e.id}${e.text ? '：' + e.text : ''}`;
+  if (e.type === 'table-cell') return uiText("composer.1-column-2-3", e.row === 0 ? uiText("composer.header") : uiText("cards.line-1", e.row), e.col + 1, e.text || '');
+  if (e.type === 'mermaid-node') return uiText("composer.node-1-2", e.id, e.text || '');
+  if (e.type === 'mermaid-edge') return uiText("composer.1-2", e.id, e.text ? '：' + e.text : '');
   return `${targetLabel({ anchor: an })} · ${e.text || e.id}`;
 }

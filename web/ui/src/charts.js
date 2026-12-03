@@ -1,3 +1,4 @@
+import { t as uiText } from './i18n.js';
 import { addChartHits } from './chart-elements.js';
 import { invoke } from './ipc.js';
 import { ask, choose } from './dialog.js';
@@ -5,7 +6,7 @@ import { settings, setSettings } from './settings.js';
 import { stripSvgMetadata } from './export-svg.js';
 
 const SVG = 'http://www.w3.org/2000/svg';
-const names = { dot: 'Graphviz', markmap: '思维导图', echarts: 'ECharts', plantuml: 'PlantUML' };
+const names = { dot: 'Graphviz', get markmap() { return uiText("cards.mindchart"); }, echarts: 'ECharts', plantuml: 'PlantUML' };
 const plantImages = new Map();
 let plantCacheSize = 0;
 export function clearPlantImages() {
@@ -38,8 +39,8 @@ function offline(kind, code, scheme) {
       worker = null;
       reject(new Error(message));
     };
-    const timer = setTimeout(() => stop('绘制超时，请简化图表'), 25000);
-    worker.onerror = e => stop(e.message || '离线图表引擎加载失败');
+    const timer = setTimeout(() => stop(uiText("charts.draw-timeout-please-simplify-the-chart")), 25000);
+    worker.onerror = e => stop(e.message || uiText("charts.failed-to-load-offline-chart-engine"));
     worker.onmessage = ({ data }) => {
       clearTimeout(timer);
       if (data.error) reject(new Error(data.error));
@@ -53,11 +54,11 @@ function offline(kind, code, scheme) {
 // SVG image mode isolates scripts, external resources, links and duplicate IDs.
 function asFigure(text, kind, items) {
   const root = new DOMParser().parseFromString(text, 'image/svg+xml').documentElement;
-  if (root.localName !== 'svg' || root.namespaceURI !== SVG) throw new Error('渲染器未返回有效 SVG');
+  if (root.localName !== 'svg' || root.namespaceURI !== SVG) throw new Error(uiText("charts.renderer-not-returned-valid-svg"));
   const vb = root.viewBox.baseVal;
   const width = vb.width || root.width.baseVal.value;
   const height = vb.height || root.height.baseVal.value;
-  if (!(width > 0 && height > 0 && Number.isFinite(width + height))) throw new Error('SVG 尺寸无效');
+  if (!(width > 0 && height > 0 && Number.isFinite(width + height))) throw new Error(uiText("charts.svg-size-invalid"));
   const figure = document.createElementNS(SVG, 'svg');
   figure.setAttribute('viewBox', `0 0 ${width} ${height}`);
   figure.setAttribute('width', String(width));
@@ -114,7 +115,7 @@ function fallback(message, code, retry) {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'mermaid-action chart-retry';
-    button.textContent = '重新绘制';
+    button.textContent = uiText("charts.redraw");
     button.addEventListener('click', event => { event.stopPropagation(); retry(); });
     panel.append(button);
   }
@@ -154,11 +155,11 @@ export async function renderChart(block, key, scheme, pageKey, retry) {
   let result;
   let canRetry = false;
   try {
-    if (!code.trim()) throw new Error('图表源码为空');
+    if (!code.trim()) throw new Error(uiText("charts.chart-source-is-empty"));
     if (kind === 'plantuml') {
-      if (prefs.mode === 'off') throw new Error('已关闭。可在主菜单「PlantUML 渲染…」中开启');
+      if (prefs.mode === 'off') throw new Error(uiText("charts.closed-it-can-be-opened-in-the"));
       if (hasPageBreak(code)) {
-        throw new Error('当前渲染方式只返回一页，以下保留分页图的完整源码');
+        throw new Error(uiText("charts.the-current-rendering-returns-only-one-page"));
       }
       let svg = plantImages.get(code);
       if (!svg) {
@@ -175,7 +176,7 @@ export async function renderChart(block, key, scheme, pageKey, retry) {
     }
   } catch (e) {
     const message = e.message || String(e);
-    result = fallback((names[kind] || '图表') + ' · ' + message, code, canRetry ? retry : null);
+    result = fallback((names[kind] || uiText("anchor.diagram")) + ' · ' + message, code, canRetry ? retry : null);
     if (canRetry && /请求失败|渲染超时|HTTP (?:408|429|5\d\d)\b/.test(message)) result.classList.add('mermaid-failed');
   }
   if (!current()) return false;
@@ -186,28 +187,28 @@ export async function renderChart(block, key, scheme, pageKey, retry) {
 
 export async function configurePlantuml() {
   const p = settings.plantuml;
-  const modes = { off: '关闭', local: '本机 Java', server: '自选服务器' };
-  const mode = await choose({ title: 'PlantUML 渲染', kind: 'plantuml-mode', message: '当前方式为' + modes[p.mode] + '。',
-    buttons: [...Object.entries(modes).map(([id, label]) => ({ id, label })), { id: 'cancel', label: '取消', primary: true }] });
+  const modes = { off: uiText("ai_cli.close"), local: uiText("charts.this-is-the-machine-java"), server: uiText("charts.select-server") };
+  const mode = await choose({ title: uiText("charts.plantuml-rendering"), kind: 'plantuml-mode', message: uiText("charts.the-current-mode-is") + modes[p.mode] + '。',
+    buttons: [...Object.entries(modes).map(([id, label]) => ({ id, label })), { id: 'cancel', label: uiText("ai_cli.cancel"), primary: true }] });
   if (mode === 'cancel') return;
   if (mode === 'off') return setSettings({ plantuml: { mode, approvedServer: '' } });
   const local = mode === 'local';
-  const field = await ask({ title: local ? '本机 PlantUML' : 'PlantUML 服务器', kind: 'plantuml-target',
-    message: local ? '填写本机 plantuml.jar 的完整路径。Java 从 JAVA_HOME 或 PATH 查找。' :
-      '输入服务根地址，保留部署路径，例如 https://example.org/plantuml。',
+  const field = await ask({ title: local ? uiText("charts.it-s-plantuml") : uiText("charts.plantuml-server"), kind: 'plantuml-target',
+    message: local ? uiText("charts.fill-in-the-full-path-of-this") :
+      uiText("charts.enter-the-service-root-address-and-maintain"),
     input: { value: local ? p.jar : p.server, validate: s => {
-      if (local) return /^(?:[a-z]:[\\/]|\/|\\\\).+\.jar$/i.test(s.trim()) ? '' : '请填写 JAR 文件的完整路径';
+      if (local) return /^(?:[a-z]:[\\/]|\/|\\\\).+\.jar$/i.test(s.trim()) ? '' : uiText("charts.please-fill-in-the-full-path-of");
       try {
         const u = new URL(s.trim());
         if (['http:', 'https:'].includes(u.protocol) && !u.username && !u.password && !u.search && !u.hash) return '';
       } catch { /* 显示输入错误 */ }
-      return '请输入不带账号、查询参数或片段的 HTTP(S) 根地址';
-    } }, buttons: [{ id: 'ok', label: local ? '启用' : '下一步', primary: true }, { id: 'cancel', label: '取消' }] });
+      return uiText("charts.please-enter-the-http-s-root-address");
+    } }, buttons: [{ id: 'ok', label: local ? uiText("charts.enable") : uiText("charts.next"), primary: true }, { id: 'cancel', label: uiText("ai_cli.cancel") }] });
   if (field.id !== 'ok') return;
   const target = field.value.trim();
   if (local) return setSettings({ plantuml: { mode, jar: target, approvedServer: '' } });
-  const consent = await choose({ title: '允许发送 PlantUML 图表源码？', kind: 'plantuml-consent',
-    message: '开启后，阅读和导出时会把图表源码发送到该服务器。', detail: new URL(target).href,
-    buttons: [{ id: 'enable', label: '允许并启用' }, { id: 'cancel', label: '取消', primary: true }] });
+  const consent = await choose({ title: uiText("charts.allow-sending-plantuml-charts-source-code"), kind: 'plantuml-consent',
+    message: uiText("charts.when-you-open-the-chart-source-is"), detail: new URL(target).href,
+    buttons: [{ id: 'enable', label: uiText("charts.allow-and-enable") }, { id: 'cancel', label: uiText("ai_cli.cancel"), primary: true }] });
   if (consent === 'enable') return setSettings({ plantuml: { mode, server: target, approvedServer: target } });
 }

@@ -81,12 +81,14 @@ pub fn apply_theme_all<R: Runtime>(app: &AppHandle<R>, scheme: &str) {
 /// 文档、批注和审阅文件的监视跟着所有窗口里打开的文档走：标签变化（report_window）和窗口关闭时调用。
 /// 被关掉的窗口不会再上报，其他窗口不操作也不会上报，所以关窗口时要在这里重算
 pub fn sync_watch<R: Runtime>(app: &AppHandle<R>) {
-    let (docs, embeds, labels, scopes) = {
+    let (mut docs, embeds, labels, scopes) = {
         let c = core(app);
+        let discovery = c.settings.lock().unwrap_or_else(|e| e.into_inner())["follow"]["discovery"].as_str().unwrap_or("workspace").to_owned();
         let st = c.lock();
         let mut scopes = std::collections::HashMap::<_,Vec<_>>::new();
-        for w in &st.windows {
-            for scope in crate::discovery::Scope::window(w.workspace.as_deref(), w.tabs.iter().filter_map(|t| t.path.clone())) {
+        for w in st.windows.iter().filter(|_| discovery != "off") {
+            let workspace = if discovery == "directory" { None } else { w.workspace.as_deref() };
+            for scope in crate::discovery::Scope::window(workspace, w.tabs.iter().filter_map(|t| t.path.clone())) {
                 scopes.entry(scope).or_default().push(w.label.clone());
             }
         }
@@ -94,6 +96,7 @@ pub fn sync_watch<R: Runtime>(app: &AppHandle<R>) {
          st.windows.iter().flat_map(|w| w.embeds.iter().cloned()).collect(),
          st.windows.iter().map(|w| w.label.clone()).collect::<Vec<_>>(), scopes)
     };
+    docs.push(crate::cli::path_string(&core(app).paths.settings_file()));
     if let Some(w) = app.try_state::<crate::discovery::Discovery>() { w.set(scopes); }
     // 关掉的窗口的文件夹树不再监视（F9-02）
     if let Some(t) = app.try_state::<Arc<crate::tree::TreeWatch>>() {
@@ -194,13 +197,19 @@ pub fn create_window<R: Runtime>(app: &AppHandle<R>, init: WinInit) -> Result<St
         st.touch_focus(&label);
         (label, cascade)
     };
-    let scheme = crate::settings::scheme(&core.settings.lock().unwrap_or_else(|e| e.into_inner()));
+    let (scheme, language) = {
+        let settings = core.settings.lock().unwrap_or_else(|e| e.into_inner());
+        (crate::settings::scheme(&settings), crate::locale::resolve(&settings))
+    };
+    let system_language = crate::locale::system_language();
     let mut b = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
         .title("Postil")
         .theme(window_theme(&scheme))
         .inner_size(DEFAULT_W, DEFAULT_H)
         .min_inner_size(520.0, 360.0)
         .visible(false)
+        .devtools(false)
+        .initialization_script(format!("window.__POSTIL_LANGUAGE__ = {language:?}; window.__POSTIL_SYSTEM_LANGUAGE__ = {system_language:?};"))
         .focused(init.activate && !platform::no_activate())
         .data_directory(core.paths.webview_dir())
         // 编辑器右键菜单里的“粘贴”要读剪贴板（navigator.clipboard.readText）
@@ -294,7 +303,9 @@ pub fn show<R: Runtime>(app: &AppHandle<R>, label: &str) {
 pub fn startup<R: Runtime>(app: &AppHandle<R>, req: OpenRequest) -> Result<(), String> {
     let core = core(app);
     let fresh = core.take_fresh_install();
-    let session = core.lock().loaded.take();
+    let settings = core.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let language = crate::locale::resolve(&settings);
+    let session = core.lock().loaded.take().filter(|_| settings["general"]["startup"] != "start");
     let monitors: Vec<(i32, i32, u32, u32)> = app
         .available_monitors()
         .unwrap_or_default()
@@ -303,10 +314,12 @@ pub fn startup<R: Runtime>(app: &AppHandle<R>, req: OpenRequest) -> Result<(), S
         .collect();
     let mut restored = 0;
     if let Some(s) = session {
-        let welcome = crate::util::path_key(&crate::welcome::welcome_doc_string(&core.paths));
-        if s.windows.iter().flat_map(|w| &w.tabs).filter_map(|t| t.path.as_deref()).any(|p| crate::util::path_key(p) == welcome) {
-            if let Err(e) = crate::welcome::ensure(&core.paths, false, None) {
-                crate::log_err!("恢复欢迎文档时准备资源失败：{e}");
+        for lang in [crate::locale::ZH, crate::locale::EN] {
+            let welcome = crate::util::path_key(&crate::welcome::welcome_doc_string(&core.paths, lang));
+            if s.windows.iter().flat_map(|w| &w.tabs).filter_map(|t| t.path.as_deref()).any(|p| crate::util::path_key(p) == welcome) {
+                if let Err(e) = crate::welcome::ensure_for_language(&core.paths, lang, false, None) {
+                    crate::log_err!("恢复欢迎文档时准备资源失败：{e}");
+                }
             }
         }
         let n = s.windows.len();
@@ -340,7 +353,7 @@ pub fn startup<R: Runtime>(app: &AppHandle<R>, req: OpenRequest) -> Result<(), S
         open(app, req, None)?;
     } else if restored == 0 {
         if fresh {
-            match crate::welcome::ensure(&core.paths, false, None) {
+            match crate::welcome::ensure_for_language(&core.paths, language, false, None) {
                 Ok(res) => {
                     let _ = app.asset_protocol_scope().allow_directory(crate::welcome::welcome_dir(&core.paths), true);
                     let tab = make_tab(&core, &res.path, None);

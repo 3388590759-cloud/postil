@@ -1,9 +1,10 @@
+import { t as uiText } from './i18n.js';
 import { choose } from './dialog.js';
 import { settings, setSettings } from './settings.js';
 import { el } from './util.js';
 
 const defaults = {
-  pdfCover: false, pdfToc: false, pdfHeader: '{title}', pdfFooter: '第 {page} / {pages} 页',
+  pdfCover: false, pdfToc: false, pdfHeader: '{title}', get pdfFooter() { return uiText("export-layout.default-page-number"); },
   pdfLogo: '', pdfLogoPosition: 'header', watermark: '', imageSegmentHeight: 8000, attribution: true,
 };
 
@@ -11,7 +12,7 @@ export function layoutSettings() {
   return { ...defaults, ...settings.export };
 }
 
-export async function layoutOptions(kind) {
+export async function layoutOptions(kind, { settingsOnly = false } = {}) {
   const prefs = layoutSettings();
   const box = el('div', 'export-options');
   const fields = {};
@@ -34,20 +35,20 @@ export async function layoutOptions(kind) {
   let logoTask;
   let logoError = '';
   if (kind === 'pdf') {
-    field('pdfCover', '生成封面（读取文档的标题、作者和日期）', 'checkbox');
-    field('pdfToc', '生成可点击的目录页', 'checkbox');
-    field('pdfHeader', '页眉', 'text', { maxlength: 100 });
-    field('pdfFooter', '页脚和页码格式', 'text', { maxlength: 100 });
-    box.append(el('div', 'dlg-detail', { text: '{title} 标题 · {page} 当前页 · {pages} 总页数。留空可隐藏对应文字。' }));
+    field('pdfCover', uiText("export-layout.generate-cover-reading-title-author-and-date"), 'checkbox');
+    field('pdfToc', uiText("export-layout.generate-a-clickable-directory-page"), 'checkbox');
+    field('pdfHeader', uiText("export-layout.header"), 'text', { maxlength: 100 });
+    field('pdfFooter', uiText("export-layout.footer-and-page-number-format"), 'text', { maxlength: 100 });
+    box.append(el('div', 'dlg-detail', { text: uiText("export-layout.title-title-page-current-page-pages-total") }));
 
     const file = el('input', '', {
-      type: 'file', accept: 'image/png,image/jpeg,image/webp', 'aria-label': '选择 Logo',
+      type: 'file', accept: 'image/png,image/jpeg,image/webp', 'aria-label': uiText("export-layout.choose-logo"),
     });
     const logoRow = el('div', 'export-logo');
-    const preview = el('img', '', { alt: 'Logo 预览' });
-    const clear = el('button', 'dlg-btn', { type: 'button', text: '移除 Logo' });
-    logoPosition = el('select', '', { 'aria-label': 'Logo 位置' });
-    for (const [value, text] of [['header', '页眉右侧'], ['footer', '页脚右侧']]) {
+    const preview = el('img', '', { alt: uiText("export-layout.logo-preview") });
+    const clear = el('button', 'dlg-btn', { type: 'button', text: uiText("export-layout.remove-logo") });
+    logoPosition = el('select', '', { 'aria-label': uiText("export-layout.logo-location") });
+    for (const [value, text] of [['header', uiText("export-layout.right-header")], ['footer', uiText("export-layout.right-of-footer")]]) {
       logoPosition.append(el('option', '', { value, text }));
     }
     logoPosition.value = prefs.pdfLogoPosition;
@@ -81,25 +82,26 @@ export async function layoutOptions(kind) {
     box.append(logoRow);
     showLogo();
   } else {
-    field('imageSegmentHeight', '每段最大高度（输出像素，600–16000）', 'number', { min: 600, max: 16000, step: 1 });
+    field('imageSegmentHeight', uiText("export-layout.maximum-height-per-segment-output-pixels-600"), 'number', { min: 600, max: 16000, step: 1 });
   }
-  field('watermark', '文字水印（留空关闭）', 'text', { maxlength: 60, placeholder: '例如：内部资料' });
-  field('attribution', '显示 Made with Postil', 'checkbox');
+  field('watermark', uiText("export-layout.text-watermark-screw-off"), 'text', { maxlength: 60, placeholder: uiText("export-layout.for-example-internal-information") });
+  field('attribution', uiText("export-layout.show-made-with-postil"), 'checkbox');
   const error = el('div', 'dlg-err', { role: 'alert' });
   box.append(error);
 
   for (;;) {
     const answer = await choose({
-      title: kind === 'pdf' ? 'PDF 导出设置' : '长图导出设置',
+      title: kind === 'pdf' ? uiText("export-layout.pdf-export-settings") : uiText("export-layout.long-image-export-settings"),
       kind: kind === 'pdf' ? 'pdf-export' : 'image-export',
       body: box, wide: true,
-      buttons: [{ id: 'cancel', label: '取消' }, { id: 'save', label: '选择保存位置…', primary: true }],
+      buttons: [{ id: 'cancel', label: uiText("ai_cli.cancel") },
+        { id: 'save', label: settingsOnly ? uiText("ai_cli.save") : uiText("docx.select-save-location"), primary: true }],
     });
     if (answer !== 'save') return null;
     await logoTask;
     const height = fields.imageSegmentHeight;
     if (logoError || (height && (!height.value || !height.validity.valid))) {
-      error.textContent = logoError || '请输入 600 到 16000 之间的整数。';
+      error.textContent = logoError || uiText("export-layout.please-enter-an-integer-number-between-600");
       continue;
     }
     const patch = {};
@@ -118,9 +120,9 @@ export async function layoutOptions(kind) {
 
 async function prepareLogo(file) {
   if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 5 * 1024 * 1024) {
-    throw new Error('请选择 5 MB 以内的 PNG、JPEG 或 WebP Logo。');
+    throw new Error(uiText("export-layout.select-png-jpeg-or-webp-logo-within"));
   }
-  const bitmap = await createImageBitmap(file).catch(() => { throw new Error('无法读取 Logo 图片。'); });
+  const bitmap = await createImageBitmap(file).catch(() => { throw new Error(uiText("export-layout.logo-unreadable")); });
   try {
     const canvas = el('canvas');
     canvas.width = 216;
@@ -172,11 +174,11 @@ export function pdfFrontPages(content, prefs, title, meta, headingText, printNod
     const headings = [...content.children].filter((h) => /^H[1-6]$/.test(h.tagName) && h.id);
     if (headings.length > 1 && headings[0].tagName === 'H1'
         && headings.slice(1).every((h) => h.tagName !== 'H1')) headings.shift();
-    const toc = el('nav', 'pdf-toc', { 'aria-label': '目录' });
-    toc.append(el('div', 'pdf-toc-title', { text: '目录' }));
+    const toc = el('nav', 'pdf-toc', { 'aria-label': uiText("export-layout.outline") });
+    toc.append(el('div', 'pdf-toc-title', { text: uiText("export-layout.outline") }));
     const minLevel = headings.reduce((min, h) => Math.min(min, Number(h.tagName[1])), 6);
     for (const h of headings) {
-      const label = headingText(h) || '（无标题文字）';
+      const label = headingText(h) || uiText("export-layout.untitled-text");
       const anchor = el('span', 'pdf-toc-anchor', { id: 'pdf-toc-' + crypto.randomUUID(), 'aria-hidden': 'true' });
       printNodes.push(anchor);
       h.prepend(anchor);
@@ -185,7 +187,7 @@ export function pdfFrontPages(content, prefs, title, meta, headingText, printNod
       row.append(el('a', '', { href: '#' + anchor.id, text: label }));
       toc.append(row);
     }
-    if (!headings.length) toc.append(el('div', 'pdf-toc-empty', { text: '文档没有可列出的标题。' }));
+    if (!headings.length) toc.append(el('div', 'pdf-toc-empty', { text: uiText("export-layout.the-document-does-not-have-a-list") }));
     pages.push(toc);
   }
   if (prefs.watermark) {

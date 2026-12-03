@@ -1,3 +1,4 @@
+import { t as uiText } from './i18n.js';
 import { ensureMermaid, diagnoseMermaid } from './mermaid.js';
 import { parseMarkdown, isMathFence, inlineMathInput, slugify } from './render.js';
 
@@ -75,7 +76,7 @@ function renderInputs(path, text, issues) {
       if (t.type === 'fence') {
         const bodyLines = (t.content.match(/\n/g) || []).length + Number(!!t.content && !t.content.endsWith('\n'));
         if (t.map[1] - t.map[0] < bodyLines + 2) {
-          issues.push({ type: 'syntax', line, message: '第 ' + line + ' 行开始的代码围栏未闭合' });
+          issues.push({ type: 'syntax', line, message: uiText("export.i-don-t-think-so") + line + uiText("validation.the-code-fence-from-the-beginning-of") });
         }
         literalRanges.push(t.map);
         const lang = t.info.trim().split(/\s+/)[0].toLowerCase();
@@ -91,7 +92,7 @@ function renderInputs(path, text, issues) {
         const end = t.map[1] - 1;
         const closed = sameLine ? firstBody.endsWith('$$') : !!lines[end]?.includes('$$');
         if (!closed) {
-          issues.push({ type: 'katex', line, message: '第 ' + line + ' 行开始的块级数学公式 `$$` 未闭合' });
+          issues.push({ type: 'katex', line, message: uiText("export.i-don-t-think-so") + line + uiText("validation.line-starts-a-block-mathematical-formula-not") });
         }
         // 插件在遇到列表外正文或 EOF 时，也会把该行计入未闭合公式的 map。
         literalRanges.push([line - 1, closed ? t.map[1] : Math.max(line, end)]);
@@ -139,7 +140,7 @@ export async function validateRenderInMemory(path, text) {
             const detail = String(err?.message || err);
             const badDate = /^Invalid date:\s*(.+)$/i.exec(detail)?.[1]?.trim();
             const row = badDate ? blk.code.split('\n').findIndex(s => s.includes(badDate)) : -1;
-            issues.push({ type: 'mermaid', line: blk.line + Math.max(0, row), message: 'Mermaid 图表绘制失败：' + detail });
+            issues.push({ type: 'mermaid', line: blk.line + Math.max(0, row), message: uiText("validation.mermaid-charting-failed") + detail });
           } finally {
             container.remove();
           }
@@ -151,17 +152,17 @@ export async function validateRenderInMemory(path, text) {
   }
 
   const katex = window.PostilV && window.PostilV.katex;
-  if (maths.length && !katex) return { checked: false, issues, error: '无法加载 KaTeX 库' };
+  if (maths.length && !katex) return { checked: false, issues, error: uiText("validation.unable-to-load-katex-library") };
   if (katex) {
     for (const m of maths) {
       try {
         katex.renderToString(m.tex, { displayMode: m.display, throwOnError: true, strict: 'ignore' });
       } catch (err) {
-        const msg = String((err && err.message) || err || '公式语法错误').replace(/^KaTeX parse error:\s*/i, '');
+        const msg = String((err && err.message) || err || uiText("validation.formula-syntax-error")).replace(/^KaTeX parse error:\s*/i, '');
         issues.push({
           type: 'katex',
           line: m.line + (m.tex.slice(0, err?.position ?? 0).match(/\n/g) || []).length,
-          message: `KaTeX 公式错误：${msg}`,
+          message: uiText("validation.katex-formula-error-1", msg),
           autoFixable: false,
           fixSuggestion: null,
         });

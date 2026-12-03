@@ -88,9 +88,11 @@ def run(exe, work):
             lightbox = page.get_by_role("dialog", name="查看大图")
             lightbox.wait_for()
             scale = lightbox.locator(".lb-pct").inner_text()
-            lightbox.get_by_role("button", name="放大 (+)", exact=True).click()
+            lightbox.get_by_role("button", name="放大", exact=True).click()
             assert lightbox.locator(".lb-pct").inner_text() != scale
-            lightbox.get_by_role("button", name="关闭 (Esc)", exact=True).click()
+            close = lightbox.get_by_role("button", name="关闭", exact=True)
+            assert "Esc" in close.get_attribute("title")
+            close.click()
             for fmt in ("PNG", "SVG"):
                 page.evaluate("window.f10Export = null")
                 figure.click(button="right")

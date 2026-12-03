@@ -3,6 +3,7 @@
 // - 被外部修改时进入三方合并对话框（以上次保存的版本为基准，自动合并无冲突改动，冲突块逐处选择）；
 // - 被外部删除时询问重新创建并保存 / 另存为 / 取消；
 // - 用户的修改不会丢，别人的修改也不会被悄悄覆盖。
+import { t as uiText } from './i18n.js';
 import { invoke } from './ipc.js';
 import { basename, pathKey, toast } from './util.js';
 import { choose } from './dialog.js';
@@ -46,8 +47,8 @@ async function finishSaved(v, res, { text, path, as, auto, encoding, converting,
   window.dispatchEvent(new CustomEvent('postil:saved', { detail: { path, mtime: res.mtime, size: res.size } }));
   // GBK 写不出的字符（如表情）：按兼容 GBK 的 GB18030 写出，原有的字节不变
   if (res.notice) toast(res.notice, { error: !!res.noticeError, ms: res.noticeError ? 5500 : 2400 });
-  else if (res.encoding !== encoding) toast(`有 ${encoding} 以外的字符，已按 ${res.encoding} 保存（原有内容的字节不变）`, { ms: 4000 });
-  else if (!auto) toast(as ? `已另存为 ${basename(path)}` : merged ? '已合并并保存' : converting ? `已按 ${res.encoding}${res.bom ? ' BOM' : ''} 保存` : '已保存', { ms: 1600 });
+  else if (res.encoding !== encoding) toast(uiText("save.with-characters-other-than-1-saved-by", encoding, res.encoding), { ms: 4000 });
+  else if (!auto) toast(as ? uiText("save.saved-as-1", basename(path)) : merged ? uiText("save.merged-and-saved") : converting ? uiText("save.saved-by-1-2", res.encoding, res.bom ? ' BOM' : '') : uiText("save.saved"), { ms: 1600 });
   return true;
 }
 
@@ -55,7 +56,7 @@ async function doSave(v, opts) {
   const { as = false, auto = false, force = false } = opts;
   const d = v.data;
   if (d?.paged || (v.logDraft && !as)) {
-    if (!auto) toast(d.paged ? '分块日志仅供查看' : '请将恢复的日志草稿另存为');
+    if (!auto) toast(d.paged ? uiText("export.segment-logs-for-viewing-only") : uiText("save.save-restored-draft-log-as"));
     return false;
   }
   if (!d || !(await v.cmts.syncReopens())) return false;
@@ -64,21 +65,21 @@ async function doSave(v, opts) {
   const bom = opts.bom ?? (opts.encoding ? opts.encoding.startsWith('UTF-16') : d.bom);
   const converting = encoding !== d.encoding || bom !== d.bom;
   if (v.isReadonly() && !as) {
-    if (!auto) toast('当前文档为只读');
+    if (!auto) toast(uiText("save.current-document-read-only"));
     return false;
   }
   if (!as && !converting && !v.dirty) {
-    if (!auto) toast('没有需要保存的修改', { ms: 1500 });
+    if (!auto) toast(uiText("save.no-changes-to-save"), { ms: 1500 });
     return true;
   }
   // 正在询问关闭：等用户选，选“不保存”时磁盘必须还是发起关闭时的样子
   if (auto && (v.autoPaused || v.closing || d.lossy)) return false;
   if (d.lossy && !force) {
     const r = await choose({
-      title: '保存会改掉无法解码的字节',
-      message: `这个文件里有按 ${d.encoding} 无法解码的字节（显示为 \uFFFD）。保存后这些字节会变成 \uFFFD，原来的内容无法恢复。`,
-      detail: '如果是编码识别错了，先点状态栏的编码，选对编码重新打开。',
-      buttons: [{ id: 'save', label: '仍然保存', danger: true }, { id: 'cancel', label: '取消', primary: true }],
+      title: uiText("save.saves-bytes-that-can-t-be-decoded"),
+      message: uiText("save.this-file-contains-bytes-that-cannot-be", d.encoding),
+      detail: uiText("save.if-the-encoding-is-wrong-click-the"),
+      buttons: [{ id: 'save', label: uiText("save.save-still"), danger: true }, { id: 'cancel', label: uiText("ai_cli.cancel"), primary: true }],
       cancel: 'cancel',
     });
     if (r !== 'save') return false;
@@ -89,7 +90,7 @@ async function doSave(v, opts) {
     path = opts.path || await invoke('save_dialog', { path });
     if (!path) return false;
     if (v.logDraft && pathKey(path) === pathKey(v.tab.path)) {
-      toast('请为日志草稿选择另一个文件');
+      toast(uiText("save.please-select-another-file-for-the-draft"));
       return false;
     }
   }
@@ -111,7 +112,7 @@ async function doSave(v, opts) {
         v.showExternalBanner();
         v.hooks.status(v);
       }
-      toast(`“${basename(path)}”已被其他程序${res.status === 'deleted' ? '删除或移走' : '修改'}，自动保存已暂停。按 Ctrl+S ${res.status === 'deleted' ? '处理' : '对比并合并'}`, { error: true, ms: 6000 });
+      toast(uiText("save.1-has-been-saved-automatically-by-another", basename(path), res.status === 'deleted' ? uiText("save.delete-or-remove") : uiText("save.modify"), res.status === 'deleted' ? uiText("save.processing") : uiText("save.compare-merge")), { error: true, ms: 6000 });
       return false;
     }
     if (res.status === 'deleted') {
@@ -150,7 +151,7 @@ async function resolveConflict(v, opts) {
           req: { path, base, ours: oursRaw, encoding: v.tab.encoding || null },
         });
       } catch (e) {
-        toast(`无法读取磁盘上的版本：${e}`, { error: true, ms: 5000 });
+        toast(uiText("save.unable-to-read-version-on-disk-1", e), { error: true, ms: 5000 });
         return false;
       }
       if (v.disposed) return false;
@@ -240,7 +241,7 @@ async function resolveConflict(v, opts) {
           // 没有新输入时沿用原左右栏以恢复选择；有输入时从刚比对的磁盘和实时草稿重新合并。
           comparison = res === 'retry-merge' && editor.version === stagedVersion ? { base, ours: oursRaw, suggestions } : null;
           if (!comparison) previous = previous.map((x) => ({ ...x, key: null }));
-          toast('合并期间磁盘上的文件又被外部修改了，已重新比对最新版本', { ms: 4000 });
+          toast(uiText("save.the-files-on-disks-during-the-merger"), { ms: 4000 });
           continue;
         }
         return res === true;
@@ -261,17 +262,17 @@ async function writeMerged(v, req) {
     });
   } catch (e) {
     const msg = String(e);
-    if (msg.includes('转换为 UTF-8')) {
+    if (msg.includes(uiText("save.convert-to-utf-8"))) {
       const r = await choose({
-        title: '无法按原编码保存', message: msg,
-        buttons: [{ id: 'utf8', label: '改用 UTF-8 保存', primary: true }, { id: 'cancel', label: '取消' }], cancel: 'cancel',
+        title: uiText("save.unable-to-save-by-original-encoding"), message: msg,
+        buttons: [{ id: 'utf8', label: uiText("save.change-to-utf-8-saving"), primary: true }, { id: 'cancel', label: uiText("ai_cli.cancel") }], cancel: 'cancel',
       });
       return r === 'utf8' ? writeMerged(v, { ...req, encoding: 'UTF-8', bom: false, converting: true }) : false;
     }
-    if (msg.includes('另存为') && !req.as) {
+    if (msg.includes(uiText("save.save-as")) && !req.as) {
       const r = await choose({
-        title: '无法保存', message: msg,
-        buttons: [{ id: 'saveas', label: '另存为…', primary: true }, { id: 'cancel', label: '取消' }], cancel: 'cancel',
+        title: uiText("save.unable-to-save"), message: msg,
+        buttons: [{ id: 'saveas', label: uiText("docview.save-as"), primary: true }, { id: 'cancel', label: uiText("ai_cli.cancel") }], cancel: 'cancel',
       });
       if (r === 'saveas') {
         const dst = await invoke('save_dialog', { path: req.path });
@@ -280,7 +281,7 @@ async function writeMerged(v, req) {
       }
       return false;
     }
-    await choose({ title: '保存失败', message: msg, buttons: [{ id: 'ok', label: '确定', primary: true }], cancel: 'ok' });
+    await choose({ title: uiText("save.save-failed"), message: msg, buttons: [{ id: 'ok', label: uiText("dialog.ok"), primary: true }], cancel: 'ok' });
     return false;
   }
   if (res.status === 'modified') return req.createOnly ? 'restored-file' : 'retry-merge';
@@ -300,9 +301,9 @@ async function writeMerged(v, req) {
 function askDeleted(path) {
   const name = basename(path);
   return choose({
-    title: '文件已被删除或移走',
-    message: `磁盘上已经找不到“${name}”。你的修改还没有保存。`,
-    buttons: [{ id: 'overwrite', label: '重新创建并保存', primary: true }, { id: 'saveas', label: '另存为…' }, { id: 'cancel', label: '取消' }],
+    title: uiText("save.file-has-been-deleted-or-removed"),
+    message: uiText("save.no-1-found-on-disk-your-changes", name),
+    buttons: [{ id: 'overwrite', label: uiText("save.recreate-and-save"), primary: true }, { id: 'saveas', label: uiText("docview.save-as") }, { id: 'cancel', label: uiText("ai_cli.cancel") }],
     cancel: 'cancel',
   });
 }
@@ -310,25 +311,25 @@ function askDeleted(path) {
 async function failed(v, msg, opts) {
   if (opts.auto) {
     v.autoPaused = true;
-    toast(`自动保存失败：${msg}`, { error: true, ms: 6000 });
+    toast(uiText("save.autosave-failed-1", msg), { error: true, ms: 6000 });
     return false;
   }
   // 当前编码写不出某些字符：可以改用 UTF-8
-  if (msg.includes('转换为 UTF-8')) {
+  if (msg.includes(uiText("save.convert-to-utf-8"))) {
     const r = await choose({
-      title: '无法按原编码保存', message: msg,
-      buttons: [{ id: 'utf8', label: '改用 UTF-8 保存', primary: true }, { id: 'cancel', label: '取消' }], cancel: 'cancel',
+      title: uiText("save.unable-to-save-by-original-encoding"), message: msg,
+      buttons: [{ id: 'utf8', label: uiText("save.change-to-utf-8-saving"), primary: true }, { id: 'cancel', label: uiText("ai_cli.cancel") }], cancel: 'cancel',
     });
     return r === 'utf8' ? doSave(v, { ...opts, encoding: 'UTF-8', bom: false }) : false;
   }
-  if (msg.includes('另存为') && !opts.as) {
+  if (msg.includes(uiText("save.save-as")) && !opts.as) {
     const r = await choose({
-      title: '无法保存', message: msg,
-      buttons: [{ id: 'saveas', label: '另存为…', primary: true }, { id: 'cancel', label: '取消' }], cancel: 'cancel',
+      title: uiText("save.unable-to-save"), message: msg,
+      buttons: [{ id: 'saveas', label: uiText("docview.save-as"), primary: true }, { id: 'cancel', label: uiText("ai_cli.cancel") }], cancel: 'cancel',
     });
     return r === 'saveas' ? doSave(v, { ...opts, as: true }) : false;
   }
-  await choose({ title: '保存失败', message: msg, buttons: [{ id: 'ok', label: '确定', primary: true }], cancel: 'ok' });
+  await choose({ title: uiText("save.save-failed"), message: msg, buttons: [{ id: 'ok', label: uiText("dialog.ok"), primary: true }], cancel: 'ok' });
   return false;
 }
 
@@ -355,10 +356,10 @@ async function askAndSave(views, dirty) {
   const names = dirty.map((v) => `“${basename(v.tab.path)}”`).join('、');
   const one = dirty.length === 1;
   const r = await choose({
-    title: one ? '保存修改吗？' : `${dirty.length} 个文件有未保存的修改`,
-    message: `${names}有未保存的修改。`,
-    detail: '不保存的话，这些修改会丢失。',
-    buttons: [{ id: 'save', label: one ? '保存' : '全部保存', primary: true }, { id: 'discard', label: '不保存' }, { id: 'cancel', label: '取消' }],
+    title: one ? uiText("save.save-changes") : uiText("save.unsaved-changes-to-1-files", dirty.length),
+    message: uiText("save.1-has-unsaved-changes", names),
+    detail: uiText("save.if-not-saved-these-changes-will-be"),
+    buttons: [{ id: 'save', label: one ? uiText("ai_cli.save") : uiText("save.save-all"), primary: true }, { id: 'discard', label: uiText("save.do-not-save") }, { id: 'cancel', label: uiText("ai_cli.cancel") }],
     cancel: 'cancel',
   });
   if (r === 'cancel') return false;

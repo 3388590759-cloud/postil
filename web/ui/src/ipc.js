@@ -1,4 +1,5 @@
 // 与 Rust 核心的通信：命令调用、发给本窗口的事件、日志
+import { t as uiText } from './i18n.js';
 const T = window.__TAURI__;
 const me = T ? T.webviewWindow.getCurrentWebviewWindow() : null;
 
@@ -6,7 +7,7 @@ export const hasHost = !!T;
 export const label = me ? me.label : 'dev';
 
 export function invoke(cmd, args) {
-  if (!T) return Promise.reject(new Error('不在 Postil 应用中运行'));
+  if (!T) return Promise.reject(new Error(uiText("ipc.not-running-in-postil-application")));
   return T.core.invoke(cmd, args);
 }
 

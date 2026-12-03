@@ -34,6 +34,7 @@ mod custom_css;
 mod store;
 mod tree;
 mod util;
+mod locale;
 mod validate;
 mod watch;
 mod welcome;
@@ -241,6 +242,7 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             commands::open_welcome,
             commands::open_settings_file,
             commands::open_data_dir,
+            commands::open_devtools,
             commands::set_title,
             commands::recent_files,
             commands::recent_tab,
@@ -295,6 +297,7 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
             let recent_app = handle.clone();
             core.start_saver(move || wm::broadcast(&recent_app, "postil://recent-changed", (), None));
             let h2 = handle.clone();
+            let settings_path = util::path_key(&cli::path_string(&core.paths.settings_file()));
             app.manage(watch::Watch::start(move |ch| {
                 // 监视方式变了（轮询中目录恢复、系统监视的目录被换掉）：和 report_window 一样广播给所有窗口
                 if let Some(modes) = &ch.modes {
@@ -302,6 +305,18 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest)
                 }
                 if !ch.docs.is_empty() {
                     wm::broadcast(&h2, wm::EV_DOCS_CHANGED, serde_json::json!({ "paths": ch.docs }), None);
+                    if ch.docs.iter().any(|path| util::path_key(path) == settings_path) {
+                        let h = h2.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let warning = match commands::reload_settings(h.clone()).await {
+                                Ok(result) => result.warning,
+                                Err(error) => Some(error),
+                            };
+                            if let Some(msg) = warning {
+                                wm::broadcast(&h, wm::EV_TOAST, serde_json::json!({ "msg": msg, "error": true }), None);
+                            }
+                        });
+                    }
                 }
                 if !ch.comments.is_empty() {
                     wm::broadcast(&h2, wm::EV_COMMENTS, serde_json::json!({ "paths": ch.comments }), None);

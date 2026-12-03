@@ -2,6 +2,7 @@
 // - 检测本机 Claude Code / Codex / Cursor / Windsurf / Gemini CLI 的配置状态
 // - 展示要写入或移除的行级差异（diff），用户确认后再备份原配置并原子写入
 // - 支持配置 settings.ai.agentNames（自定义 AI 作者显示名）与 settings.ai.promptMcpHint（提示词 {mcp} 开关）
+import { t as uiText } from './i18n.js';
 import { invoke } from './ipc.js';
 import { manageTemplates } from './ai_cli.js';
 import { el, toast } from './util.js';
@@ -11,24 +12,24 @@ import { writeClip } from './comments.js';
 import { AGENT_ICONS, AGENT_DEFAULTS } from './cards.js';
 
 const STATUS_LABELS = {
-  configured: '已配置',
-  disabled: '已禁用',
-  disabled_stale: '已禁用 · 路径已变更',
-  stale: '路径已变更',
-  not_configured: '未配置',
-  error: '配置有误',
+  get configured() { return uiText("ai_setup.configured"); },
+  get disabled() { return uiText("ai_setup.disabled"); },
+  get disabled_stale() { return uiText("ai_setup.disabled-path-changed"); },
+  get stale() { return uiText("ai_setup.path-changed"); },
+  get not_configured() { return uiText("ai_setup.unconfigured"); },
+  get error() { return uiText("ai_setup.the-configuration-is-wrong"); },
 };
 
 const HINT_MODES = [
-  { id: 'auto', label: '自动（本机已配置任意 AI 工具的 MCP 时启用）' },
-  { id: 'always', label: '总是启用（提示词始终附带 MCP 工具提示）' },
-  { id: 'never', label: '关闭（提示词不包含 MCP 工具提示）' },
+  { id: 'auto', get label() { return uiText("ai_setup.automatic-when-any-ai-tool-has-postil"); } },
+  { id: 'always', get label() { return uiText("ai_setup.always-include-mcp-instructions-in-every-prompt"); } },
+  { id: 'never', get label() { return uiText("ai_setup.off-omit-mcp-instructions"); } },
 ];
 
-function copyText(text, okMsg = '已复制到剪贴板') {
+function copyText(text, okMsg = uiText("ai_setup.copied-to-clipboard")) {
   return writeClip(text).then(
     () => toast(okMsg, { ms: 1600 }),
-    () => toast('复制失败', { error: true }),
+    () => toast(uiText("ai_setup.copy-failed"), { error: true }),
   );
 }
 
@@ -37,36 +38,36 @@ export async function aiSetupDialog({ canCopyPrompt = false, onCopyPrompt, onPro
   const wrap = el('div', 'ai-setup');
 
   const lead = el('p', 'ai-guide-lead', {
-    text: 'Postil 不内置模型、不要求填 API Key。通过内置 MCP Server（postil mcp），Claude Code、Codex、Cursor、Windsurf、Gemini CLI 等工具可以直接读取批注、回复并解决批注、获取你的当前阅读上下文并执行渲染校验。',
+    text: uiText("ai_setup.postil-does-not-have-an-internal-model"),
   });
 
   // MCP 启动命令条
   const cmdBar = el('div', 'ai-cmd-bar');
-  const cmdLabel = el('span', 'ai-cmd-label', { text: 'MCP 命令' });
-  const cmdCode = el('code', 'ai-cmd-code', { text: '正在检测…' });
-  const cmdCopy = el('button', 'ai-mini-btn', { type: 'button', 'data-ai-act': 'copy-cmd', text: '复制命令' });
+  const cmdLabel = el('span', 'ai-cmd-label', { text: uiText("ai_setup.mcp-command") });
+  const cmdCode = el('code', 'ai-cmd-code', { text: uiText("ai_setup.testing") });
+  const cmdCopy = el('button', 'ai-mini-btn', { type: 'button', 'data-ai-act': 'copy-cmd', text: uiText("ai_setup.copy-command") });
   cmdBar.append(cmdLabel, cmdCode, cmdCopy);
 
   // 工具检测列表 + 差异预览区
   const secHead = el('div', 'ai-sec-head');
-  const secTitle = el('h3', 'ai-guide-h', { text: '一键配置本机 AI 工具（MCP）' });
-  const refreshBtn = el('button', 'ai-mini-btn', { type: 'button', 'data-ai-act': 'refresh', text: '重新检测' });
+  const secTitle = el('h3', 'ai-guide-h', { text: uiText("ai_setup.one-click-configuration-machine-ai-tool-mcp") });
+  const refreshBtn = el('button', 'ai-mini-btn', { type: 'button', 'data-ai-act': 'refresh', text: uiText("ai_setup.retest") });
   secHead.append(secTitle, refreshBtn);
 
   const toolsBox = el('div', 'ai-tools');
-  toolsBox.append(el('div', 'ai-loading', { text: '正在检测本机已安装的 AI 工具…' }));
+  toolsBox.append(el('div', 'ai-loading', { text: uiText("ai_setup.testing-for-installed-ai-tools") }));
 
   const previewBox = el('div', 'ai-diff-panel');
   previewBox.hidden = true;
 
   // 高级设置：AI 作者重命名与提示词 {mcp} 提醒
   const adv = el('details', 'ai-adv-sec');
-  adv.append(el('summary', 'ai-adv-summary', { text: 'AI 作者显示名与提示词 {mcp} 提醒设置' }));
+  adv.append(el('summary', 'ai-adv-summary', { text: uiText("ai_setup.ai-author-displays-name-and-hint-mcp") }));
   const advBody = el('div', 'ai-adv-body');
 
   const hintRow = el('div', 'ai-hint-row');
-  hintRow.append(el('label', 'ai-hint-label', { text: '提示词 {mcp} 说明' }));
-  const hintSel = el('select', 'ai-hint-select', { 'aria-label': '提示词 MCP 提醒模式' });
+  hintRow.append(el('label', 'ai-hint-label', { text: uiText("ai_setup.phrasing-mcp-description") }));
+  const hintSel = el('select', 'ai-hint-select', { 'aria-label': uiText("ai_setup.hint-mcp-alarm-mode") });
   const curHint = (settings.ai && settings.ai.promptMcpHint) || 'auto';
   for (const m of HINT_MODES) {
     const opt = el('option', '', { value: m.id, text: m.label });
@@ -76,7 +77,7 @@ export async function aiSetupDialog({ canCopyPrompt = false, onCopyPrompt, onPro
   hintSel.addEventListener('change', async () => {
     try {
       await setSettings({ ai: { promptMcpHint: hintSel.value } });
-      toast('已更新提示词 MCP 提醒设置', { ms: 1600 });
+      toast(uiText("ai_setup.updated-hint-mcp-alarm-settings"), { ms: 1600 });
     } catch (e) {
       toast(String(e), { error: true });
     }
@@ -84,7 +85,7 @@ export async function aiSetupDialog({ canCopyPrompt = false, onCopyPrompt, onPro
   hintRow.append(hintSel);
 
   const namesTitle = el('div', 'ai-names-title', {
-    text: '自定义 AI 工具在批注卡片中的显示名（留空使用工具默认名称）：',
+    text: uiText("ai_setup.custom-ai-tool-display-name-in-the"),
   });
   const namesGrid = el('div', 'ai-names-grid');
   const curNames = (settings.ai && settings.ai.agentNames) || {};
@@ -109,7 +110,7 @@ export async function aiSetupDialog({ canCopyPrompt = false, onCopyPrompt, onPro
     namesGrid.append(item);
   }
   const namesFoot = el('div', 'ai-names-foot');
-  const saveNamesBtn = el('button', 'ai-mini-btn primary', { type: 'button', 'data-ai-act': 'save-names', text: '保存显示名' });
+  const saveNamesBtn = el('button', 'ai-mini-btn primary', { type: 'button', 'data-ai-act': 'save-names', text: uiText("ai_setup.save-display-name") });
   const saveNames = async () => {
     const agentNames = {};
     for (const [id, inp] of nameInputs) {
@@ -117,7 +118,7 @@ export async function aiSetupDialog({ canCopyPrompt = false, onCopyPrompt, onPro
     }
     try {
       await setSettings({ ai: { agentNames } });
-      toast('已保存 AI 作者显示名', { ms: 1600 });
+      toast(uiText("ai_setup.saved-ai-author-display-name"), { ms: 1600 });
     } catch (e) {
       toast(String(e), { error: true });
     }
@@ -137,12 +138,12 @@ export async function aiSetupDialog({ canCopyPrompt = false, onCopyPrompt, onPro
 
   // 其他零配置协作方式摘要
   const ways = el('details', 'ai-ways-sec');
-  ways.append(el('summary', 'ai-adv-summary', { text: '零配置协作方式：复制为提示词 / 审阅文件 / 命令行' }));
+  ways.append(el('summary', 'ai-adv-summary', { text: uiText("ai_setup.zero-configure-collaboration-copy-as-a-reminder") }));
   const cards = el('div', 'ai-guide-cards');
   for (const [h, desc] of [
-    ['1. 复制为提示词（Ctrl+Shift+C）', '把待处理批注按「必改 → 修改建议 → 提问 → 其他意见 → 全文意见」整理成结构化清单，直接粘贴给任意 AI 工具。配置 MCP 后会自动提醒 AI 调工具回复与解决。'],
-    ['2. 审阅文件双向同步（.review.md）', '在批注栏点「审阅文件 ▾ → 生成审阅文件」，对 AI 说「按 <文件名>.review.md 修改」。AI 勾选 [x] 并写下「处理说明：…」后会自动同步回批注线程。'],
-    ['3. 命令行 postil review 与 postil mcp', '终端可执行 postil review <文件> 输出提示词，或 postil mcp 启动 stdio MCP 服务，不启动界面即可集成到脚本与 Agent。'],
+    [uiText("ai_setup.1-duplicate-as-a-reminder-ctrl-shift"), uiText("ai_setup.set-up-a-structured-list-of-comments")],
+    [uiText("ai_setup.2-two-way-synchronization-of-reading-documents"), uiText("ai_setup.in-the-comment-column-revise-the-file")],
+    [uiText("ai_setup.command-line-postil-review-with-postil-mcp"), uiText("ai_setup.terminals-can-execute-postil-review-output-prompts")],
   ]) {
     const card = el('div', 'ai-guide-card');
     card.append(el('div', 'ai-guide-card-t', { text: h }), el('p', 'ai-guide-card-p', { text: desc }));
@@ -157,7 +158,7 @@ export async function aiSetupDialog({ canCopyPrompt = false, onCopyPrompt, onPro
   let alive = true;
 
   cmdCopy.addEventListener('click', () => {
-    if (report && report.mcpCommand) copyText(report.mcpCommand, '已复制 MCP 启动命令');
+    if (report && report.mcpCommand) copyText(report.mcpCommand, uiText("ai_setup.copied-mcp-startup-command"));
   });
 
   function hidePreview() {
@@ -172,20 +173,20 @@ export async function aiSetupDialog({ canCopyPrompt = false, onCopyPrompt, onPro
     const isInstall = pv.action === 'install';
     const head = el('div', 'ai-diff-head');
     head.append(
-      el('div', 'ai-diff-title', { text: `${isInstall ? '预览写入' : '预览移除'}：${pv.toolName}` }),
+      el('div', 'ai-diff-title', { text: `${isInstall ? uiText("ai_setup.preview-writing") : uiText("ai_setup.preview-remove")}：${pv.toolName}` }),
       el('code', 'ai-diff-path', { text: pv.configPath }),
     );
     const note = el('div', 'ai-diff-note', {
       text: !pv.changed
-        ? '配置文件已是目标状态，无需修改。'
+        ? uiText("ai_setup.the-profile-is-already-in-target-status")
         : pv.exists
-          ? '确认后将先在同目录自动备份原配置文件（.postil-bak-时间戳），再原子替换，保留其余配置项与注释。'
-          : '目标配置文件尚未存在，确认后将新建文件。',
+          ? uiText("ai_setup.after-confirmation-the-original-configuration-file-postil")
+          : uiText("ai_setup.the-target-profile-does-not-yet-exist"),
     });
 
-    const diffView = el('div', 'ai-diff-view', { role: 'region', 'aria-label': '配置差异预览' });
+    const diffView = el('div', 'ai-diff-view', { role: 'region', 'aria-label': uiText("ai_setup.configure-variance-preview") });
     if (!pv.diff || !pv.diff.length) {
-      diffView.append(el('div', 'ai-diff-empty', { text: '（无行级变更）' }));
+      diffView.append(el('div', 'ai-diff-empty', { text: uiText("ai_setup.no-step-change") }));
     } else {
       for (const line of pv.diff) {
         const row = el('div', `ai-diff-line ${line.kind}`);
@@ -201,12 +202,12 @@ export async function aiSetupDialog({ canCopyPrompt = false, onCopyPrompt, onPro
     }
 
     const foot = el('div', 'ai-diff-foot');
-    const cancelBtn = el('button', 'ai-mini-btn', { type: 'button', 'data-ai-act': 'cancel-preview', text: '返回' });
+    const cancelBtn = el('button', 'ai-mini-btn', { type: 'button', 'data-ai-act': 'cancel-preview', text: uiText("ai_setup.back") });
     cancelBtn.addEventListener('click', hidePreview);
     const applyBtn = el('button', `ai-mini-btn ${isInstall ? 'primary' : 'danger'}`, {
       type: 'button',
       'data-ai-act': 'confirm-apply',
-      text: isInstall ? '确认备份并写入' : '确认备份并移除',
+      text: isInstall ? uiText("ai_setup.confirm-backup-and-write") : uiText("ai_setup.confirm-backup-and-remove"),
     });
     if (!pv.changed) applyBtn.disabled = true;
     applyBtn.addEventListener('click', async () => {
@@ -219,11 +220,11 @@ export async function aiSetupDialog({ canCopyPrompt = false, onCopyPrompt, onPro
           expectHash: pv.expectHash,
         });
         if (!alive) return;
-        const bakHint = res.backupPath ? '（已自动备份原配置）' : '';
+        const bakHint = res.backupPath ? uiText("ai_setup.auto-backed-original-configuration") : '';
         toast(
           isInstall
-            ? `已为 ${pv.toolName} 配置 Postil MCP${bakHint}`
-            : `已从 ${pv.toolName} 移除 Postil MCP${bakHint}`,
+            ? uiText("ai_setup.configured-postil-mcp-for-1-2", pv.toolName, bakHint)
+            : uiText("ai_setup.remove-postil-mcp-2-from-1", pv.toolName, bakHint),
           { ms: 3200 },
         );
         hidePreview();
@@ -265,7 +266,7 @@ export async function aiSetupDialog({ canCopyPrompt = false, onCopyPrompt, onPro
       head.append(
         ico,
         el('span', 'ai-tool-name', { text: t.name }),
-        el('span', `ai-badge ${t.installed ? 'det' : 'undet'}`, { text: t.installed ? '已检测到' : '未检测到' }),
+        el('span', `ai-badge ${t.installed ? 'det' : 'undet'}`, { text: t.installed ? uiText("ai_setup.detected") : uiText("ai_setup.not-detected") }),
         el('span', `ai-badge st-${t.status}`, { text: STATUS_LABELS[t.status] || t.status }),
       );
       const meta = el('div', 'ai-tool-meta');
@@ -273,42 +274,42 @@ export async function aiSetupDialog({ canCopyPrompt = false, onCopyPrompt, onPro
       if (t.docNote) meta.append(el('span', 'ai-tool-note', { text: t.docNote }));
       left.append(head, meta);
       if (t.error) {
-        left.append(el('div', 'ai-tool-err', { text: `${t.error}（为免覆盖已禁止写入）` }));
+        left.append(el('div', 'ai-tool-err', { text: uiText("ai_setup.1-write-free-to-override", t.error) }));
       } else if (['stale', 'disabled_stale'].includes(t.status) && t.currentCommand) {
-        left.append(el('div', 'ai-tool-warn', { text: `当前指向旧路径：${t.currentCommand}` }));
+        left.append(el('div', 'ai-tool-warn', { text: uiText("ai_setup.current-pointing-to-old-path-1", t.currentCommand) }));
       }
       if (t.cliCommand) {
         const cli = el('div', 'ai-tool-cli');
         cli.append(
-          el('span', 'ai-tool-cli-label', { text: '官方 CLI：' }),
+          el('span', 'ai-tool-cli-label', { text: uiText("ai_setup.official-cli") }),
           el('code', 'ai-tool-cli-code', { text: t.cliCommand }),
         );
-        const cp = el('button', 'ai-link-btn', { type: 'button', 'data-ai-act': 'copy-cli', text: '复制' });
-        cp.addEventListener('click', () => copyText(t.cliCommand, `已复制 ${t.name} 配置命令`));
+        const cp = el('button', 'ai-link-btn', { type: 'button', 'data-ai-act': 'copy-cli', text: uiText("ai_setup.copy") });
+        cp.addEventListener('click', () => copyText(t.cliCommand, uiText("ai_setup.copied-1-configuration-command", t.name)));
         cli.append(cp);
         left.append(cli);
       }
 
       const acts = el('div', 'ai-tool-acts');
       if (t.status === 'error') {
-        const b = el('button', 'ai-mini-btn', { type: 'button', text: '无法写入', disabled: 'true' });
+        const b = el('button', 'ai-mini-btn', { type: 'button', text: uiText("ai_setup.unable-to-write"), disabled: 'true' });
         b.disabled = true;
         acts.append(b);
       } else if (['configured', 'disabled'].includes(t.status)) {
-        const rm = el('button', 'ai-mini-btn', { type: 'button', 'data-ai-act': 'preview-remove', text: '移除配置' });
+        const rm = el('button', 'ai-mini-btn', { type: 'button', 'data-ai-act': 'preview-remove', text: uiText("ai_setup.remove-configuration") });
         rm.addEventListener('click', () => openPreview(t.id, 'remove'));
         acts.append(rm);
       } else if (['stale', 'disabled_stale'].includes(t.status)) {
-        const up = el('button', 'ai-mini-btn primary', { type: 'button', 'data-ai-act': 'preview-install', text: '更新路径' });
+        const up = el('button', 'ai-mini-btn primary', { type: 'button', 'data-ai-act': 'preview-install', text: uiText("ai_setup.update-path") });
         up.addEventListener('click', () => openPreview(t.id, 'install'));
-        const rm = el('button', 'ai-mini-btn', { type: 'button', 'data-ai-act': 'preview-remove', text: '移除' });
+        const rm = el('button', 'ai-mini-btn', { type: 'button', 'data-ai-act': 'preview-remove', text: uiText("ai_setup.remove") });
         rm.addEventListener('click', () => openPreview(t.id, 'remove'));
         acts.append(up, rm);
       } else {
         const add = el('button', `ai-mini-btn${t.installed ? ' primary' : ''}`, {
           type: 'button',
           'data-ai-act': 'preview-install',
-          text: '配置 MCP',
+          text: uiText("ai_setup.configure-mcp"),
         });
         add.addEventListener('click', () => openPreview(t.id, 'install'));
         acts.append(add);
@@ -326,7 +327,7 @@ export async function aiSetupDialog({ canCopyPrompt = false, onCopyPrompt, onPro
       renderTools(report);
     } catch (e) {
       if (!alive) return;
-      toolsBox.replaceChildren(el('div', 'ai-tool-err', { text: `检测本机 AI 工具失败：${e}` }));
+      toolsBox.replaceChildren(el('div', 'ai-tool-err', { text: uiText("ai_setup.failed-to-detect-local-ai-tool-1", e) }));
     }
   }
 
@@ -334,13 +335,13 @@ export async function aiSetupDialog({ canCopyPrompt = false, onCopyPrompt, onPro
   loadStatus();
 
   const buttons = [];
-  if (canCopyPrompt) buttons.push({ id: 'copy', label: '复制当前批注为提示词' });
-  buttons.push({ id: 'cli', label: '命令行模板与确认…' }, { id: 'tpl', label: '编辑提示词模板…' });
-  buttons.push({ id: 'ok', label: '关闭', primary: true });
+  if (canCopyPrompt) buttons.push({ id: 'copy', label: uiText("ai_setup.copy-the-current-comment-as-a-reminder") });
+  buttons.push({ id: 'cli', label: uiText("ai_setup.command-template-and-confirmation") }, { id: 'tpl', label: uiText("ai_setup.edit-phrasing-template") });
+  buttons.push({ id: 'ok', label: uiText("ai_cli.close"), primary: true });
 
   const r = await ask({
     kind: 'ai-setup',
-    title: '配置 AI 工具',
+    title: uiText("ai_setup.configure-ai-tools"),
     wide: true,
     body: wrap,
     buttons,

@@ -2,9 +2,11 @@
 // 卡片：类型图标、作者、优先级、时间、原文引用（列表里、原文变了、失去定位时）、正文、修改建议、线程、处理结果、操作。
 // 键盘（F4-08）：卡片获得焦点时 R 回复、E 解决（已解决的重新打开）、Delete 删除、Enter 跳到原文；
 // 输入框里 Ctrl+Enter 提交、Esc 取消
+import { t as uiText } from './i18n.js';
 import { el, toast } from './util.js';
 import { showMenu } from './menu.js';
 import { settings } from './settings.js';
+import { matchesShortcut, shortcutFor, shortcutHint } from './shortcuts.js';
 import { KINDS, PRIORITIES, authorName } from './comments.js';
 
 export const ICON = {
@@ -91,16 +93,16 @@ const fullAt = (iso) => {
 export function targetLabel(c) {
   const an = c.anchor || {};
   const e = an.element;
-  if (c.scope === 'document') return '全文意见';
-  if (e && e.type === 'table-cell') return e.row === 0 ? `表头第 ${e.col + 1} 列` : `表格第 ${e.row} 行第 ${e.col + 1} 列`;
-  if (e && e.type === 'mermaid-node') return `图表节点 ${e.id}`;
-  if (e && e.type === 'mermaid-edge') return ('图表连线 ' + (e.id || '')).trimEnd();
+  if (c.scope === 'document') return uiText("cards.document-comment");
+  if (e && e.type === 'table-cell') return e.row === 0 ? uiText("cards.table-header-column-1", e.col + 1) : uiText("cards.table-1-row-2-column", e.row, e.col + 1);
+  if (e && e.type === 'mermaid-node') return uiText("cards.chart-node-1", e.id);
+  if (e && e.type === 'mermaid-edge') return (uiText("cards.chart-connect") + (e.id || '')).trimEnd();
   if (e) {
     const [chart, role] = (e.type || '').split('-');
-    const name = { mermaid: 'Mermaid', dot: 'Graphviz', markmap: '思维导图', echarts: 'ECharts', plantuml: 'PlantUML' }[chart];
-    if (name) return name + ({ node: '节点', edge: '连线', data: '数据项', label: '标签' }[role] || '元素') + (e.id ? ' ' + e.id : '');
+    const name = { mermaid: 'Mermaid', dot: 'Graphviz', markmap: uiText("cards.mindchart"), echarts: 'ECharts', plantuml: 'PlantUML' }[chart];
+    if (name) return name + ({ node: uiText("cards.nodes"), edge: uiText("cards.connect"), data: uiText("cards.data-entry"), label: uiText("cards.tabs") }[role] || uiText("cards.elements")) + (e.id ? ' ' + e.id : '');
   }
-  if (c.scope === 'block') return '整块';
+  if (c.scope === 'block') return uiText("anchor.whole-block");
   return '';
 }
 
@@ -128,22 +130,22 @@ function authorEl(a, fallback = '') {
 function lineLabel(c) {
   const an = c.anchor || {};
   if (!an.line) return '';
-  return an.endLine && an.endLine !== an.line ? `第 ${an.line}–${an.endLine} 行` : `第 ${an.line} 行`;
+  return an.endLine && an.endLine !== an.line ? uiText("cards.line-1-2", an.line, an.endLine) : uiText("cards.line-1", an.line);
 }
 
 /** 复制一条批注：给人看、也能直接贴给 AI */
 export function cardText(c) {
   const an = c.anchor || {};
-  const head = [c.priority ? `[${PRIORITIES[c.priority]}]` : '', KINDS[c.kind] || '评论', lineLabel(c), an.heading ? `（${an.heading}）` : '', targetLabel(c)]
+  const head = [c.priority ? `[${PRIORITIES[c.priority]}]` : '', KINDS[c.kind] || uiText("cards.comment"), lineLabel(c), an.heading ? `（${an.heading}）` : '', targetLabel(c)]
     .filter(Boolean).join(' ');
   const out = [head];
-  if (an.quote && c.scope !== 'document') out.push(`原文：${an.quote}`);
-  if (c.kind === 'suggestion' && c.suggestion) out.push(`改为：${c.suggestion.replace}`);
+  if (an.quote && c.scope !== 'document') out.push(uiText("cards.original-language-1", an.quote));
+  if (c.kind === 'suggestion' && c.suggestion) out.push(uiText("cards.was-replaced-by-1", c.suggestion.replace));
   (c.thread || []).forEach((m, i) => {
     if (!m.body && i === 0) return;
     out.push(`${i ? '  ↳ ' : ''}${displayAuthorName(m.author, '')}：${m.body}`);
   });
-  if (c.status === 'resolved') out.push(`（已解决${c.resolution && c.resolution.note ? '：' + c.resolution.note : ''}）`);
+  if (c.status === 'resolved') out.push(uiText("cards.settled-1", c.resolution && c.resolution.note ? '：' + c.resolution.note : ''));
   return out.join('\n');
 }
 
@@ -159,15 +161,15 @@ export function cardEl(cm, c, { variant = 'rail', active = false } = {}) {
   const ed = cm.editing && cm.editing.id === c.id ? cm.editing : null;
   const box = el('div', `cmt-card k-${c.kind || 'comment'}${c.priority ? ' p-' + c.priority : ''}${active ? ' active' : ''}` +
     `${c.status === 'resolved' ? ' resolved' : ''}${changed ? ' changed' : ''}${lost ? ' lost' : ''} v-${variant}`,
-  { 'data-id': c.id, tabindex: '0', role: 'article', 'aria-label': `${KINDS[c.kind] || '评论'}：${(c.thread && c.thread[0] && c.thread[0].body) || ''}` });
+  { 'data-id': c.id, tabindex: '0', role: 'article', 'aria-label': `${KINDS[c.kind] || uiText("cards.comment")}：${(c.thread && c.thread[0] && c.thread[0].body) || ''}` });
   const first = (c.thread && c.thread[0]) || { author: { name: '' }, body: '' };
   const head = el('div', 'cmt-head');
-  const ico = el('span', 'cmt-ico', { title: KINDS[c.kind] || '评论' });
+  const ico = el('span', 'cmt-ico', { title: KINDS[c.kind] || uiText("cards.comment") });
   ico.innerHTML = ICON[c.kind] || ICON.comment;
-  head.append(ico, authorEl(first.author, '（未知）'));
+  head.append(ico, authorEl(first.author, uiText("cards.unknown")));
   if (c.priority) head.append(el('span', 'cmt-prio', { text: PRIORITIES[c.priority] || c.priority }));
   head.append(el('span', 'cmt-time', { text: fmtAt(c.createdAt || first.at), title: fullAt(c.createdAt || first.at) }));
-  const more = el('button', 'cmt-more icon-btn', { type: 'button', 'data-act': 'more', title: '更多', 'aria-label': '更多' });
+  const more = el('button', 'cmt-more icon-btn', { type: 'button', 'data-act': 'more', title: uiText("cards.more"), 'aria-label': uiText("cards.more") });
   more.innerHTML = ICON.more;
   head.append(more);
   box.append(head);
@@ -181,28 +183,28 @@ export function cardEl(cm, c, { variant = 'rail', active = false } = {}) {
     else if (an.element && an.element.text) q.append(el('span', 'cmt-qtext', { text: an.element.text }));
     if (q.childNodes.length) box.append(q);
   }
-  if (ed && ed.mode === 'edit' && ed.mid === first.id) box.append(editor(cm, ed, first.body, '保存'));
+  if (ed && ed.mode === 'edit' && ed.mid === first.id) box.append(editor(cm, ed, first.body, uiText("ai_cli.save")));
   else if (first.body) box.append(el('div', 'cmt-body', { text: first.body }));
   if (c.kind === 'suggestion' && c.suggestion) {
     const s = el('div', 'cmt-sugg');
-    s.append(el('span', 'cmt-sugg-label', { text: '改为' }));
-    const ins = el('span', 'cmt-sugg-text', { text: c.suggestion.replace || '（删除这段文字）' });
+    s.append(el('span', 'cmt-sugg-label', { text: uiText("cards.was-replaced-by") }));
+    const ins = el('span', 'cmt-sugg-text', { text: c.suggestion.replace || uiText("cards.delete-this-text") });
     if (!c.suggestion.replace) ins.classList.add('empty');
     s.append(ins);
-    if (c.status !== 'resolved' && !lost) s.append(el('button', 'cmt-btn primary', { type: 'button', 'data-act': 'apply', text: '应用', title: '直接修改源码并标为已解决（可以撤销）' }));
+    if (c.status !== 'resolved' && !lost) s.append(el('button', 'cmt-btn primary', { type: 'button', 'data-act': 'apply', text: uiText("cards.apply"), title: uiText("cards.directly-modify-the-source-code-and-mark") }));
     box.append(s);
   }
   const replies = (c.thread || []).slice(1);
   if (replies.length) {
     const th = el('div', 'cmt-thread');
     // 没激活时只显示最后一条回复
-    if (replies.length > 1) th.append(el('div', 'cmt-more-replies', { text: `还有 ${replies.length - 1} 条回复` }));
+    if (replies.length > 1) th.append(el('div', 'cmt-more-replies', { text: uiText("cards.and-1-responses", replies.length - 1) }));
     replies.forEach((m, i) => {
       const mm = el('div', i < replies.length - 1 ? 'cmt-msg older' : 'cmt-msg');
       const mh = el('div', 'cmt-msg-head');
       mh.append(authorEl(m.author, ''), el('span', 'cmt-time', { text: fmtAt(m.at), title: fullAt(m.at) }));
       mm.append(mh);
-      if (ed && ed.mode === 'edit' && ed.mid === m.id) mm.append(editor(cm, ed, m.body, '保存'));
+      if (ed && ed.mode === 'edit' && ed.mid === m.id) mm.append(editor(cm, ed, m.body, uiText("ai_cli.save")));
       else mm.append(el('div', 'cmt-body', { text: m.body || '' }));
       th.append(mm);
     });
@@ -212,7 +214,7 @@ export function cardEl(cm, c, { variant = 'rail', active = false } = {}) {
     const res = c.resolution || {};
     const by = res.by ? displayAuthorName(res.by, '') : '';
     const line = el('div', 'cmt-resolved');
-    line.append(el('span', 'cmt-badge', { text: '已解决' }));
+    line.append(el('span', 'cmt-badge', { text: uiText("cards.solved") }));
     if (res.by && res.by.kind === 'agent') {
       const client = inferAgentClient(res.by);
       const ico = el('span', `cmt-agent-ico agent-${AGENT_ICONS[client] ? client : 'ai'}`, { 'aria-hidden': 'true' });
@@ -227,34 +229,34 @@ export function cardEl(cm, c, { variant = 'rail', active = false } = {}) {
     // 批注文件读不出来时不显示卡片，这里不会走到
   } else if (lost && c.status !== 'resolved' && !cm.v.gated) {
     const w = el('div', 'cmt-warn');
-    w.append(el('span', '', { text: '失去定位：原文已经找不到了' }));
-    w.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'reanchor', text: '重新指定位置', title: '先在正文里选中新的位置，再点这里' }));
+    w.append(el('span', '', { text: uiText("cards.lost-location-the-original-is-not-found") }));
+    w.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'reanchor', text: uiText("cards.reassign-location"), title: uiText("cards.first-pick-a-new-position-in-the") }));
     box.append(w);
   } else if (changed) {
     const w = el('div', 'cmt-warn');
-    w.append(el('span', '', { text: '原文已变化，可能已处理' }));
-    w.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'resolve', text: '解决' }));
+    w.append(el('span', '', { text: uiText("cards.original-language-changed-and-may-have-been") }));
+    w.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'resolve', text: uiText("cards.solve") }));
     box.append(w);
   }
   const acts = el('div', 'cmt-acts');
-  acts.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'reply', text: '回复', title: '回复 (R)' }));
-  if (c.status === 'resolved') acts.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'reopen', text: '重新打开', title: '重新打开 (E)' }));
-  else acts.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'resolve', text: '解决', title: '解决 (E)' }));
-  acts.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'delete', text: '删除', title: '删除 (Delete)' }));
-  acts.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'copy', text: '复制', title: '复制这条批注' }));
+  acts.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'reply', text: uiText("cards.reply"), title: uiText("cards.reply-2") }));
+  if (c.status === 'resolved') acts.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'reopen', text: uiText("cards.reopen"), title: uiText("cards.reopen-2") }));
+  else acts.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'resolve', text: uiText("cards.solve"), title: uiText("cards.resolve") }));
+  acts.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'delete', text: uiText("cards.delete"), title: uiText("cards.delete-2") }));
+  acts.append(el('button', 'cmt-btn', { type: 'button', 'data-act': 'copy', text: uiText("ai_setup.copy"), title: uiText("cards.copy-this-comment") }));
   box.append(acts);
-  if (ed && ed.mode === 'reply') box.append(editor(cm, ed, '', '回复'));
+  if (ed && ed.mode === 'reply') box.append(editor(cm, ed, '', uiText("cards.reply")));
   return box;
 }
 
 /** 回复、编辑的输入框；正在输入的内容记在 cm.editing.text，卡片重画后接着显示 */
 function editor(cm, ed, value, label) {
   const w = el('div', 'cmt-editor');
-  const ta = el('textarea', 'cmt-input', { rows: '2', placeholder: ed.mode === 'reply' ? '回复…（Ctrl+Enter 发送）' : '', 'aria-label': label, spellcheck: 'false' });
+  const ta = el('textarea', 'cmt-input', { rows: '2', placeholder: ed.mode === 'reply' ? uiText("cards.reply-ctrl-enter") : '', 'aria-label': label, spellcheck: 'false' });
   ta.value = ed.text ?? value ?? '';
   ta.addEventListener('input', () => { ed.text = ta.value; autosize(ta); });
   const row = el('div', 'cmt-editor-row');
-  row.append(el('span', 'cmt-hint', { text: 'Ctrl+Enter' }), el('button', 'cmt-btn', { type: 'button', 'data-act': 'cancel', text: '取消' }),
+  row.append(el('span', 'cmt-hint', { text: shortcutHint('submitComment') }), el('button', 'cmt-btn', { type: 'button', 'data-act': 'cancel', text: uiText("ai_cli.cancel") }),
     el('button', 'cmt-btn primary', { type: 'button', 'data-act': 'send', text: label }));
   w.append(ta, row);
   requestAnimationFrame(() => autosize(ta));
@@ -293,17 +295,17 @@ export function bindCards(box, getCm) {
     if (!cm || !card || e.isComposing || e.keyCode === 229) return;
     const id = card.dataset.id;
     if (e.target.matches('textarea')) {
-      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); e.stopPropagation(); act(cm, id, 'send', e.target, card); }
+      if (matchesShortcut('submitComment', e)) { e.preventDefault(); e.stopPropagation(); act(cm, id, 'send', e.target, card); }
       else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); act(cm, id, 'cancel', e.target, card); }
       return;
     }
-    if (e.target !== card || e.ctrlKey || e.metaKey || e.altKey) return;
-    const k = e.key.toLowerCase();
+    if (e.target !== card) return;
+    const command = shortcutFor(e, ['card']);
     let a = null;
-    if (k === 'r') a = 'reply';
-    else if (k === 'e') a = cm.byId(id)?.status === 'resolved' ? 'reopen' : 'resolve';
-    else if (e.key === 'Delete') a = 'delete';
-    else if (e.key === 'Enter') { e.preventDefault(); cm.activate(id, { scroll: true, focus: true }); return; }
+    if (command === 'replyComment') a = 'reply';
+    else if (command === 'resolveComment') a = cm.byId(id)?.status === 'resolved' ? 'reopen' : 'resolve';
+    else if (command === 'deleteComment') a = 'delete';
+    else if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); cm.activate(id, { scroll: true, focus: true }); return; }
     if (!a) return;
     e.preventDefault();
     e.stopPropagation();
@@ -337,7 +339,7 @@ async function act(cm, id, a, src, card) {
       const ed = cm.editing;
       const text = String((card.querySelector('.cmt-input') || {}).value ?? (ed && ed.text) ?? '').trim();
       if (!ed || ed.id !== id) return;
-      if (!text) { toast(ed.mode === 'reply' ? '回复不能为空' : '内容不能为空'); return; }
+      if (!text) { toast(ed.mode === 'reply' ? uiText("cards.reply-cannot-be-empty") : uiText("cards.content-cannot-be-empty")); return; }
       const ok = ed.mode === 'reply' ? await cm.reply(id, text) : await cm.edit(id, ed.mid, text);
       if (ok) { cm.editing = null; cm.activate(id, { scroll: false, focus: true }); }
       return;
@@ -355,7 +357,7 @@ async function act(cm, id, a, src, card) {
       return;
     }
     case 'copy':
-      navigator.clipboard.writeText(cardText(c)).then(() => toast('已复制批注', { ms: 1400 }), () => toast('复制失败', { error: true }));
+      navigator.clipboard.writeText(cardText(c)).then(() => toast(uiText("cards.copied-comment"), { ms: 1400 }), () => toast(uiText("ai_setup.copy-failed"), { error: true }));
       return;
     case 'apply': await cm.applySuggestion(id); return;
     case 'reanchor': return reanchor(cm, c);
@@ -380,14 +382,14 @@ function focusEditor(cm, id) {
 async function reanchor(cm, c) {
   const sel = window.getSelection();
   if (!sel || sel.isCollapsed || !sel.rangeCount || !cm.v.content.contains(sel.getRangeAt(0).commonAncestorContainer)) {
-    toast('先在正文里选中新的位置，再点“重新指定位置”', { ms: 4000 });
+    toast(uiText("cards.first-select-a-new-position-in-the"), { ms: 4000 });
     return;
   }
   const r = cm.anchorForRange(sel.getRangeAt(0));
-  if (!r || r.error) { toast(r && r.error ? r.error : '选中的地方没有正文文字', { error: !!(r && r.error) }); return; }
+  if (!r || r.error) { toast(r && r.error ? r.error : uiText("cards.there-is-no-text-in-the-selected"), { error: !!(r && r.error) }); return; }
   if (await cm.reanchor(c.id, r.anchor, 'range')) {
     sel.removeAllRanges();
-    toast('已重新指定位置', { ms: 1400 });
+    toast(uiText("cards.reassigned"), { ms: 1400 });
     cm.activate(c.id, { scroll: false });
   }
 }
@@ -396,12 +398,12 @@ function moreMenu(cm, c, btn) {
   const mine = (m) => m && m.author && m.author.kind !== 'agent' && m.author.name === authorName();
   const first = c.thread && c.thread[0];
   const items = [];
-  if (mine(first)) items.push({ label: '编辑', action: () => act(cm, c.id, 'edit', { dataset: { mid: first.id } }) });
+  if (mine(first)) items.push({ label: uiText("cards.edit"), action: () => act(cm, c.id, 'edit', { dataset: { mid: first.id } }) });
   const last = c.thread && c.thread.length > 1 ? c.thread[c.thread.length - 1] : null;
-  if (mine(last)) items.push({ label: '编辑最后一条回复', action: () => act(cm, c.id, 'edit', { dataset: { mid: last.id } }) });
-  items.push({ label: '复制', action: () => act(cm, c.id, 'copy') });
-  if (c.scope !== 'document') items.push({ label: '重新指定位置（用选中的文字）', action: () => reanchor(cm, c) });
-  items.push({ sep: true }, { title: '类型' });
+  if (mine(last)) items.push({ label: uiText("cards.edit-last-reply"), action: () => act(cm, c.id, 'edit', { dataset: { mid: last.id } }) });
+  items.push({ label: uiText("ai_setup.copy"), action: () => act(cm, c.id, 'copy') });
+  if (c.scope !== 'document') items.push({ label: uiText("cards.reassign-location-with-selected-text"), action: () => reanchor(cm, c) });
+  items.push({ sep: true }, { title: uiText("cards.type") });
   for (const [k, label] of Object.entries(KINDS)) {
     if (k === 'suggestion' && c.scope !== 'range' && c.kind !== 'suggestion') continue;
     items.push({
@@ -409,9 +411,9 @@ function moreMenu(cm, c, btn) {
       action: () => cm.patch(c.id, k === 'suggestion' && !c.suggestion ? { kind: k, suggestion: { replace: (c.anchor && c.anchor.quote) || '' } } : { kind: k }),
     });
   }
-  items.push({ sep: true }, { title: '优先级' });
+  items.push({ sep: true }, { title: uiText("cards.priority") });
   for (const [k, label] of Object.entries(PRIORITIES)) items.push({ label, checked: c.priority === k, action: () => cm.patch(c.id, { priority: k }) });
-  items.push({ label: '不设', checked: !c.priority, action: () => cm.patch(c.id, { priority: null }) });
+  items.push({ label: uiText("cards.do-not-set"), checked: !c.priority, action: () => cm.patch(c.id, { priority: null }) });
   const r = btn && btn.getBoundingClientRect ? btn.getBoundingClientRect() : null;
   showMenu(items, r ? { x: r.right - 180, y: r.bottom + 4 } : { x: innerWidth / 2, y: innerHeight / 3 });
 }
