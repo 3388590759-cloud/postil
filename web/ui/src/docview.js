@@ -6,7 +6,7 @@ import { diagnosticText, t as uiText } from './i18n.js';
 import { invoke, log } from './ipc.js';
 import { el, esc, basename, dirname, debounce, toast, visibleText, linkTip, openDetails } from './util.js';
 import { documentAnchor, markdownHeadings, renderDocument, updatePlainTableRows, toLocalPath, splitHash, slugify } from './render.js';
-import { renderMermaidBlocks, diagramActions } from './mermaid.js';
+import { renderMermaidBlocks, diagramActions, preloadMermaid } from './mermaid.js';
 import { elementAt } from './composer.js';
 import { diagramAction } from './health.js';
 import { LineMap, flash } from './linemap.js';
@@ -718,6 +718,13 @@ export class DocView {
     }
     this.stale = false;
     this.renderMs = performance.now() - t0;
+    if (window.__postil.bootMs == null && !this.el.dataset.loaded && this.visible() &&
+        this.tab.mode === 'read' && !this.tab.line && this.tab.jump == null &&
+        !this.tab.anchor && !this.tab.mcpHeading && !this.tab.mcpCommentId) {
+      const diagram = this.content.querySelector('.mermaid-block[data-line]:not([data-chart])');
+      // 源码行只用于快速判断开头是否有图，避免为预载同步测量布局。
+      if (diagram && Number(diagram.dataset.line) <= 24 && !diagram.closest('details:not([open])')) preloadMermaid();
+    }
     this.afterContent();
     this.refreshCost = performance.now() - t0;
     // 命令行 文件:行号（从 1 开始）优先于记住的阅读位置

@@ -1,10 +1,14 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="postil" data-scheme="light">
+<html lang="zh-CN" data-theme="postil" data-scheme="light" data-initial-paint>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Postil</title>
 <link rel="icon" href="data:,">
+<style>
+html[data-initial-paint] body { animation: initial-paint-fallback 2700ms step-end; }
+@keyframes initial-paint-fallback { from { visibility: hidden; } to { visibility: visible; } }
+</style>
 <link rel="stylesheet" href="vendor/katex/katex.min.css">
 <link rel="stylesheet" href="themes/fonts.css">
 <link rel="stylesheet" href="themes/base.css">

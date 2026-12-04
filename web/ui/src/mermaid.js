@@ -8,6 +8,8 @@ import { renderChart } from './charts.js';
 import { customCssActive, diagramThemeKey, enableCustomCss } from './appearance.js';
 
 let loading = null;
+let preloadRequested = false;
+const MERMAID_SCRIPT = 'vendor/mermaid.min.js';
 let configKey = '';
 let seq = 0;
 let chain = Promise.resolve();
@@ -29,12 +31,23 @@ const HEX_COLOR = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
 let palette;
 let colorContext;
 
+/** 首屏只提前取本地脚本，图块进入绘制范围后再执行。 */
+export function preloadMermaid() {
+  if (preloadRequested || loading || window.mermaid) return;
+  preloadRequested = true;
+  const link = document.createElement('link');
+  link.rel = 'preload';
+  link.as = 'script';
+  link.href = MERMAID_SCRIPT;
+  document.head.append(link);
+}
+
 function load() {
   if (window.mermaid) return Promise.resolve(window.mermaid);
   if (!loading) {
     loading = new Promise((resolve, reject) => {
       const s = document.createElement('script');
-      s.src = 'vendor/mermaid.min.js';
+      s.src = MERMAID_SCRIPT;
       s.onload = () => resolve(window.mermaid);
       s.onerror = () => { loading = null; reject(new Error(uiText("mermaid.could-not-load-mermaid-library"))); };
       document.head.appendChild(s);

@@ -1,6 +1,6 @@
 {
   "name": "postil",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "description": "Read and resolve local Postil document comments through its MCP server.",
   "author": { "name": "Postil" },
   "license": "GPL-3.0-only",

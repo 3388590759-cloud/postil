@@ -1651,11 +1651,12 @@ async function boot() {
     mgr.changed(true);
   }
   readyResolve();
-  // 首屏渲染好再显示窗口，避免白屏闪烁；最多等 1.5 秒
+  // 先准备首屏布局，再显示原生窗口；窗口显示后才绘制正文，避免先给隐藏窗口分配瓦片。
   const v = activeView();
   if (v) await Promise.race([v.loading, new Promise((r) => setTimeout(r, 1500))]);
   await new Promise((r) => requestAnimationFrame(() => r()));
   await invoke('show_window');
+  document.documentElement.removeAttribute('data-initial-paint');
   window.__postil.bootMs = performance.now() - t0;
   // 空闲时预先加载编辑器，第一次切到源码时不用等
   const idle = window.requestIdleCallback || ((f) => setTimeout(f, 800));
@@ -1767,6 +1768,7 @@ window.__postil = {
 };
 
 boot().catch((e) => {
+  document.documentElement.removeAttribute('data-initial-paint');
   report(e);
   invoke('show_window').catch(() => {});
 });
