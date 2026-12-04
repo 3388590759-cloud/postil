@@ -1,0 +1,70 @@
+name: 缺陷报告 · Bug report
+description: Postil 出现错误或与说明不符 · Something in Postil is broken or does not match the docs
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先升级到 [最新版本](https://github.com/3388590759-cloud/postil/releases)，并搜索是否已有相同的 Issue。安全问题请按 [安全策略](https://github.com/3388590759-cloud/postil/blob/main/.github/SECURITY.md) 私下报告。请不要上传含有敏感信息的文档。
+        Please update to the [latest release](https://github.com/3388590759-cloud/postil/releases) and search existing issues first. Report security issues privately as described in the [security policy](https://github.com/3388590759-cloud/postil/blob/main/.github/SECURITY.md). Do not upload documents with sensitive content.
+  - type: input
+    id: version
+    attributes:
+      label: Postil 版本 · Version
+      description: 在「帮助 → 关于」查看 · See Help → About
+      placeholder: "0.9.3"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: 安装方式 · Installation
+      options:
+        - 安装版 · Installer
+        - 便携版 · Portable
+        - 从源码构建 · Built from source
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows 版本 · Windows version
+      description: 在「设置 → 系统 → 系统信息」查看 · See Settings → System → About
+      placeholder: "Windows 11 23H2 (x64)"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 · Steps to reproduce
+      description: 尽量提供能复现问题的最小 Markdown 样例 · A minimal Markdown sample helps a lot
+      placeholder: |
+        1. 打开含有……的文档 · Open a document with ...
+        2. 点击…… · Click ...
+        3. 看到…… · See ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果 · Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果 · Actual behavior
+      description: 可以附上截图 · Screenshots are welcome
+    validations:
+      required: true
+  - type: textarea
+    id: crash
+    attributes:
+      label: 本地崩溃报告 · Local crash report
+      description: 如果 Postil 异常退出过，在「帮助 → 本地崩溃报告」复制内容粘贴到这里。报告不含文档正文、路径和批注。 · If Postil crashed, copy the content of Help → Local crash report here. It contains no document text, paths or comments.
+      render: json
+  - type: textarea
+    id: context
+    attributes:
+      label: 其他信息 · Additional context
+      description: 例如使用的 AI 工具、批注存储模式、主题、是否在工作区中打开 · For example the AI tool, comment storage mode, theme, or whether a workspace is open
