@@ -22,6 +22,7 @@ import time
 import traceback
 import zlib
 from pathlib import Path
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from driver import SAMPLES, ROOT, Postil, wait_for  # noqa: E402
@@ -638,7 +639,7 @@ def t_gate(app: Postil, doc: str):
     page.evaluate("(p) => { const m = window.__postil.mgr; m.close(m.byPath(p).id, { record: false }); }", p)
 
 
-@case("链接：锚点跳转后 Alt+← / Alt+→ 回退前进；悬停显示去向；危险协议拒绝打开")
+@case("链接：页内锚点与历史、普通和含井号的相对路径、危险协议拦截")
 def t_links(app: Postil, doc: str):
     page = next(iter(app.windows(1).values()))
     activate(page, doc)
@@ -664,23 +665,41 @@ def t_links(app: Postil, doc: str):
     assert href, "ms-msdt 链接被净化掉了，无法测试"
     page.click(".doc.active a[href^='ms-msdt']")
     wait_for(lambda: "出于安全考虑" in page.evaluate("() => document.getElementById('toast').textContent"), what="危险协议提示")
+    page.click(".doc.active a[href='other.md']")
+    Postil.wait_loaded(page, "other.md")
     # 跨文档锚点，目标在收起的 <details> 里：首次打开和再次打开都展开折叠块、标题进入视口并闪一下
-    tgt = write_doc("anchor-target.md", "\n".join(["# 锚点目标", ""] + filler("前文", 20) + [
+    target_name = "附件#归档/锚点#目标%.md"
+    target_url = quote(target_name)
+    tgt = write_doc(target_name, "\n".join(["# 锚点目标", ""] + filler("前文", 20) + [
         "<details>", "<summary>折叠的一节</summary>", "", "## 藏起来的标题", "", "折叠里的正文。", "", "</details>", ""] + filler("后文", 10)))
-    src = write_doc("anchor-src.md", "# 锚点来源\n\n[去折叠里的标题](anchor-target.md#藏起来的标题)\n")
+    same_dir = write_doc("附件#1.md", "# 同目录附件\n")
+    src = write_doc("anchor-src.md", f"# 锚点来源\n\n[去折叠里的标题]({target_url}#藏起来的标题)\n\n"
+                    f"[仅打开目标]({target_url})\n\n[同目录附件]({quote(Path(same_dir).name)})\n")
     hid = "[id='藏起来的标题']"
     shown = "(s) => { const h = document.querySelector('.doc.active ' + s); return !!h && !!h.closest('details')?.open && h.classList.contains('postil-flash'); }"
     app.send(src)
     Postil.wait_loaded(page, "anchor-src.md")
+    existing_tabs = page.locator("#tabs .tab").count()
     for what in ("首次打开", "再次打开"):
-        page.click(".doc.active a[href^='anchor-target.md']")
-        Postil.wait_loaded(page, "anchor-target.md")
+        page.get_by_role("link", name="去折叠里的标题", exact=True).click()
+        Postil.wait_loaded(page, Path(tgt).name)
         wait_for(lambda: page.evaluate(shown, hid), what=f"{what}：展开折叠块并闪一下")
         wait_for(lambda: in_view(page, hid), what=f"{what}：标题进入视口")
         # 收起、去掉闪烁，回到来源文档再点一次
         page.evaluate("(s) => { const h = document.querySelector('.doc.active ' + s); h.classList.remove('postil-flash'); h.closest('details').open = false; }", hid)
         activate(page, src)
-    page.evaluate("(ps) => { const m = window.__postil.mgr; for (const p of ps) m.close(m.byPath(p).id, { record: false }); }", [src, tgt])
+    page.get_by_role("link", name="仅打开目标", exact=True).click()
+    Postil.wait_loaded(page, Path(tgt).name)
+    assert page.locator("#tabs .tab").count() == existing_tabs + 1
+    activate(page, src)
+    page.get_by_role("link", name="同目录附件", exact=True).click()
+    Postil.wait_loaded(page, Path(same_dir).name)
+    assert page.evaluate("""async () => {
+      const { isDocPath } = await import('./src/docview.js');
+      return isDocPath('普通.md') && !isDocPath('附件.md#1.pdf');
+    }""")
+    page.evaluate("(ps) => { const m = window.__postil.mgr; for (const p of ps) m.close(m.byPath(p).id, { record: false }); }",
+                  [src, tgt, same_dir, str(WORK / "docs" / "other.md")])
     return f"锚点位于 {y_anchor:.0f}px"
 
 

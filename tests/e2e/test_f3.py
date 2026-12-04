@@ -1838,36 +1838,61 @@ PERF_TYPE = r"""async (n) => { const ed = window.__postil.mgr.active().view.edit
   out.sort((a, b) => a - b); return { p50: out[Math.floor(n / 2)], p95: out[Math.floor(n * 0.95)], max: out[n - 1] }; }"""
 
 
-@case("性能：1MB 文档每输入一个字符 ≤ 16ms；100KB 文档停止输入后 ≤ 300ms 更新预览")
-def t_perf(app: Postil):
+@case("性能：1MB 文档每输入一个字符 P95 ≤ 16ms")
+def t_perf_source(app: Postil):
     page = main_page(app)
     p = write_text("perf-1mb.md", perf_doc(1024 * 1024, "一兆"))
     open_doc(app, page, p, "source")
     put(page, 5000, 0)
     r = page.evaluate(PERF_TYPE, 60)
     METRICS["1MB 文档：输入一个字符（ms，P50 / P95 / 最大）"] = [round(r["p50"], 2), round(r["p95"], 2), round(r["max"], 2)]
+    close_doc(page, p)
     assert r["p95"] <= 16, r
-    close_doc(page, p)
-    p = write_text("perf-100kb.md", perf_doc(100 * 1024, "十万"))
-    open_doc(app, page, p, "split")
-    put(page, 400, 0)
-    res = []
-    for k in range(5):
-        # 连续输入 5 个字（间隔 40ms），从最后一个字起计时到预览更新完
-        r2 = page.evaluate("""async () => { const v = window.__postil.mgr.active().view, ed = v.editor; const s = v.renderSeq;
-          for (let i = 0; i < 5; i++) { ed.replaceSelection('字', 'input.type'); if (i < 4) await new Promise((r) => setTimeout(r, 40)); }
-          const t0 = performance.now();
-          while (v.renderSeq === s && performance.now() - t0 < 3000) await new Promise((r) => setTimeout(r, 2));
-          return { ms: performance.now() - t0, n: v.renderSeq - s }; }""")
-        assert r2["n"] == 1, ("连续输入时不应逐字刷新", r2)
-        res.append(r2["ms"])
-        time.sleep(0.2)
-    res.sort()
-    METRICS["100KB 文档：停止输入到预览更新（ms，中位 / 最大）"] = [round(res[2]), round(res[-1])]
-    METRICS["100KB 文档：一次预览增量刷新（ms）"] = round(Postil.active(page)["renderMs"])
-    assert res[-1] <= 300, res
-    close_doc(page, p)
-    return f"输入 P95 {r['p95']:.1f}ms，预览更新 {res[2]:.0f}ms"
+    return f"输入 P95 {r['p95']:.1f}ms"
+
+
+@case("性能：100KB 文档的普通输入和列表结构变化分别在 ≤ 300ms 内更新预览")
+def t_perf_split(app: Postil):
+    page = main_page(app)
+    source = perf_doc(100 * 1024, "十万")
+    edit_line = 400
+    assert source.splitlines()[edit_line].startswith("- ")
+    following_line = source.splitlines().index("## 十万 55") + 2
+    cases = {}
+    for title, col, expected_tag in (("列表转段落", 0, "P"), ("保留列表", 6, "UL")):
+        p = write_text(f"perf-100kb-{col}.md", source)
+        open_doc(app, page, p, "split")
+        put(page, edit_line, col)
+        res = []
+        for k in range(5):
+            # 连续输入 5 个字（间隔 40ms），从最后一个字起计时到预览更新完
+            r = page.evaluate("""async ([line, nextLine]) => {
+              const v = window.__postil.mgr.active().view, ed = v.editor, seq = v.renderSeq;
+              const edited = `[data-line="${line}"]`, unchanged = `p[data-line="${nextLine}"]`;
+              const nextParagraph = v.content.querySelector(unchanged);
+              for (let i = 0; i < 5; i++) {
+                ed.replaceSelection('字', 'input.type');
+                if (i < 4) await new Promise(r => setTimeout(r, 40));
+              }
+              const t0 = performance.now();
+              while (v.renderSeq === seq && performance.now() - t0 < 3000) await new Promise(r => setTimeout(r, 2));
+              const ms = performance.now() - t0;
+              const block = v.content.querySelector(edited);
+              return {ms, count: v.renderSeq - seq, tag: block?.tagName, text: block?.textContent,
+                      reused: !!nextParagraph && v.content.querySelector(unchanged) === nextParagraph};
+            }""", [edit_line, following_line])
+            assert r["count"] == 1, ("连续输入时只刷新一次", title, r)
+            assert r["tag"] == expected_tag and "字" * ((k + 1) * 5) in r["text"], (title, r)
+            assert r["reused"], ("未改动的后一节正文应复用原节点", title, r)
+            res.append(r["ms"])
+            time.sleep(0.2)
+        cases[title] = res
+        close_doc(page, p)
+    METRICS["100KB 文档：停止输入到预览更新（ms，首轮 / 中位 / 最大）"] = {
+        title: [round(values[0]), round(sorted(values)[2]), round(max(values))] for title, values in cases.items()
+    }
+    assert all(max(values) <= 300 for values in cases.values()), cases
+    return "，".join(f"{title}首轮 {values[0]:.0f}ms" for title, values in cases.items())
 
 
 @case("进程空闲时：日志里没有前端错误")
@@ -1898,7 +1923,7 @@ def main():
         for t in (t_gbk_crlf, t_keep_format, t_conflict, t_merge_auto, t_merge_conflicts, t_merge_edges,
                   t_merge_save_review, t_merge_ui_review, t_merge_raw_review,
                   t_unmappable, t_convert, t_close_prompt, t_split, t_replace,
-                  t_autosave, t_readonly, t_windows, t_goto, t_perf, t_crash, t_orphans, t_no_errors):
+                  t_autosave, t_readonly, t_windows, t_goto, t_perf_source, t_perf_split, t_crash, t_orphans, t_no_errors):
             if not app.alive():
                 app.launch()
                 main_page_after_restart(app)

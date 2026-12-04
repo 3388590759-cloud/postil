@@ -15,6 +15,7 @@ export class SplitSync {
     this.curRaf = 0;
     /** 预览里正在高亮的块 */
     this.curEl = null;
+    this.cursorHadClass = false;
     for (const ev of DRIVE_EVENTS) {
       view.read.addEventListener(ev, () => { this.driver = 'read'; }, { passive: true });
       // 编辑器的滚动容器在 .pane-source 里面，scroll 事件不冒泡，用捕获阶段收
@@ -72,13 +73,17 @@ export class SplitSync {
     if (el === this.curEl) return;
     this.clearCursor();
     if (el) {
+      this.cursorHadClass = el.hasAttribute('class');
       el.classList.add('cursor-block');
       this.curEl = el;
     }
   }
 
   clearCursor() {
-    if (this.curEl) this.curEl.classList.remove('cursor-block');
+    if (this.curEl) {
+      this.curEl.classList.remove('cursor-block');
+      if (!this.cursorHadClass && this.curEl.getAttribute('class') === '') this.curEl.removeAttribute('class');
+    }
     this.curEl = null;
   }
 

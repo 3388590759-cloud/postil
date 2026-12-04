@@ -65,13 +65,18 @@
 .doc.hide-changes .pane-read [data-follow-kind] { box-shadow: none !important; }
 
 /* 界面字号与文档自身的缩放独立。工具栏使用可增长的行高，窄窗口允许横向滚动。 */
-html { --tabbar-h: calc(38px * var(--ui-scale)); --status-h: calc(26px * var(--ui-scale)); }
+:root { --tabbar-h: calc(38px * var(--ui-scale)); --status-h: calc(26px * var(--ui-scale)); }
 #tabbar { font-size: calc(12.5px * var(--ui-scale)); align-items: center; }
 .tab { height: calc(31px * var(--ui-scale)); }
 #modes, #export-btn, #statusbar, .menu-item, .menu-item .kbd, .menu-item .menu-note, .menu-label {
   font-size: calc(12px * var(--ui-scale));
 }
 #statusbar { overflow: auto hidden; white-space: nowrap; }
+#statusbar .sb-item { height: calc(20px * var(--ui-scale)); line-height: calc(20px * var(--ui-scale)); }
+#statusbar .sb-badge {
+  height: calc(18px * var(--ui-scale)); line-height: calc(18px * var(--ui-scale));
+  font-size: calc(11.5px * var(--ui-scale));
+}
 #modes button, #export-btn { min-height: calc(25px * var(--ui-scale)); }
 .dlg-title { font-size: calc(15px * var(--ui-scale)); }
 .dlg-msg, .dlg-btn, .dlg-input { font-size: calc(13px * var(--ui-scale)); }

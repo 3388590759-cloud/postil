@@ -21,10 +21,10 @@ Postil 是一个跨平台的 Markdown 阅读器，带源码编辑、分屏预览
 
 - **安装版** 下载对应版本的 `Postil-Setup_V<版本>.exe`。默认仅为当前用户安装，可选为所有用户安装。选择为所有用户安装时会请求管理员授权。缺少 WebView2 时安装器会运行微软的 Evergreen 引导程序，需要联网下载运行时。安装结束后可打开 Windows 的默认应用设置，为 `.md` 等格式选择 Postil。
 - **便携版** 解压 `Postil-Portable_V<版本>.zip` 后运行 `Postil\postil.exe`。缺少 WebView2 时可从微软下载运行时。手动覆盖更新前先退出 Postil，保留 `portable` 标记和 `data\`。 [Microsoft WebView2 下载](https://developer.microsoft.com/microsoft-edge/webview2/#download-section)
-- **签名与放行** V0.9.1 的 EXE 尚无 Windows 发布者签名。如出现 SmartScreen 提示，先确认文件来自有权访问的 Postil Release，并用 PowerShell `Get-FileHash -Algorithm SHA256 -LiteralPath '<文件>'` 核对发布说明中的 SHA-256。确认一致后可以选择「更多信息 → 仍要运行」。如下载文件被标记为阻止，也可以针对该文件在「属性 → 常规」勾选「解除锁定」。 [Postil Releases](https://github.com/3388590759-cloud/postil/releases)
+- **签名与放行** V0.9.2 的 EXE 尚无 Windows 发布者签名。如出现 SmartScreen 提示，先确认文件来自有权访问的 Postil Release，并用 PowerShell `Get-FileHash -Algorithm SHA256 -LiteralPath '<文件>'` 核对发布说明中的 SHA-256。确认一致后可以选择「更多信息 → 仍要运行」。如下载文件被标记为阻止，也可以针对该文件在「属性 → 常规」勾选「解除锁定」。 [Postil Releases](https://github.com/3388590759-cloud/postil/releases)
 - **应用内更新** 「帮助 → 检查更新」可立即检查。默认在启动满 24 小时后检查一次，可在「设置 → 通用」切换为仅手动检查或关闭。选择「更新并重启」后，应用会验证发布签名和安装包摘要，保存并恢复窗口与标签。有未保存的编辑时会提示先保存。
 - **任务栏最近文件** Windows 启用系统最近项时，右键单击任务栏上的 Postil 图标，可重新打开近期读过的文件。
-- **私有发布** V0.9.1 的附件限获授权的 GitHub 账号访问。用 Windows 版 GitHub CLI 登录有权访问仓库的账号，再在「设置 → 通用」勾选「使用本机 GitHub CLI 登录访问私有发布」。若 `gh.exe` 安装在 `%ProgramFiles%\GitHub CLI` 之外，在同一页填写该程序的绝对路径。也可以在浏览器登录后手动下载。本版 Gitee 镜像留空。 [GitHub CLI 登录](https://cli.github.com/manual/gh_auth_login) · [V0.9.1 Release](https://github.com/3388590759-cloud/postil/releases/tag/v0.9.1)
+- **私有发布** V0.9.2 的附件限获授权的 GitHub 账号访问。用 Windows 版 GitHub CLI 登录有权访问仓库的账号，再在「设置 → 通用」勾选「使用本机 GitHub CLI 登录访问私有发布」。若 `gh.exe` 安装在 `%ProgramFiles%\GitHub CLI` 之外，在同一页填写该程序的绝对路径。也可以在浏览器登录后手动下载。本版 Gitee 镜像留空。 [GitHub CLI 登录](https://cli.github.com/manual/gh_auth_login) · [V0.9.2 Release](https://github.com/3388590759-cloud/postil/releases/tag/v0.9.2)
 
 ## 目录结构
 

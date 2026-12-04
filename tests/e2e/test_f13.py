@@ -484,6 +484,68 @@ def t_accessibility(app: Postil):
     page.evaluate("() => __postil.setSettings({appearance:{uiScale:100},general:{language:'system'}})")
 
 
+@case("F13-05 大字号下标签及状态栏文字完整，窄窗可操作缩放")
+def t_scaled_chrome(app: Postil):
+    page = next(iter(app.windows(1).values()))
+    doc = WORK / "长文件名用于验证大字号下的标签及状态栏.mdx"
+    doc.write_text("# 只读样例\n\n状态栏包含编码、只读徽章、跟随和缩放。\n", encoding="utf-8")
+    app.send(str(doc))
+    Postil.wait_loaded(page, doc.name)
+    assert page.locator("#tabs .tab").count() >= 2
+    cdp = page.context.new_cdp_session(page)
+    try:
+        for width in (520, 900):
+            cdp.send("Emulation.setDeviceMetricsOverride", {
+                "width": width, "height": 360, "deviceScaleFactor": 2, "mobile": False,
+            })
+            for percent in (100, 150, 200):
+                page.evaluate("uiScale => __postil.setSettings({appearance: {uiScale}})", percent)
+                report = page.evaluate("""() => {
+                  const tabs = document.querySelector('#tabs');
+                  const label = tabs.querySelector('.tab.active .tab-title');
+                  const status = document.querySelector('#statusbar');
+                  const fits = (el, parent) => {
+                    const range = document.createRange();
+                    range.selectNodeContents(el);
+                    const box = range.getBoundingClientRect();
+                    const top = parent.getBoundingClientRect().top + parent.clientTop;
+                    return el.textContent.length > 0 && box.top >= top - 1 &&
+                      box.bottom <= top + parent.clientHeight + 1;
+                  };
+                  return {
+                    width: innerWidth,
+                    rows: [document.querySelector('#tabbar').offsetHeight, status.offsetHeight],
+                    tab: fits(label, tabs),
+                    status: ['#sb-enc','#sb-ro','#sb-follow','#sb-zoom'].map(selector => {
+                      const item = status.querySelector(selector);
+                      item.scrollIntoView({block: 'nearest', inline: 'nearest'});
+                      return fits(item, status);
+                    }),
+                  };
+                }""")
+                assert report == {"width": width, "rows": [38 * percent // 100, 26 * percent // 100],
+                                  "tab": True, "status": [True] * 4}, (width, percent, report)
+
+        cdp.send("Emulation.setDeviceMetricsOverride", {
+            "width": 520, "height": 360, "deviceScaleFactor": 2, "mobile": False,
+        })
+        zoom = page.locator("#sb-zoom")
+        page.keyboard.press("Control+=")
+        assert zoom.inner_text() != "100%"
+        zoom.click()
+        assert zoom.inner_text() == "100%"
+        page.keyboard.press("Control+=")
+        assert zoom.inner_text() != "100%"
+        zoom.focus()
+        zoom.press("Enter")
+        assert zoom.inner_text() == "100%"
+    finally:
+        cdp.send("Emulation.clearDeviceMetricsOverride")
+        cdp.detach()
+        page.evaluate("() => __postil.setSettings({appearance: {uiScale: 100}})")
+        page.keyboard.press("Control+w")
+
+
 @case("F13-03 隐私设置阻止远程图片与外部链接，保留文档内容和本地图片")
 def t_privacy_controls(app: Postil):
     page = next(iter(app.windows(1).values()))
@@ -714,6 +776,7 @@ def main():
             t_graphical_settings_locale,
             t_shortcut_settings_palette,
             t_accessibility,
+            t_scaled_chrome,
             t_privacy_controls,
             t_fresh_with_file_arg_skips_welcome,
             t_no_errors,

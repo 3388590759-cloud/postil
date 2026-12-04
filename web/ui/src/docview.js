@@ -28,7 +28,7 @@ import { textFormat, TextControls } from './text-view.js';
 const { morphdom } = window.PostilV;
 
 const DOC_EXT = /\.(md|markdown|mdown|mkd|mkdn|mdx|mmd|mermaid|dot|gv|csv|tsv|json|ya?ml|log|txt|html)$/i;
-export const isDocPath = (p) => DOC_EXT.test(String(p).split(/[?#]/)[0]);
+export const isDocPath = (p) => DOC_EXT.test(String(p));
 
 /** 显示高度超过阅读区高度的这个比例的图表，提示点击看大图（F12-04） */
 const TALL_DIAGRAM = 0.7;
@@ -97,6 +97,40 @@ function keepNode(from, to) {
 }
 
 const nodeKey = (n) => (n.getAttribute && (n.getAttribute('data-key') || n.id)) || undefined;
+
+function plainPreviewBlock(node) {
+  if (node.nodeType === Node.TEXT_NODE) return !node.data.trim();
+  if (node.nodeType !== Node.ELEMENT_NODE || !node.hasAttribute('data-line') || nodeKey(node)) return false;
+  if (node.tagName === 'P') return node.childElementCount === 0;
+  return (node.tagName === 'UL' || node.tagName === 'OL') && [...node.children].every(
+    (item) => item.tagName === 'LI' && item.childElementCount === 0 && !nodeKey(item),
+  );
+}
+
+// 列表和段落相互转换时，morphdom 会跨过相邻章节去寻找同标签节点。局部替换无交互状态的块，保留前后的原节点。
+function updatePlainPreviewBlocks(content, box) {
+  if (content.childElementCount === box.childElementCount) return false;
+  const current = [...content.childNodes];
+  const next = [...box.childNodes];
+  let start = 0, currentEnd = current.length, nextEnd = next.length;
+  while (start < currentEnd && start < nextEnd && current[start].isEqualNode(next[start])) start++;
+  while (currentEnd > start && nextEnd > start && current[currentEnd - 1].isEqualNode(next[nextEnd - 1])) {
+    currentEnd--;
+    nextEnd--;
+  }
+  if (currentEnd === current.length) return false;
+  const oldBlocks = current.slice(start, currentEnd);
+  const newBlocks = next.slice(start, nextEnd);
+  if (!oldBlocks.every(plainPreviewBlock) || !newBlocks.every(plainPreviewBlock)) return false;
+  if (oldBlocks.some((node) => node.contains(document.activeElement))) return false;
+  const selection = window.getSelection();
+  if (selection && !selection.isCollapsed && oldBlocks.some((node) => selection.containsNode(node, true))) return false;
+  const replacement = document.createDocumentFragment();
+  for (const node of newBlocks) replacement.append(node);
+  for (const node of oldBlocks) node.remove();
+  content.insertBefore(replacement, current[currentEnd] ?? null);
+  return true;
+}
 
 export class DocView {
   /**
@@ -726,7 +760,7 @@ export class DocView {
   }
 
   /** 增量渲染：新内容和页面逐节点比对（morphdom），只改变化的部分；anchor 存在时按锚点块保持阅读位置（F6-02） */
-  update({ anchor = null, previous = null } = {}) {
+  update({ anchor = null, previous = null, splitEdit = false } = {}) {
     rememberWikiFolds(this);
     this.cancelRefresh();
     if (!this.data || this.error) { this.render(); return; }
@@ -744,7 +778,9 @@ export class DocView {
       this.clearFormatPreview();
       const box = document.createElement('article');
       box.append(renderDocument(this.text(), { kind: d.kind, lang: d.lang, baseDir: dirname(d.path), fragment: true }));
-      morphdom(this.content, box, { childrenOnly: true, getNodeKey: nodeKey, onBeforeElUpdated: keepNode });
+      if (!splitEdit || !updatePlainPreviewBlocks(this.content, box)) {
+        morphdom(this.content, box, { childrenOnly: true, getNodeKey: nodeKey, onBeforeElUpdated: keepNode });
+      }
     }
     this.stale = false;
     this.renderMs = performance.now() - t0;
@@ -974,7 +1010,10 @@ export class DocView {
     clearTimeout(this.editTimer);
     const wait = this.tab.mode === 'split' ? 80 :
       Math.max(80, REFRESH_MS - Math.ceil((this.refreshCost || 0) * 1.25) - 50);
-    this.editTimer = setTimeout(() => { this.editTimer = 0; this.update(); }, wait);
+    this.editTimer = setTimeout(() => {
+      this.editTimer = 0;
+      this.update({ splitEdit: this.tab.mode === 'split' && this.data?.kind === 'markdown' });
+    }, wait);
   }
 
   cancelRefresh() {
