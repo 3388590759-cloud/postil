@@ -1,6 +1,5 @@
 # Postil F5 MCP Server 设计文档
 
-> **对应需求**：`docs/需求/Postil-PRD.md` §4.2（F5 MCP Server）、§5 F5.3（F5-01～F5-05）、§6.2、§6.3、§7.1、§7.2、§8.4、§8.5、§8.6
 > **接口契约**：`contracts/mcp-v1.md`
 
 ---

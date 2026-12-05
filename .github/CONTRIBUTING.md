@@ -11,7 +11,7 @@
 - **使用问题和想法**发到 [讨论区](https://github.com/3388590759-cloud/postil/discussions)。
 - **缺陷**请用 Bug 模板提交 Issue，写清版本、复现步骤，并附上「帮助 → 本地崩溃报告」的内容（如有）。不要上传含有敏感信息的文档，可以用能复现问题的最小样例代替。
 - **安全问题**不要公开提交，按 [安全策略](SECURITY.md) 私下报告。
-- **较大的改动**（新功能、改数据格式、改目录结构）请先开 Issue 或讨论，确认方向后再动手。需求以 [PRD](../docs/需求/Postil-PRD.md) 为准。
+- **较大的改动**（新功能、改数据格式、改目录结构）请先开 Issue 或讨论，确认方向后再动手。
 
 ### 构建与测试
 
@@ -46,7 +46,7 @@ Thanks for helping improve Postil. Issues, discussions and pull requests are wel
 - **Questions and ideas** go to [Discussions](https://github.com/3388590759-cloud/postil/discussions).
 - **Bugs**: open an issue with the bug template. Include the version, steps to reproduce and, if there is one, the content of Help → Local crash report. Do not upload documents with sensitive content; a minimal sample that reproduces the problem is better.
 - **Security issues** must not be reported in public. Follow the [security policy](SECURITY.md).
-- **Larger changes** (new features, data format changes, layout changes): open an issue or discussion first so we can agree on the direction. The [PRD](../docs/需求/Postil-PRD.md) is the source of truth for requirements.
+- **Larger changes** (new features, data format changes, layout changes): open an issue or discussion first so we can agree on the direction.
 
 ### Build and test
 

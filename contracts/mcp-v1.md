@@ -1,6 +1,5 @@
 # Postil MCP Server 接口契约（v1）
 
-> **对应需求**：`docs/需求/Postil-PRD.md` F5.3（F5-01～F5-05）、§8.5、§8.6、§6.2、§6.3
 > **协议载体**：Model Context Protocol（MCP）over `stdio`（官方 Rust SDK `rmcp`），子命令 `postil mcp`
 
 ---

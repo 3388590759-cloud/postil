@@ -129,7 +129,7 @@ The front end has no bundling step: `web/ui/` is embedded into the EXE as is, so
 | `contracts/` | Public data formats: comment sidecar JSON Schema, inline comments, review files, MCP tools and security boundaries |
 | `tools/` | Build, packaging, release signing and vendor scripts, plus the Claude Code plugin |
 | `tests/` | `tests/e2e/` end-to-end tests that drive the real window through CDP with Playwright; `tests/samples/` test documents |
-| `docs/` | Docs in Chinese: requirements (PRD), designs, guides and review records |
+| `docs/` | Docs: module designs (Chinese), user guide, build and release (Chinese) |
 | `.github/` | Community files (contributing guide, security policy, code of conduct, issue and PR templates) and README images |
 
 ## Contributing

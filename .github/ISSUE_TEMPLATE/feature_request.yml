@@ -5,8 +5,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        想先聊聊想法，可以发到 [讨论区](https://github.com/3388590759-cloud/postil/discussions)。已规划的功能见 [PRD](https://github.com/3388590759-cloud/postil/blob/main/docs/需求/Postil-PRD.md) 的功能范围矩阵。
-        To talk an idea through first, use [Discussions](https://github.com/3388590759-cloud/postil/discussions). Planned features are listed in the scope matrix of the [PRD](https://github.com/3388590759-cloud/postil/blob/main/docs/需求/Postil-PRD.md) (Chinese).
+        想先聊聊想法，可以发到 [讨论区](https://github.com/3388590759-cloud/postil/discussions)。
+        To talk an idea through first, use [Discussions](https://github.com/3388590759-cloud/postil/discussions).
   - type: textarea
     id: problem
     attributes:

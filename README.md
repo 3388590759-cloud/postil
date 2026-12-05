@@ -129,7 +129,7 @@ cd host; cargo test         # 单元测试
 | `contracts/` | 对外的数据格式契约：旁路批注 JSON Schema、原文模式批注、审阅文件、MCP 工具与安全边界 |
 | `tools/` | 构建、打包、发布签名和第三方库生成脚本，以及 Claude Code 插件 |
 | `tests/` | 测试：`tests/e2e/` 端到端测试（Playwright 经 CDP 驱动真实窗口），`tests/samples/` 测试样本 |
-| `docs/` | 文档：需求（PRD）、方案、手册、问题记录 |
+| `docs/` | 文档：各模块设计方案、使用手册、构建与发布 |
 | `.github/` | 社区文件（贡献指南、安全策略、行为准则、Issue 与 PR 模板）和 README 用图 |
 | `release/` | 当前版本交付物（不入 git） |
 
