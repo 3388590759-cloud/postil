@@ -248,14 +248,19 @@ export class FindBar {
     const re = this.pattern();
     if (!v || !this.root || !re) { this.paint(); return; }
 
-    // 文字节点拼成一个字符串，匹配结果再映射回节点和偏移；匹配可以跨越行内元素（粗体、链接）
-    const nodes = [], starts = [], parts = [];
+    // 粗体和链接内外的文字可连续匹配，换行和图片两侧分别查找。
+    const nodes = [], starts = [], parts = [], sections = [];
     let len = 0;
-    const w = textWalker(this.root, SKIP);
+    const w = textWalker(this.root, SKIP, 'br,img');
     for (let n = w.nextNode(); n; n = w.nextNode()) {
+      if (n.nodeType === Node.ELEMENT_NODE) {
+        if (parts.length) sections.push(parts.join(''));
+        parts.length = 0;
+        continue;
+      }
       nodes.push(n); starts.push(len); parts.push(n.data); len += n.data.length;
     }
-    const text = parts.join('');
+    if (parts.length) sections.push(parts.join(''));
     const at = (pos, end) => {
       // 最后一个 start <= pos 的节点（end 为真时取 start < pos，让区间结尾落在前一个节点末尾）
       let lo = 0, hi = starts.length;
@@ -266,17 +271,21 @@ export class FindBar {
       const i = Math.max(0, lo - 1);
       return [nodes[i], pos - starts[i]];
     };
-    let m;
+    let offset = 0;
     this.capped = false;
-    while ((m = re.exec(text))) {
-      if (!m[0].length) { re.lastIndex++; continue; }
-      if (this.ranges.length >= LIMIT) { this.capped = true; break; }
-      const r = document.createRange();
-      const [sn, so] = at(m.index, false);
-      const [en, eo] = at(m.index + m[0].length, true);
-      r.setStart(sn, so);
-      r.setEnd(en, eo);
-      this.ranges.push(r);
+    for (const text of sections) {
+      for (const m of text.matchAll(re)) {
+        if (!m[0].length) continue;
+        if (this.ranges.length >= LIMIT) { this.capped = true; break; }
+        const r = document.createRange();
+        const [sn, so] = at(offset + m.index, false);
+        const [en, eo] = at(offset + m.index + m[0].length, true);
+        r.setStart(sn, so);
+        r.setEnd(en, eo);
+        this.ranges.push(r);
+      }
+      if (this.capped) break;
+      offset += text.length;
     }
     if (HL && this.ranges.length) CSS.highlights.set('postil-find', new Highlight(...this.ranges));
     if (!this.ranges.length) { this.paint(); return; }

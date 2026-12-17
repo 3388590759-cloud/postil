@@ -55,6 +55,12 @@ function renderInputs(path, text, issues) {
   }
   if (/\.(mmd|mermaid)$/i.test(path)) {
     diagrams.push({ line: 1, code: text.replace(/\r\n?/g, '\n') });
+  } else if (/\.ya?ml$/i.test(path)) {
+    try {
+      window.PostilV.loadYamlDocuments(text);
+    } catch (error) {
+      issues.push({ type: 'syntax', line: error.linePos?.[0]?.line ?? 1, message: error.message });
+    }
   } else if (/\.(md|markdown|mdown|mkd|mkdn|mdx)$/i.test(path)) {
     const lines = text.split(/\r\n?|\n/);
     const tokens = parseMarkdown(text);
@@ -67,6 +73,7 @@ function renderInputs(path, text, issues) {
       if (t.type === 'footnote_open' && t.meta.label) structure.footnotes.push(t.meta.label);
       if (t.type === 'html_block') {
         htmlLinks(t.content,line);
+        if (t.map && /^\s*<pre(?:\s|>)/i.test(t.content)) literalRanges.push(t.map);
         // markdown-it 将行首注释闭合符后的 Markdown 一并放进 HTML 块，保留这段可见文字的静态检查。
         if (t.content.trimStart().startsWith('<!--') && t.map) {
           const endLine = t.map[1];

@@ -58,11 +58,17 @@ export function splitHash(ref) {
   return i < 0 ? [ref, ''] : [ref.slice(0, i), ref.slice(i + 1)];
 }
 
+// 在解码之前分隔 URL，避免把文件名中的 %23、%25 当成分隔符。
+export function splitHref(ref) {
+  const [p, fragment] = splitHash(ref);
+  const i = p.indexOf('?');
+  return { path: i < 0 ? p : p.slice(0, i), query: i < 0 ? '' : p.slice(i), fragment };
+}
+
 function resourceUrl(src, baseDir) {
   if (!src) return src;
   if (/^(https?:|data:|blob:)/i.test(src)) return src;
-  const [p] = splitHash(src.split('?')[0]);
-  const local = toLocalPath(p, baseDir);
+  const local = toLocalPath(splitHref(src).path, baseDir);
   return local ? fileSrc(local) : src;
 }
 
@@ -211,16 +217,25 @@ function cellLong(src) {
 
 // 外部写入只改动普通表格单元格时，按现有行映射更新文本，保留其余行和阅读位置。
 // 带 Markdown 语法、HTML、增删行、列数变化或已有 DOM 与原文不符，交还完整渲染器。
-export function updatePlainTableRows(content, before, after) {
+export function updatePlainTableRows(content, before, after, visibleLine = 0) {
   if (!before || !before.includes('|') || before.includes('<')) return false;
   const old = before.split(/\r\n?|\n/), next = after.split(/\r\n?|\n/);
   if (old.length !== next.length) return false;
-  const edits = [];
+  const edits = [], changed = [];
   const literalRow = /^\|[\p{L}\p{N} |]*\|$/u;
   for (let i = 0; i < old.length; i++) {
     if (old[i] === next[i]) continue;
-    if (!literalRow.test(old[i]) || !literalRow.test(next[i]) || edits.length > 128) return false;
-    const row = content.querySelector(`table.cells > tbody > tr[data-line="${i}"]`);
+    if (!literalRow.test(old[i]) || !literalRow.test(next[i])) return false;
+    changed.push(i);
+  }
+  // 大批量更新一次索引全表，先处理视口附近的行。全部校验后在同一帧提交，避免部分刷新。
+  const rows = new Map();
+  if (changed.length > 3) {
+    for (const row of content.querySelectorAll('table.cells > tbody > tr[data-line]')) rows.set(Number(row.dataset.line), row);
+    changed.sort((a, b) => Math.abs(a - visibleLine) - Math.abs(b - visibleLine));
+  }
+  for (const i of changed) {
+    const row = rows.size ? rows.get(i) : content.querySelector(`table.cells > tbody > tr[data-line="${i}"]`);
     if (!row) return false;
     const a = old[i].slice(1,-1).split('|'), b = next[i].slice(1,-1).split('|');
     if (a.length !== b.length || a.length !== row.cells.length) return false;
@@ -458,9 +473,9 @@ const PURIFY_FRAGMENT = { ...PURIFY, RETURN_DOM_FRAGMENT: true };
 
 let md = null;
 
-export function parseMarkdown(text) {
+export function parseMarkdown(text, env = {}) {
   if (!md) md = createMd();
-  return md.parse(String(text || ''), {});
+  return md.parse(String(text || ''), env);
 }
 
 export function markdownHeadings(text) {

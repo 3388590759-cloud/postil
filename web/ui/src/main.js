@@ -24,10 +24,13 @@ import { Composer, elementAt } from './composer.js';
 import { diagramTargets } from './chart-elements.js';
 import { reviewMenu, openReview, templateDialog, storageMenu } from './handoff.js';
 import { runAi, manageTemplates } from './ai_cli.js';
+import { reviewChanges } from './ai-review.js';
+import { showWorkspace } from './workspace.js';
+import { msg, fail } from './review-tools.js';
 import { useReveal } from './filetree.js';
 import {
   copyRich, platformNames, readingSelection, platformCopyScope,
-  exportFigure, buildExportHtml, exportHtml, exportLongImage, exportPdf, exportDocx, printDocument,
+  exportFigure, buildExportHtml, exportHtml, exportPackage, exportLongImage, exportPdf, exportDocx, printDocument,
   useExportClipboard, usePrint, exportState,
 } from './export.js';
 import { shortcutsDialog, aiSetupDialog, aboutDialog, helpMenu } from './help.js';
@@ -973,6 +976,7 @@ function exportMenu(at = $('#export-btn'), opts = { align: 'right' }, v = active
     { label: uiText("main.copy-document-as-long-image"), kbd: shortcutHint('copyLongImage'), disabled: !doc, action: () => runCommand('copyLongImage') },
     { sep: true },
     { label: uiText("main.export-html"), note: uiText("main.single-file-offline"), disabled: !doc, action: () => runCommand('exportHtml') },
+    { label: msg('offline'), disabled: !doc, action: () => runCommand('exportPackage') },
     { label: uiText("main.export-word-document"), note: uiText("main.templates-available"), disabled: !doc, action: () => runCommand('exportDocx') },
     { label: uiText("main.export-pdf"), note: uiText("main.bookmarks"), disabled: !doc, action: () => runCommand('exportPdf') },
     { label: uiText("main.export-long-image-png"), disabled: !doc, action: () => runCommand('exportPng') },
@@ -1051,6 +1055,9 @@ function runCommand(name) {
     case 'docComment': { const v = activeView(); return v ? compose(v, { document: true }) : null; }
     case 'rail': return setRail(!cmtUi.railOpen);
     case 'commentList': return sidebar.showPanel('comments');
+    case 'reviewChanges': return reviewChanges(activeView()).catch(fail);
+    case 'workspaceTodos': return showWorkspace(mgr, 'todos').catch(fail);
+    case 'workspaceRefs': return showWorkspace(mgr, 'refs').catch(fail);
     case 'commentStorage': { const v = activeView(); return storageMenu(v && v.data ? v.cmts : null, $('#menu-btn'), { align: 'right' }); }
     case 'commentHistory': { const v = activeView(); return v && v.data ? v.cmts.openHistory() : null; }
     case 'author': return authorDialog();
@@ -1071,6 +1078,7 @@ function runCommand(name) {
     case 'copySectionImage': return exportLongImage(activeView(), { scope: 'section', dest: 'clipboard' }, exportHooks);
     case 'copyLongImage': return exportLongImage(activeView(), { scope: 'all', dest: 'clipboard' }, exportHooks);
     case 'exportHtml': return exportHtml(activeView(), {}, exportHooks);
+    case 'exportPackage': return exportPackage(activeView(), exportHooks).catch(fail);
     case 'exportDocx': return exportDocx(activeView(), null, exportHooks);
     case 'exportPdf': return exportPdf(activeView(), { configure: true }, exportHooks);
     case 'exportPng': return exportLongImage(activeView(), { scope: 'all', dest: 'file', configure: true }, exportHooks);
@@ -1193,6 +1201,8 @@ function mainMenu() {
   showMenu([
     { label: uiText("main.open-file"), kbd: shortcutHint('open'), action: () => runCommand('open') },
     { label: uiText("filetree.open-folder"), kbd: shortcutHint('openFolder'), note: uiText("filetree.set-as-workspace"), action: () => runCommand('openFolder') },
+    { label: msg('todos'), disabled: !mgr.workspace, action: () => runCommand('workspaceTodos') },
+    { label: msg('refs'), disabled: !mgr.workspace, action: () => runCommand('workspaceRefs') },
     { label: uiText("filetree.close-workspace"), note: mgr.workspace ? basename(mgr.workspace.replace(/[\\/]+$/, '')) : '', disabled: !mgr.workspace, action: () => runCommand('closeWorkspace') },
     { label: uiText("main.new-tab"), kbd: shortcutHint('newTab'), action: () => runCommand('newTab') },
     { label: uiText("main.new-window"), kbd: shortcutHint('newWindow'), action: () => runCommand('newWindow') },
@@ -1223,6 +1233,7 @@ function mainMenu() {
     { label: uiText("main.add-document-comment"), disabled: !doc, action: () => runCommand('docComment') },
     { label: uiText("main.comments-panel"), checked: cmtUi.railOpen, action: () => runCommand('rail') },
     { label: uiText("commentlist.comment-list"), action: () => runCommand('commentList') },
+    { label: msg('ai'), disabled: !doc, action: () => runCommand('reviewChanges') },
     { label: uiText("main.show-resolved-comments"), checked: cmtUi.status !== 'open', action: () => setStatus(cmtUi.status === 'open' ? 'all' : 'open') },
     { label: uiText("main.resolve-all-1", n && n.open ? `（${n.open}）` : ''), disabled: !n || !n.open, action: () => v.cmts.resolveAll() },
     { label: uiText("main.remove-all-settled-comments-1", n && n.resolved ? `（${n.resolved}）` : ''), disabled: !n || !n.resolved, action: () => v.cmts.deleteResolved() },

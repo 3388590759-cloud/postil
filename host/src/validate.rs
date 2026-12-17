@@ -394,6 +394,11 @@ fn scan_footnote_refs(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i + 2 < chars.len() {
+        // 成对跳过转义，偶数个反斜杠后的左括号仍是引用起点。
+        if chars[i] == '\\' {
+            i += 2;
+            continue;
+        }
         if chars[i] == '[' && chars[i + 1] == '^' {
             if let Some(rel) = chars[i + 2..].iter().position(|&c| c == ']') {
                 let end = i + 2 + rel;
@@ -504,7 +509,7 @@ pub fn validate_document(
     }).collect();
     let (kind, _, _) = crate::docs::kind_of(doc);
     if kind != "markdown" {
-        // JSON / YAML / 代码文件：仅 JSON 做语法校验
+        // YAML 由渲染器复用树状预览的解析器，JSON 由这里校验。
         let ext = doc.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         if ext == "json" {
             let body = text.strip_prefix('\u{FEFF}').unwrap_or(text);
@@ -885,6 +890,11 @@ flowchart LR
         assert!(!res.issues.iter().any(|i| i.message.contains("nope.md")), "{:?}", res.issues);
         assert!(!res.issues.iter().any(|i| i.message.contains("[^1]")), "{:?}", res.issues);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn escaped_footnotes_are_literal() {
+        assert_eq!(scan_footnote_refs(r"\[^skip] \\[^one] \\\[^skip] [^two]"), ["one", "two"]);
     }
 
     #[test]

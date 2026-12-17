@@ -5,6 +5,8 @@ import { ask } from './dialog.js';
 import { el, basename, toast } from './util.js';
 import { settings, setSettings } from './settings.js';
 import { writeClip } from './comments.js';
+import { beginReview, finishReview, reviewChanges } from './ai-review.js';
+import { button, fail, msg } from './review-tools.js';
 
 const builtin = [['claude', 'Claude Code'], ['codex', 'Codex'], ['gemini', 'Gemini CLI']];
 const custom = () => Object.entries(settings.ai?.commandTemplates || {}).filter(([, t]) => t && typeof t.name === 'string');
@@ -184,11 +186,12 @@ function panel(p) {
       log.classList.toggle('trimmed', trimmed);
       if (follow) result.scrollTop = result.scrollHeight;
     },
-    done(r, error) {
+    done(r, error, owner) {
       stop.hidden = true;
       close.hidden = false;
       state.textContent = error ? uiText("ai_cli.not-completed") : r.stopped ? uiText("ai_cli.stopped") : r.code === 0 ? uiText("ai_cli.completed") : uiText("ai_cli.exit-code") + (r.code ?? uiText("ai_cli.unknown"));
       if (error) { summary.textContent = String(error); return; }
+      if (owner?.aiReview?.items?.length) summary.append(button(msg('ai'), () => reviewChanges(owner), 'primary'));
       const removed = r.removed ? uiText("ai_cli.removed-and-recorded-in-history") + r.removed + uiText("ai_cli.article") : '';
       summary.append(el('p', '', { text: uiText("ai_cli.solved") + (r.resolved ?? uiText("ai_cli.unknown")) + ' / ' + p.count + uiText("ai_cli.notes") + removed + uiText("ai_cli.in-the-work-folder") + r.files.length + uiText("ai_cli.there-s-been-a-change-in-the") }));
       if (r.files.length) {
@@ -230,6 +233,9 @@ export async function runAi(cm) {
     const answer = p.trusted ? { ok: true, remember: false } : await confirm(p);
     if (!answer.ok) return;
     if (!valid()) throw new Error(uiText("ai_cli.document-has-changed-re-select-tool"));
+    const session = await beginReview(cm, true);
+    if (!valid()) throw new Error(uiText("ai_cli.document-has-changed-re-select-tool"));
+    cm.v.aiReview = session;
     const view = panel(p);
     active = p.id;
     pending = null;
@@ -237,8 +243,10 @@ export async function runAi(cm) {
     output.onmessage = chunks => view.append(chunks);
     try {
       const result = await invoke('ai_cli_start', { id: p.id, confirmed: !p.trusted, remember: answer.remember, output });
-      view.done(result);
+      await finishReview(session).catch(fail);
+      view.done(result, null, cm.v);
     } catch (e) { view.done(null, e); }
+    finally { session.running = false; }
   } catch (e) { toast(String(e), { error: true, ms: 6500 }); }
   finally {
     if (pending) await invoke('ai_cli_stop', { id: pending }).catch(() => {});

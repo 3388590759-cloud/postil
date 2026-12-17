@@ -42,6 +42,7 @@ mod validate;
 mod watch;
 mod welcome;
 mod wiki;
+mod workspace;
 mod wm;
 
 use std::sync::Arc;
@@ -224,6 +225,10 @@ fn run(paths: paths::Paths, key: String, lock: ipc::Lock, req: cli::OpenRequest,
             commands::tree_list,
             commands::tree_watch,
             commands::set_workspace,
+            workspace::workspace_files,
+            workspace::workspace_document,
+            workspace::export_conflicts,
+            workspace::export_package,
             wiki::wiki_resolve,
             wiki::wiki_lookup,
             wiki::wiki_changed_dirs,

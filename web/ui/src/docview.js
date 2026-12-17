@@ -5,7 +5,7 @@
 import { diagnosticText, t as uiText } from './i18n.js';
 import { invoke, log } from './ipc.js';
 import { el, esc, basename, dirname, debounce, toast, visibleText, linkTip, openDetails } from './util.js';
-import { documentAnchor, markdownHeadings, renderDocument, updatePlainTableRows, toLocalPath, splitHash, slugify } from './render.js';
+import { documentAnchor, markdownHeadings, renderDocument, updatePlainTableRows, toLocalPath, splitHref, slugify } from './render.js';
 import { renderMermaidBlocks, diagramActions, preloadMermaid } from './mermaid.js';
 import { elementAt } from './composer.js';
 import { diagramAction } from './health.js';
@@ -105,6 +105,50 @@ function plainPreviewBlock(node) {
   return (node.tagName === 'UL' || node.tagName === 'OL') && [...node.children].every(
     (item) => item.tagName === 'LI' && item.childElementCount === 0 && !nodeKey(item),
   );
+}
+
+// 连续输入时只解析空行之间的普通段落和紧凑列表。用旧片段校验边界，嵌套、跨块语法等仍走整篇解析。
+function patchParagraph(content, before, after, baseDir) {
+  if (!before || before.length < 16384 || before.includes('<')) return false;
+  const a = before.split(/\r\n?|\n/), b = after.split(/\r\n?|\n/);
+  if (a.length !== b.length) return false;
+  let start = 0, end = a.length;
+  while (start < end && a[start] === b[start]) start++;
+  if (start === end) return false;
+  while (a[end - 1] === b[end - 1]) end--;
+  while (start && a[start - 1]) start--;
+  while (end < a.length && a[end]) end++;
+  if (end - start > 32) return false;
+  const plain = /^(?:- )?[\p{L}\p{N}][\p{L}\p{N} ,，。！？、-]+$/u;
+  for (let i = start; i < end; i++) if (!plain.test(a[i]) || !plain.test(b[i])) return false;
+  const first = content.querySelector(`:scope > [data-line="${start}"]`);
+  if (!first) return false;
+  // Markdown 列表的行号区间包含末尾的空行，丢掉它会让旧节点校验失败。
+  let boundary = end;
+  while (boundary < a.length && !a[boundary]) boundary++;
+  function fragment(lines) {
+    const text = lines.slice(start, boundary).join('\n') + (boundary < lines.length ? '\n' : '');
+    const result = renderDocument(text, { kind: 'markdown', baseDir, fragment: true });
+    for (const node of result.querySelectorAll('[data-line]')) {
+      node.dataset.line = Number(node.dataset.line) + start;
+      if (node.dataset.lineEnd) node.dataset.lineEnd = Number(node.dataset.lineEnd) + start;
+    }
+    return result;
+  }
+  const old = fragment(a), next = fragment(b);
+  const range = document.createRange();
+  range.setStartBefore(first);
+  let cur = first;
+  for (const node of old.childNodes) {
+    if (!cur?.isEqualNode(node) || !plainPreviewBlock(node) || cur.contains(document.activeElement)) return false;
+    if (!window.getSelection().isCollapsed && window.getSelection().containsNode(cur, true)) return false;
+    range.setEndAfter(cur);
+    cur = cur.nextSibling;
+  }
+  if (![...next.childNodes].every(plainPreviewBlock)) return false;
+  range.deleteContents();
+  range.insertNode(next);
+  return true;
 }
 
 // 列表和段落相互转换时，morphdom 会跨过相邻章节去寻找同标签节点。局部替换无交互状态的块，保留前后的原节点。
@@ -781,7 +825,9 @@ export class DocView {
     this.sync.clearCursor();
     this.cmts.beforeMorph();
     if (format) this.renderFormat(format);
-    else if (d.kind !== 'markdown' || this.wikiReady || !updatePlainTableRows(this.content, previous, this.text())) {
+    else if (d.kind !== 'markdown' || this.wikiReady ||
+      !(updatePlainTableRows(this.content, previous ?? (splitEdit ? this.previewText : null), this.text(), this.tab.line)
+        || (splitEdit && patchParagraph(this.content, this.previewText, this.text(), dirname(d.path))))) {
       this.clearFormatPreview();
       const box = document.createElement('article');
       box.append(renderDocument(this.text(), { kind: d.kind, lang: d.lang, baseDir: dirname(d.path), fragment: true }));
@@ -808,6 +854,7 @@ export class DocView {
   }
 
   afterContent() {
+    this.previewText = this.data?.kind === 'markdown' && !this.gated ? this.text() : null;
     clearTimeout(this.wikiTimer);
     this.wikiPending = false;
     this.map.invalidate();
@@ -1684,7 +1731,9 @@ export class DocView {
       return;
     }
     // 没渲染的大文档、只看源码时还没刷新的阅读视图（stale）：按源码粗略统计
-    const text = this.gated || this.stale ? this.text() : visibleText(this.content, STATS_SKIP);
+    // 普通长表没有需要略过的元素，直接取正文，避免逐格跨 JS/DOM 边界遍历几万次。
+    const text = this.gated || this.stale ? this.text() :
+      this.content.querySelector(STATS_SKIP) ? visibleText(this.content, STATS_SKIP) : this.content.textContent;
     const cjk = (text.match(CJK_RE) || []).length;
     const words = (text.replace(CJK_RE, ' ').match(WORD_RE) || []).length;
     this.stats = { chars: cjk + words, minutes: Math.max(1, Math.round(cjk / 400 + words / 200)) };
@@ -1817,11 +1866,11 @@ export class DocView {
       invoke('open_uri', { url: href }).catch((err) => toast(String(err), { error: true }));
       return;
     }
-    const [p, h] = splitHash(href);
-    const local = toLocalPath(p, dirname(this.tab.path));
+    const { path, fragment } = splitHref(href);
+    const local = toLocalPath(path, dirname(this.tab.path));
     if (!local) { toast(uiText("docview.unsupported-links") + href, { error: true }); return; }
     if (isDocPath(local)) {
-      this.hooks.openDoc(local, h);
+      this.hooks.openDoc(local, fragment);
     } else {
       invoke('open_local', { path: local }).catch((err) => toast(String(err), { error: true }));
     }
@@ -1847,8 +1896,9 @@ export class DocView {
     try { tip = decodeURI(href); } catch { /* 保留原样 */ }
     if (href.startsWith('#')) tip = uiText("docview.page") + tip;
     else if (!/^(https?:|mailto:)/i.test(href) && !(URI_SCHEME.test(href) && !ABS_LOCAL.test(href))) {
-      const local = toLocalPath(splitHash(href)[0], dirname(this.tab.path));
-      if (local) tip = local + (splitHash(href)[1] ? '#' + splitHash(href)[1] : '');
+      const { path, query, fragment } = splitHref(href);
+      const local = toLocalPath(path, dirname(this.tab.path));
+      if (local) tip = local + query + (fragment ? '#' + fragment : '');
     }
     linkTip(tip);
   }

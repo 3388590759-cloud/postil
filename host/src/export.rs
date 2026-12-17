@@ -53,6 +53,7 @@ pub struct PdfLayout {
     pub logo: String,
     pub logo_position: String,
     pub attribution: bool,
+    pub relative_link_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -133,11 +134,17 @@ pub fn default_export_target(doc_path: &str, suffix: &str, ext: &str) -> (Option
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Markdown".into());
-    (dir, format!("{stem}{suffix}.{ext}"))
+    let name = format!("{stem}{suffix}.{ext}");
+    if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(&name)) {
+        return (dir, format!("{stem}{suffix}-export.{ext}"));
+    }
+    (dir, name)
 }
 
 pub fn check_export_target(source: &str, target: &Path) -> Result<(), String> {
-    if same_file::is_same_file(source, target).unwrap_or(false) {
+    if crate::util::path_key(source) == crate::util::path_key(&target.to_string_lossy())
+        || same_file::is_same_file(source, target).unwrap_or(false)
+    {
         return Err("导出目标不能覆盖原文".into());
     }
     Ok(())
@@ -595,6 +602,18 @@ fn pdf_margin_template(text: &str, layout: &PdfLayout, header: bool) -> String {
 {left}<div style="min-width:0;flex:1;text-align:{align};white-space:pre-wrap;overflow-wrap:anywhere">{formatted}</div>{right}</div>"#)
 }
 
+// 仅处理本次打印标记过的 Skia 链接注释。把临时协议名换成字符串外的空白，
+// 让阅读器相对于 PDF 的目录解析 URI，保持所有对象及交叉引用表的字节偏移。
+fn restore_relative_links(pdf: &mut [u8], id: &str) {
+    let marker = format!("/URI (postil-{id}:");
+    for line in pdf.split_mut(|b| *b == b'\n') {
+        if line.strip_prefix(marker.as_bytes()).is_some_and(|uri| uri.starts_with(b"./")) {
+            line[5..marker.len() - 1].fill(b' ');
+            line[marker.len() - 1] = b'(';
+        }
+    }
+}
+
 /// 导出 PDF（A4、自定义页眉页脚、带文档书签；旧版 WebView2 不支持书签参数时自动回退）
 pub async fn print_to_pdf<R: Runtime>(window: &WebviewWindow<R>, path: &str, layout: &PdfLayout) -> Result<PdfResult, String> {
     let header = pdf_margin_template(&layout.header, layout, true);
@@ -630,12 +649,16 @@ pub async fn print_to_pdf<R: Runtime>(window: &WebviewWindow<R>, path: &str, lay
         .ok_or("生成 PDF 失败：未返回数据")?
         .to_string();
     let dst = PathBuf::from(path);
+    let relative_link_id = layout.relative_link_id.clone();
     let bytes = tauri::async_runtime::spawn_blocking(move || -> Result<usize, String> {
-        let pdf = base64::engine::general_purpose::STANDARD
+        let mut pdf = base64::engine::general_purpose::STANDARD
             .decode(b64.as_bytes())
             .map_err(|e| format!("PDF Base64 解码失败：{e}"))?;
         if pdf.is_empty() {
             return Err("生成的 PDF 为空".into());
+        }
+        if let Some(id) = relative_link_id {
+            restore_relative_links(&mut pdf, &id);
         }
         crate::util::write_atomic(&dst, &pdf).map_err(|e| format!("写入 PDF 失败（文件可能被占用）：{e}"))?;
         Ok(pdf.len())
@@ -809,6 +832,30 @@ pub async fn capture_segments<R: Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pdf_relative_links_preserve_offsets_and_other_uris() {
+        let original = b"/URI (postil-abc:./../a%23b.md#part)>>\n/URI (https://example.org/)\n/URI (postil-xyz:./other.md)";
+        let mut pdf = *original;
+        restore_relative_links(&mut pdf, "abc");
+        assert_eq!(&pdf[..17], b"/URI            (");
+        assert_eq!(&pdf[17..], &original[17..]);
+    }
+
+    #[test]
+    fn html_export_keeps_source_and_aliases_distinct() {
+        assert_eq!(default_export_target("示例.HTML", "", "html").1, "示例-export.html");
+        assert_eq!(default_export_target("示例.md", "", "html").1, "示例.html");
+        let tmp = tempfile::tempdir().unwrap();
+        let doc = tmp.path().join("示例.md");
+        let alias = tmp.path().join("别名.html");
+        let source = doc.to_str().unwrap();
+        assert!(check_export_target(source, &doc).is_err());
+        assert!(check_export_target(source, &alias).is_ok());
+        std::fs::write(&doc, "原文").unwrap();
+        std::fs::hard_link(&doc, &alias).unwrap();
+        assert!(check_export_target(source, &alias).is_err());
+    }
 
     #[test]
     fn cf_html_utf8_byte_offsets() {

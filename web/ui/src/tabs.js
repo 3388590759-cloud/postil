@@ -60,6 +60,13 @@ export class TabManager {
     }, { passive: false });
     tabsEl.addEventListener('dblclick', (e) => { if (e.target === tabsEl) this.newTab(); });
     tabsEl.addEventListener('keydown', (e) => this.tabKey(e));
+    // 仅在标签栏收窄时重新定位，不干预用户横向滚动查看其他标签。
+    let width = tabsEl.clientWidth;
+    new ResizeObserver(() => {
+      const next = tabsEl.clientWidth;
+      if (next && next < width) this.active()?.el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      width = next;
+    }).observe(tabsEl);
   }
 
   cmd(name) { this.onCommand(name); }

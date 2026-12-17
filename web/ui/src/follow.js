@@ -190,6 +190,23 @@ function dice(a, b) {
   return (2 * inter) / (a.length - 1 + b.length - 1);
 }
 
+// 表格批量改值时，公共前后缀之间仍可能有几千个位置不变的行。
+// 只有首列唯一、原位置不变且其余改动也都是同结构的表格行，才省去整表指纹比对。
+function stableTableRow(before, after, line) {
+  const a = before.split(/\r\n?|\n/), b = after.split(/\r\n?|\n/);
+  const row = /^\|[\p{L}\p{N} |]*\|$/u;
+  const key = a[line]?.match(/^\|([^|]+)\|/)?.[0];
+  if (!key || !key.slice(1, -1).trim() || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (i !== line && (a[i].startsWith(key) || b[i].startsWith(key))) return false;
+    if (a[i] === b[i]) continue;
+    if (!row.test(a[i]) || !row.test(b[i])) return false;
+    const old = a[i].split('|'), next = b[i].split('|');
+    if (old.length !== next.length || old[1] !== next[1]) return false;
+  }
+  return true;
+}
+
 /**
  * 捕获当前阅读视图视口顶部的锚点块（以及紧邻的备用块和所属标题）。
  * next：即将载入的新全文（外部重载时传入）。视口顶部那一行不在改动范围内时只记必要字段（slim），恢复时按行号换算直接取块；
@@ -210,6 +227,9 @@ export function captureAnchor(view, next = null) {
   const shift = next == null ? null : lineShift(base, next);
   if (shift) {
     const p = describe(items, idx, sr, fo, true);
+    if (p.tag === 'TR' && !shift.delta && mapLine(shift, p.docLine) < 0 && stableTableRow(base, next, p.docLine)) {
+      return { atTop: false, primary: p, fallbackLine: p.line, shift: { head: Infinity }, fo, slim: true };
+    }
     if (mapLine(shift, p.docLine) >= 0) return { atTop: false, primary: p, backups: [], heading: null, fallbackLine: view.currentLine(), shift, fo, slim: true };
   }
   const primary = describe(items, idx, sr, fo);

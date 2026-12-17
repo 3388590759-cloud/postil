@@ -1,5 +1,5 @@
 //! F6 文件历史。每个文件保留一个当前正文，其余版本和阅读基准均以反向补丁保存。
-use crate::merge::{diff_lines, exact_lines, Edit};
+use crate::merge::{exact_lines, Edit};
 use crate::util::{fnv64, now_ms, path_key, write_atomic};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -22,6 +22,35 @@ struct Splice {
     start: usize,
     end: usize,
     text: String,
+}
+
+// 表格批量改值时，所有变化行若在另一版本均不存在，就没有跨行匹配的可能。
+// 按原行号生成连续区间，避免阅读基准和历史补丁各做一次大规模 Myers 搜索。
+fn diff_lines(a: &[&str], b: &[&str]) -> Vec<Edit> {
+    let general = || crate::merge::diff_lines(a, b);
+    if a.len() != b.len() || a.len() < 256 { return general(); }
+    let mut changed = Vec::new();
+    for i in 0..a.len() {
+        if a[i] == b[i] { continue; }
+        if !a[i].starts_with('|') || !b[i].starts_with('|') { return general(); }
+        changed.push(i);
+    }
+    if changed.len() < 64 { return general(); }
+    let old: std::collections::HashSet<_> = changed.iter().map(|&i| a[i]).collect();
+    let new: std::collections::HashSet<_> = changed.iter().map(|&i| b[i]).collect();
+    if a.iter().any(|line| new.contains(line)) || b.iter().any(|line| old.contains(line)) {
+        return general();
+    }
+    let mut edits: Vec<Edit> = Vec::new();
+    for i in changed {
+        if let Some(last) = edits.last_mut().filter(|e| e.base_end == i) {
+            last.base_end += 1;
+            last.side_end += 1;
+        } else {
+            edits.push(Edit { base_start: i, base_end: i + 1, side_start: i, side_end: i + 1 });
+        }
+    }
+    edits
 }
 
 // 字节区间只落在字符边界。单行内只保存变化的部分，多处不相邻的修改各存一段。
@@ -368,6 +397,21 @@ mod tests {
         for (a, b) in [("", old), (old, ""), ("a\r\nb", "a\nb\r")] {
             assert_eq!(restore(b, &patch(b, a)).unwrap(), a);
         }
+    }
+
+    #[test]
+    fn batch_table_changes_keep_unchanged_rows_and_roundtrip() {
+        let rows: Vec<_> = (0..3400).map(|n| format!("| {n} | 原值 |\r\n")).collect();
+        let a = rows.concat();
+        let b: String = rows.iter().enumerate().map(|(i, s)| {
+            if i % 2 == 0 { s.replace("原值", "新值") } else { s.clone() }
+        }).collect();
+        assert_eq!(edits(&a, &b).len(), 1700);
+        assert_eq!(restore(&b, &patch(&b, &a)).unwrap(), a);
+        let a = exact_lines(&a);
+        let mut moved = a.clone();
+        moved.rotate_right(1);
+        assert_eq!(diff_lines(&a, &moved), crate::merge::diff_lines(&a, &moved));
     }
 
     #[test]

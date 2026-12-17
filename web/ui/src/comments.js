@@ -18,6 +18,7 @@ import {
 import { Rail } from './rail.js';
 import { targetLabel } from './cards.js';
 import { commentMarkdown } from './comment-report.js';
+import { beginReview } from './ai-review.js';
 
 export const KINDS = { get comment() { return uiText("cards.comment"); }, get suggestion() { return uiText("comments.suggestion"); }, get question() { return uiText("comments.question"); } };
 export const PRIORITIES = { get must() { return uiText("comments.required"); }, get should() { return uiText("comments.suggested"); }, get could() { return uiText("comments.optional"); } };
@@ -1144,7 +1145,9 @@ export class Comments {
     }
     if (!r.count) { toast(uiText("comments.no-comments-to-process")); return r; }
     try {
+      const session = await beginReview(this).catch(e => { log('error', String(e)); return null; });
       await writeClip(r.text);
+      if (!this.v.aiReview?.running) this.v.aiReview = session;
     } catch (e) {
       log('error', uiText("comments.failed-to-copy-hint-1", e));
       toast(uiText("comments.copying-to-clipboard-failed-try-again"), { error: true });
@@ -1177,6 +1180,7 @@ export class Comments {
       return r === 'overwrite' ? this.writeReview({ force: true, asked: true }) : null;
     }
     if (w.status === 'empty') { toast(uiText("comments.no-more-notes-to-be-processed-ai")); this.load(); return w; }
+    if (!this.v.aiReview?.running) this.v.aiReview = await beginReview(this).catch(() => null);
     const name = basename(w.path);
     const done = w.synced && w.synced.resolved ? uiText("comments.synchronize-ai-processed-1", w.synced.resolved) : '';
     toast(uiText("comments.1-2-bar-3-has-been-generated", name, w.count, done, name), {

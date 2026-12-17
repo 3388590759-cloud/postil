@@ -2,7 +2,7 @@
 import { t as uiText } from './i18n.js';
 import { invoke, fileSrc } from './ipc.js';
 import { basename, dirname, pathKey } from './util.js';
-import { documentAnchor, renderMarkdown, splitHash, toLocalPath } from './render.js';
+import { documentAnchor, renderMarkdown, splitHash, splitHref, toLocalPath } from './render.js';
 import { settings } from './settings.js';
 
 const selector = '[data-wiki-link], [data-wiki-embed]';
@@ -33,7 +33,7 @@ function restoreFolds(fragment, instance, view) {
   }
 }
 
-function fileHref(path, host) {
+export function fileHref(path, host) {
   const target = path.replace(/\\/g, '/').split('/');
   const base = dirname(host).replace(/\\/g, '/').split('/');
   let i = 0;
@@ -45,29 +45,57 @@ function fileHref(path, host) {
   return encodeURI(path.replace(/\\/g, '/')).replace(/#/g, '%23').replace(/\?/g, '%3F');
 }
 
-export function exportWikiLinks(content, source, output) {
-  for (const link of content.querySelectorAll('a[data-wiki-link], .wiki-note a[href]')) {
+// HTML 使用克隆的正文，PDF 使用实际打印区域，导出结束后需恢复原属性。
+export function exportDocumentLinks(content, source, output, pdf = false, attachments = null) {
+  const undo = [];
+  let relativeLinkId;
+  function set(node, name, value) {
+    const before = node.getAttribute(name);
+    if (before === value) return;
+    if (pdf) undo.push(() => {
+      if (node.getAttribute(name) !== value) return;
+      if (before === null) node.removeAttribute(name);
+      else node.setAttribute(name, before);
+    });
+    node.setAttribute(name, value);
+  }
+  for (const link of content.querySelectorAll('a[href]')) {
     if (link.closest('svg') || link.classList.contains('wiki-missing')) continue;
-    const [p, fragment] = splitHash(link.getAttribute('href') || '');
+    const { path: p, query, fragment } = splitHref(link.getAttribute('href'));
+    if (p.startsWith('//') || (!p && !link.hasAttribute('data-wiki-link'))) continue;
     const path = p ? toLocalPath(p, dirname(source)) : source;
     if (!path) continue;
-    if (fragment && pathKey(path) === pathKey(source)) {
+    if (!query && fragment && pathKey(path) === pathKey(source)) {
       let raw = fragment;
       try { raw = decodeURIComponent(fragment); } catch { /* 原文 */ }
       const target = documentAnchor(content, raw);
       if (target) {
-        if (!target.id) target.id = 'postil-anchor-' + crypto.randomUUID();
-        link.setAttribute('href', '#' + encodeURIComponent(target.id));
+        if (!target.id) set(target, 'id', 'postil-anchor-' + crypto.randomUUID());
+        set(link, 'href', '#' + encodeURIComponent(target.id));
         continue;
       }
     }
     if (p) {
       let href = fileHref(path, output || source);
+      if (attachments) {
+        const key = pathKey(path);
+        if (key === pathKey(source)) href = './index.html';
+        else {
+          if (!attachments.has(key)) attachments.set(key, { path, index: attachments.size + 1 });
+          href = './files/' + attachments.get(key).index + '-' + encodeURIComponent(basename(attachments.get(key).path));
+        }
+      }
       if (/^[a-z]:\//i.test(href)) href = 'file:///' + href;
       else if (href.startsWith('//')) href = 'file:' + href;
-      link.setAttribute('href', href + (fragment ? '#' + fragment : ''));
+      else if (pdf && href.startsWith('./')) {
+        // WebView2 会把相对链接补成 tauri.localhost，使用一次性的协议前缀保留相对路径。
+        relativeLinkId ??= crypto.randomUUID();
+        href = 'postil-' + relativeLinkId + ':' + href;
+      }
+      set(link, 'href', href + query + (fragment ? '#' + fragment : ''));
     }
   }
+  return { relativeLinkId, restore: () => undo.forEach(fn => fn()) };
 }
 
 function fragmentOf(dom, part) {
@@ -118,9 +146,9 @@ function localize(fragment, path, host) {
   for (const link of fragment.querySelectorAll('a[href]:not([data-wiki-link])')) {
     if (link.closest('svg')) continue;
     const href = link.getAttribute('href');
-    const [p, h] = splitHash(href);
+    const { path: p, query, fragment: h } = splitHref(href);
     const local = p ? toLocalPath(p, dirname(path)) : path;
-    if (local) link.setAttribute('href', fileHref(local, host) + (h ? '#' + h : ''));
+    if (local) link.setAttribute('href', fileHref(local, host) + query + (h ? '#' + h : ''));
   }
   for (const h of fragment.querySelectorAll(heading)) {
     const el = document.createElement('div');

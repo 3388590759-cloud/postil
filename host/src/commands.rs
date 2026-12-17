@@ -1135,9 +1135,10 @@ pub async fn export_save_dialog<R: Runtime>(
 
 /// 原子写入单文件 HTML（F8-01）
 #[tauri::command]
-pub async fn export_write_html(path: String, html: String) -> Result<usize, String> {
+pub async fn export_write_html(source: String, path: String, html: String) -> Result<usize, String> {
     let dst = std::path::PathBuf::from(&path);
     let n = tauri::async_runtime::spawn_blocking(move || -> Result<usize, String> {
+        crate::export::check_export_target(&source, &dst)?;
         let bytes = html.as_bytes();
         crate::util::write_atomic(&dst, bytes).map_err(|e| format!("写入 HTML 失败（文件可能被占用）：{e}"))?;
         Ok(bytes.len())

@@ -7,11 +7,12 @@
 // 所有导出默认不包含批注标记、批注栏、查找高亮、光标块及界面元素（PRD F8-11）
 import { invoke, log } from './ipc.js';
 import { getLanguage, t as uiText } from './i18n.js';
-import { el, esc, basename, nextFrame, toast, textWalker } from './util.js';
+import { el, esc, basename, dirname, isUnder, nextFrame, toast, textWalker } from './util.js';
+import { msg } from './review-tools.js';
 import { applyAppearance, enableCustomCss, fontOverridesCss } from './appearance.js';
 import { renderMermaidBlocks, mermaidIdle, renderMermaidVector } from './mermaid.js';
 import { clearPaint as clearCommentPaint } from './rail.js';
-import { exportWikiLinks } from './wiki.js';
+import { exportDocumentLinks } from './wiki.js';
 import { renderDocument } from './render.js';
 import { wordBlocks, wordOptions } from './docx.js';
 import { platformNames, preparePaste, preserveListStarts, finishPaste, tableFigure, tableTsv } from './export-platform.js';
@@ -559,6 +560,7 @@ export async function exportDocx(v, options=null, hooks={}) {
     if (!opts || v.disposed) return null;
     const path=opts.path || await invoke('export_save_dialog',{kind:'docx',path:v.tab.path});
     if (!path || v.disposed) return null;
+    if (!(await inspectExport(v, path, opts.template, !opts.path))) return null;
     restore=await prepareForExport(v,hooks);
     if (v.disposed) return null;
     const blocks=await buildWordBlocks(v.content,opts.math,v.isWelcome());
@@ -1071,16 +1073,16 @@ function safeStyleText(css) {
   return String(css || '').replace(/<\/style/gi, '<\\/style');
 }
 
-export async function buildExportHtml(v, hooks = {}, output = null) {
+export async function buildExportHtml(v, hooks = {}, output = null, attachments = null) {
   const restore = await prepareForExport(v, hooks, null, false);
   try {
-    return await serializeExportHtml(v, output);
+    return await serializeExportHtml(v, output, attachments);
   } finally {
     await restore();
   }
 }
 
-async function serializeExportHtml(v, output) {
+async function serializeExportHtml(v, output, attachments) {
   if (v.disposed) return null;
   const theme = document.documentElement.dataset.theme;
   const fontOverrides = fontOverridesCss();
@@ -1092,7 +1094,7 @@ async function serializeExportHtml(v, output) {
   ]);
   if (v.disposed) return null;
   const clone = v.content.cloneNode(true);
-  exportWikiLinks(clone, v.tab.path, output);
+  exportDocumentLinks(clone, v.tab.path, output, false, attachments);
   for (const block of clone.querySelectorAll('.mermaid-block')) {
     const result = block.querySelector(':scope > .mermaid-svg');
     if (block.dataset.rendered !== theme + '|light' || !result?.querySelector(':scope > svg, :scope > .mermaid-syntax, :scope > .chart-fallback')) {
@@ -1111,6 +1113,7 @@ async function serializeExportHtml(v, output) {
     try {
       img.setAttribute('src', await urlToDataUrl(src, imgCache));
     } catch {
+      if (attachments) throw Error(msg('missing'));
       // 读取失败替换为安全缺图占位，不保留 asset.localhost 或本机绝对路径
       img.replaceWith(missingImageEl(img, false));
     }
@@ -1130,6 +1133,95 @@ async function serializeExportHtml(v, output) {
     `<script>${exportScript()}</script>\n</body>\n</html>\n`;
 }
 
+async function inspectExport(v, target, template = null, interactive = true) {
+  if (v.stale || v.editTimer || v.refreshSoon?.pending()) v.update();
+  if (v.wikiReady) await v.wikiReady;
+  const source = v.tab.path, text = v.text(), workspace = v.hooks.workspace();
+  const root = workspace && isUnder(source, workspace) ? workspace : dirname(source).replace(/^([a-z]:)$/i, '$1\\');
+  const attachments = new Map(), warnings = [], errors = [];
+  exportDocumentLinks(v.content.cloneNode(true), source, source, false, attachments);
+  const files = Array.from(attachments.values(), entry => entry.path);
+  const protectedPaths = [source, template, ...files].filter(Boolean);
+  for (const img of v.content.querySelectorAll('img[src]')) {
+    const url = img.getAttribute('src');
+    const local = /^(?:https?:\/\/asset\.localhost\/|asset:\/\/localhost\/)([^?#]+)/i.exec(url);
+    if (local) {
+      try { protectedPaths.push(decodeURIComponent(local[1])); } catch { /* 无效编码由文档检查提示 */ }
+    } else if (/^(?:https?:)?\/\//i.test(url)) warnings.push(msg('remote') + ' · ' + url);
+  }
+  if (target) {
+    const [exists, conflicts] = await invoke('export_conflicts', { target, protected: protectedPaths });
+    if (conflicts.length) errors.push(msg('blocked') + ' · ' + conflicts.join(', '));
+    else if (exists) warnings.push(msg('overwrite') + ' · ' + target);
+    if (!interactive) {
+      if (errors.length) throw Error(errors[0]);
+      return true;
+    }
+  } else {
+    for (const file of files) if (!isUnder(file, root)) errors.push(msg('outside') + ' · ' + file);
+  }
+  if (!v.cmts.loaded) await v.cmts.load({ detectRemoved: false });
+  if (v.cmts.error) warnings.push(msg('check-failed') + ' · ' + v.cmts.error);
+  for (const c of v.cmts.list) {
+    if (c.status !== 'resolved' && c.priority === 'must') warnings.push(msg('required') + ' · ' + (c.thread?.[0]?.body || c.id));
+  }
+  const report = await invoke('document_health', { path: source, text, workspace });
+  for (const issue of report.issues) {
+    if (!['missing-image', 'broken-link'].includes(issue.type)) continue;
+    (target ? warnings : errors).push(msg('line', issue.line) + ' · ' + issue.message);
+  }
+  const body = el('div', 'review-list');
+  for (const warning of [...errors, ...warnings]) body.append(el('p', 'review-warning', { text: warning }));
+  const valid = () => !v.disposed && v.tab.path === source && v.text() === text && v.hooks.workspace() === workspace;
+  if (target) {
+    if (errors.length || warnings.length) {
+      const buttons = [{ id: 'cancel', label: uiText('ai_cli.cancel'), primary: true }];
+      if (!errors.length) buttons.push({ id: 'continue', label: msg('export-go') });
+      const choice = await choose({ kind: 'preflight', title: msg('preflight'), body, wide: true, buttons, cancel: 'cancel' });
+      if (choice !== 'continue' || errors.length) return false;
+    }
+    if (!valid()) throw Error(msg('changed'));
+    return true;
+  }
+  const folder = el('input', 'dlg-input', { type: 'text', 'aria-label': msg('folder') });
+  folder.value = source.replace(/\.[^\\/.]+$/, '') + '-offline';
+  body.append(el('p', '', { text: msg('package-note') }), el('strong', '', { text: msg('attachments', files.length) }));
+  for (const file of files) body.append(el('div', '', { text: file }));
+  const alert = el('p', 'review-warning', { role: 'alert' });
+  folder.oninput = () => { alert.textContent = ''; };
+  body.append(el('p', '', { text: msg('folder') }), folder, alert);
+  const buttons = [{ id: 'cancel', label: uiText('ai_cli.cancel') }];
+  if (!errors.length) buttons.push({ id: 'package', label: msg('package'), primary: true });
+  for (;;) {
+    const choice = await choose({ kind: 'delivery', title: msg('preflight'), body, wide: true, buttons, cancel: 'cancel' });
+    if (choice !== 'package' || errors.length) return null;
+    const dest = folder.value.trim();
+    if (!/^(?:[a-z]:[\\/]|\/|\\\\)/i.test(dest)) { alert.textContent = msg('empty-folder'); continue; }
+    const [exists] = await invoke('export_conflicts', { target: dest, protected: [] });
+    if (exists) { alert.textContent = msg('folder-exists'); continue; }
+    if (!valid()) throw Error(msg('changed'));
+    return { root, folder: dest, files, valid };
+  }
+}
+
+export async function exportPackage(v, hooks) {
+  if (!checkExportable(v)) return null;
+  busy = true;
+  try {
+    const plan = await inspectExport(v, null);
+    if (!plan) return null;
+    const { root, folder, files, valid } = plan;
+    const actual = new Map();
+    const html = await buildExportHtml(v, hooks, null, actual);
+    if (!html || !valid() || actual.size !== files.length || Array.from(actual.values()).some((a, i) => a.path !== files[i])) throw Error(msg('changed'));
+    await invoke('export_package', { root, folder, files, html });
+    const path = folder + '/index.html';
+    lastExport = { kind: 'package', path, at: Date.now() };
+    revealToast(msg('package-ready'), path);
+    return lastExport;
+  } finally { busy = false; }
+}
+
 export async function exportHtml(v, { path = null } = {}, hooks = {}) {
   if (!checkExportable(v)) return null;
   busy = true;
@@ -1139,13 +1231,14 @@ export async function exportHtml(v, { path = null } = {}, hooks = {}) {
       target = await invoke('export_save_dialog', { kind: 'html', path: v.tab.path, suffix: '' });
       if (!target || v.disposed) return null;
     }
+    if (!(await inspectExport(v, target, null, !path))) return null;
     toast(uiText("export.exporting-html"), { ms: 6000 });
     const html = await buildExportHtml(v, hooks, target);
     if (!html || v.disposed) {
       if (v.disposed) toast(uiText("export.original-document-closed-export-html-canceled"));
       return null;
     }
-    const bytes = await invoke('export_write_html', { path: target, html });
+    const bytes = await invoke('export_write_html', { source: v.tab.path || '', path: target, html });
     lastExport = { kind: 'html', path: target, bytes, at: Date.now() };
     revealToast(uiText("export.exported-html-1", basename(target)), target);
     return { path: target, bytes };
@@ -1213,6 +1306,7 @@ export async function exportLongImage(v, { scope = 'all', dest = 'clipboard', pa
       });
       if (!target || v.disposed) return null;
     }
+    if (dest === 'file' && !(await inspectExport(v, target, null, !path))) return null;
     // 切换布局前先记下当前章节（源码模式下若预览过期先刷新，确保标题节点存在）
     if (scope === 'section' && v.tab.mode === 'source' && (v.stale || v.editTimer || (v.refreshSoon && v.refreshSoon.pending && v.refreshSoon.pending()))) {
       v.update();
@@ -1339,10 +1433,15 @@ async function writePdfDocument(v, path, prefs, printNodes, appendix = null) {
   }
   await nextFrame();
   if (v.disposed) return null;
-  return invoke('export_pdf', { path, source: v.tab.path || '', layout: {
-    title, header: prefs.pdfHeader, footer: prefs.pdfFooter,
-    logo: prefs.pdfLogo, logoPosition: prefs.pdfLogoPosition, attribution: prefs.attribution,
-  } });
+  const links = exportDocumentLinks(v.content, v.tab.path, path, true);
+  try {
+    return await invoke('export_pdf', { path, source: v.tab.path || '', layout: {
+      title, header: prefs.pdfHeader, footer: prefs.pdfFooter, relativeLinkId: links.relativeLinkId,
+      logo: prefs.pdfLogo, logoPosition: prefs.pdfLogoPosition, attribution: prefs.attribution,
+    } });
+  } finally {
+    links.restore();
+  }
 }
 
 export async function exportPdf(v, { path = null, configure = false } = {}, hooks = {}) {
@@ -1358,6 +1457,7 @@ export async function exportPdf(v, { path = null, configure = false } = {}, hook
       target = await invoke('export_save_dialog', { kind: 'pdf', path: v.tab.path, suffix: '' });
       if (!target || v.disposed) return null;
     }
+    if (!(await inspectExport(v, target, null, !path))) return null;
     toast(uiText("export.generating-pdf"), { ms: 10000 });
     restore = await prepareForExport(v, hooks);
     if (v.disposed) { toast(uiText("export.original-document-closed-export-of-pdf-canceled")); return null; }
@@ -1392,7 +1492,7 @@ export async function exportSnapshot(content, source, path, format) {
   await document.fonts.ready;
   if (format === 'html') {
     const html = await serializeExportHtml(v, path);
-    await invoke('export_write_html', { path, html });
+    await invoke('export_write_html', { source, path, html });
     return path;
   }
   if (format === 'pdf') {
